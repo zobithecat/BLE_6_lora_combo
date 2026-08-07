@@ -1,0 +1,16 @@
+[Unit]
+Description=Edge router daemon (ME25LS02 anchor bridge)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/edge-router/edged.py --config /etc/edge-router.conf
+Restart=always
+RestartSec=5
+User=pi
+# the events log lives under /var/log/edge-router
+LogsDirectory=edge-router
+LogsDirectoryMode=0755
+
+[Install]
+WantedBy=multi-user.target

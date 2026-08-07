@@ -1,0 +1,50 @@
+I: 4 Sectors of 4096 bytes
+I: alloc wra: 0, f70
+I: data wra: 0, 60
+I: node_id=P11 sender_id=me25-refl
+[m
+[1;32mpager:~$ [mI: SF9 BW125000 CR4/6 freq=922000000 Hz power=22 dBm -> ToA(80B)=525 ms, eof_timeout=3150 ms
+I: SoftDevice Controller build revision: 
+I: c8 da 30 98 f9 f0 34 a4 |..0...4.
+I: 4b 6e ba d3 08 19 cc 0c |Kn......
+I: ea 51 da 47             |.Q.G    
+I: HW Platform: Nordic Semiconductor (0x0002)
+I: HW Variant: nRF54Lx (0x0005)
+I: Firmware: Standard Bluetooth controller (0x00) Version 200.12506 Build 888207768
+I: HCI transport: SDC
+I: Identity: E1:F1:7B:BD:02:44 (random)
+I: HCI: version 6.3 (0x11) revision 0x3039, manufacturer 0x0059
+I: LMP: version 6.3 (0x11) subver 0x3039
+I: Primary Element: 0x0011
+I: advertising as "ME25LS02 CS Reflector"
+I: mesh node 0x0011 up, group 0xC000, MHB every 15 s
+I: node "P11" ready
+I: connected to E2:35:41:58:81:BD (random) (err 0x00)
+I: CS capability exchange completed
+I: CS config 0 created: mode 18, role 1, 2..5 main-mode steps
+I: CS security enabled
+I: CS procedures enabled: config 0, 16000 us subevents, procedure interval 5
+I: message [-51 dBm / 11 dB]: CS ifft=0.87m ps=0.86m rtt=11.75m
+
+I: LoRa mesh up
+I: <<< mesh MHB "P11" from 0x0011 (ttl 7, rssi 0)
+I: >>> mesh MHB "P11" -> 0xC000
+I: message [-52 dBm / 11 dB]: CS ifft=0.89m ps=0.85m rtt=11.65m
+
+I: new neighbour "맛밤" (reported rssi 0 dBm)
+I: <<< beacon from "맛밤"
+I: message [-52 dBm / 11 dB]: CS ifft=0.91m ps=0.87m rtt=11.79m
+
+I: <<< mesh MHB "P11" from 0x0011 (ttl 7, rssi 0)
+I: >>> mesh MHB "P11" -> 0xC000
+I: message [-50 dBm / 11 dB]: CS ifft=0.89m ps=0.87m rtt=11.52m
+
+I: new neighbour "P10" (reported rssi -41 dBm)
+I: <<< beacon from "P10" (reported rssi -41 dBm)
+I: <<< mesh MHB "P11" from 0x0011 (ttl 7, rssi 0)
+I: >>> mesh MHB "P11" -> 0xC000
+I: message [-51 dBm / 11 dB]: CS ifft=0.88m ps=0.85m rtt=11.48m
+
+I: message [-51 dBm / 11 dB]: CS ifft=0.90m ps=0.88m rtt=11.43m
+
+I

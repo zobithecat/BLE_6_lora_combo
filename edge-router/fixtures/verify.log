@@ -1,0 +1,16 @@
+I: message [-51 dBm / 11 dB]: CS ifft=0.59m ps=0.60m rtt=11.06m
+
+I: message [-52 dBm / 11 dB]: CS ifft=0.54m ps=0.55m rtt=11.45m
+
+I: message [-52 dBm / 11 dB]: CS ifft=0.59m ps=0.64m rtt=11.50m
+
+I: message [-51 dBm / 11 dB]: CS ifft=0.57m ps=0.64m rtt=11.02m
+
+I: >>> HB	P11	rssi=-51
+I: new neighbour "P10" (reported rssi -50 dBm)
+I: <<< beacon from "P10" (reported rssi -50 dBm)
+I: message [-52 dBm / 11 dB]: CS ifft=0.60m ps=0.64m rtt=11.41m
+
+I: message [-52 dBm / 11 dB]: CS ifft=0.56m ps=0.61m rtt=11.53m
+
+I: <<< beacon from "맛밤"

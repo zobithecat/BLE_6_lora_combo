@@ -1,0 +1,177 @@
+# ME25LS02 LoRa pager + BLE Channel Sounding
+# SPDX-License-Identifier: Apache-2.0
+
+menu "ME25LS02 LoRa pager"
+
+config APP_NODE_ID
+	string "Relay-layer node id"
+	default "P10"
+	help
+	  Mesh address used by the relay layer for dedup and forwarding: a role
+	  letter followed by hex, e.g. "P10". MUST be unique across the mesh —
+	  two nodes sharing an id will silently drop each other's traffic as
+	  duplicates. Overridable at runtime with `pager cfg node-id`.
+
+config APP_SENDER_ID
+	string "Default display name"
+	default "me25ls02"
+	help
+	  Human-facing name attached to outgoing messages. Purely cosmetic.
+	  Overridable at runtime with `pager cfg sender-id`.
+
+config APP_LORA_TX_POWER
+	int "LoRa TX power (dBm)"
+	default 22
+	range 0 22
+	help
+	  The LLCC68 tops out at +22 dBm. Lower it for bench testing — two
+	  modules on the same desk at +22 dBm will saturate each other's
+	  front end and give you worse packet loss than they would across a
+	  parking lot.
+
+config APP_LORA_HB_INTERVAL_S
+	int "Beacon interval (seconds)"
+	default 60
+
+config APP_LORA_HB_TIMEOUT_S
+	int "Peer timeout (seconds)"
+	default 180
+	help
+	  A neighbour that has not beaconed within this window is considered
+	  down. Keep it at a few times the beacon interval so a single lost
+	  packet does not flap the link state.
+
+config APP_LORA_NEIGHBOR_MAX
+	int "Neighbour table size"
+	default 8
+
+choice APP_CS_ROLE
+	prompt "Bluetooth Channel Sounding role"
+	default APP_CS_ROLE_INITIATOR
+	help
+	  Channel Sounding needs one of each. The controller Kconfig options
+	  that shrink the build (…_ROLE_INITIATOR_ONLY / …_ROLE_REFLECTOR_ONLY)
+	  are per-image, so the role is fixed at build time: flash one module as
+	  initiator and its partner as reflector.
+
+config APP_CS_ROLE_INITIATOR
+	bool "Initiator — scans, connects, computes the distance"
+
+config APP_CS_ROLE_REFLECTOR
+	bool "Reflector — advertises the Ranging Service and answers"
+
+config APP_CS_ROLE_NONE
+	bool "Disabled — LoRa only, no Bluetooth"
+
+endchoice
+
+config APP_CS_PEER_NAME
+	string "Reflector device name"
+	default "ME25LS02 CS Reflector"
+	depends on !APP_CS_ROLE_NONE
+	help
+	  The reflector advertises under this name and the initiator filters
+	  scan results on it. Both sides must agree.
+
+choice APP_CS_STEP_MODE
+	prompt "Channel Sounding step modes"
+	default APP_CS_STEP_MODE_2_SUB_MODE_1
+	depends on APP_CS_ROLE_INITIATOR
+	help
+	  Which measurement the sounding steps carry. Mode 1 steps yield
+	  round-trip time, mode 2 steps yield phase-based ranging. The default
+	  runs both, which is what makes the ifft / phase_slope / rtt trio in
+	  the logs comparable against each other.
+
+config APP_CS_STEP_MODE_2_SUB_MODE_1
+	bool "Main 2, sub 1 — PBR and RTT"
+
+config APP_CS_STEP_MODE_1
+	bool "Main 1 — RTT only"
+
+config APP_CS_STEP_MODE_2
+	bool "Main 2 — PBR only"
+
+config APP_CS_STEP_MODE_3
+	bool "Main 3 — PBR and RTT in one step type"
+	select BT_RAS_MODE_3_SUPPORTED
+	select BT_CTLR_SDC_CS_STEP_MODE3
+	help
+	  More data per step, and correspondingly more RAM.
+
+endchoice
+
+config APP_CS_BRIDGE_TO_LORA
+	bool "Announce Channel Sounding distances over LoRa"
+	default y
+	depends on APP_CS_ROLE_INITIATOR
+	help
+	  Attach the latest CS distance estimate to this node's LoRa beacons, so
+	  the wider mesh learns how far apart two locally-paired nodes are. This
+	  is the whole point of putting both radios on one module: LoRa gives you
+	  kilometres of reach with RSSI as a very rough proximity hint, and CS
+	  gives you sub-metre truth for whoever is close enough to hear it over
+	  Bluetooth.
+
+config APP_CS_PROCEDURE_INTERVAL
+	int "CS procedure interval (ACL connection events)"
+	default 5
+	range 3 200
+	help
+	  How often a new Channel Sounding procedure starts, in connection
+	  events (20 ms each with this app's connection parameters). The NCS
+	  sample default of 5 measures ~10x per second and monopolises the
+	  radio — fine for a dedicated ranging demo, fatal for a node that
+	  must also scan (Bluetooth Mesh). Anchor/mesh builds should raise
+	  this to 50 (one measurement per second) or more.
+
+config APP_CS_SWEEP_CONNECTED_S
+	int "Sweep mode: seconds to stay connected and measure"
+	default 10
+	range 3 120
+	help
+	  With Bluetooth Mesh in the build, the initiator holds each CS link
+	  only this long (enough distance samples to fill the median window),
+	  then releases it. The SDC gives the scanner no airtime while the
+	  central + CS roles are active, so a permanently connected anchor is
+	  mesh-deaf; sweeping is also what a multi-node anchor does anyway.
+
+config APP_CS_SWEEP_GAP_S
+	int "Sweep mode: mesh listening gap between connections (seconds)"
+	default 8
+	range 1 60
+	help
+	  After releasing a CS link the initiator hands the scanner to
+	  Bluetooth Mesh for this long before re-scanning for the reflector.
+	  This is the anchor's only guaranteed mesh receive window, so keep it
+	  a decent fraction of the peers' heartbeat period.
+
+config APP_MESH_STUB
+	bool "Minimal Bluetooth Mesh node (RAM budget probe)"
+	default n
+	depends on BT_MESH
+	help
+	  Links a real minimal mesh node (Config + Health server, PB-ADV) so the
+	  Mesh + Channel Sounding + LoRa memory footprint can be measured
+	  honestly. Not the production mesh application. Enable together with
+	  mesh-test.conf.
+
+config APP_CS_LORA_REPORT_INTERVAL_S
+	int "CS measurement report interval over LoRa (seconds, 0 = off)"
+	default 30
+	depends on APP_CS_BRIDGE_TO_LORA
+	help
+	  Besides the cs= field piggybacked on beacons, periodically transmit a
+	  full measurement line ("CS ifft=… ps=… rtt=…") as a one-shot LoRa
+	  message, which the pager fleet displays like any chat line. Each
+	  report costs one packet of airtime (~200 ms at SF9), so keep the
+	  interval well above the packet rate the mesh can absorb. 0 disables
+	  the reports while keeping the beacon bridge.
+
+module = APP
+module-str = app
+source "subsys/logging/Kconfig.template.log_config"
+
+endmenu
+
+source "Kconfig.zephyr"

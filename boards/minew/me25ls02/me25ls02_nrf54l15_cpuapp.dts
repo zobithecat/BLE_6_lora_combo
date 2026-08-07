@@ -1,0 +1,190 @@
+/*
+ * Minew ME25LS02 — nRF54L15 (BLE 6.0 / Channel Sounding) + LLCC68 (LoRa)
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Pin assignments are taken from the ME25LS02 datasheet v1.0.0 schematic
+ * (section 6, page 09). HARDWARE.md records the evidence for each one and
+ * flags the two places where the datasheet contradicts itself.
+ */
+
+/dts-v1/;
+
+#include <nordic/nrf54l15_cpuapp.dtsi>
+#include <zephyr/dt-bindings/lora/sx126x.h>
+#include "me25ls02-pinctrl.dtsi"
+
+/ {
+	compatible = "minew,me25ls02-cpuapp";
+	model = "Minew ME25LS02 nRF54L15 Application MCU";
+
+	chosen {
+		zephyr,console = &uart20;
+		zephyr,shell-uart = &uart20;
+		zephyr,uart-mcumgr = &uart20;
+		zephyr,bt-mon-uart = &uart20;
+		zephyr,bt-c2h-uart = &uart20;
+		zephyr,flash-controller = &rram_controller;
+		zephyr,flash = &cpuapp_rram;
+		zephyr,code-partition = &slot0_partition;
+		zephyr,sram = &cpuapp_sram;
+	};
+
+	aliases {
+		lora0 = &lora0;
+	};
+};
+
+&cpuapp_sram {
+	status = "okay";
+};
+
+/*
+ * Y2 (32.768 kHz) has external load capacitors MC14/MC15 fitted.
+ * Y1 (32 MHz) does not — MC12/MC13 are marked NC, so the HFXO uses the
+ * SoC's internal load capacitors. The 15 pF figure below is Nordic's
+ * reference value; if BLE/CS range disappoints, trim it against a measured
+ * carrier before blaming anything else.
+ */
+&lfxo {
+	load-capacitors = "external";
+};
+
+&hfxo {
+	load-capacitors = "internal";
+	load-capacitance-femtofarad = <15000>;
+};
+
+&regulators {
+	status = "okay";
+};
+
+&vregmain {
+	status = "okay";
+	regulator-initial-mode = <NRF5X_REG_MODE_DCDC>;
+};
+
+&grtc {
+	owned-channels = <0 1 2 3 4 5 6 7 8 9 10 11>;
+	child-owned-channels = <3 4 7 8 9 10 11>;
+	status = "okay";
+};
+
+&uart20 {
+	status = "okay";
+	current-speed = <115200>;
+	pinctrl-0 = <&uart20_default>;
+	pinctrl-1 = <&uart20_sleep>;
+	pinctrl-names = "default", "sleep";
+};
+
+&gpio0 {
+	status = "okay";
+};
+
+&gpio1 {
+	status = "okay";
+};
+
+&gpio2 {
+	status = "okay";
+};
+
+/* gpiote30 serves P0.xx, where the LLCC68's DIO1 interrupt lives. */
+&gpiote20 {
+	status = "okay";
+};
+
+&gpiote30 {
+	status = "okay";
+};
+
+&radio {
+	status = "okay";
+};
+
+&temp {
+	status = "okay";
+};
+
+&clock {
+	status = "okay";
+};
+
+/*
+ * No NFC antenna on this module, and P1.02/P1.03 are brought out as ordinary
+ * GPIO (module pins 15/16). Leaving NFCT disabled keeps them usable — an
+ * application that wants them as GPIO still needs CONFIG_NFCT_PINS_AS_GPIOS=y.
+ */
+&nfct {
+	status = "disabled";
+};
+
+/*
+ * LLCC68 LoRa transceiver, wired to SPIM00 entirely inside the module.
+ *
+ * The LLCC68 is register-compatible with the SX1262, so Zephyr's sx126x
+ * driver binds to it unchanged. The difference is in the modem's legal
+ * parameter space, not the command set: LLCC68 supports SF5..SF11 only, and
+ * SF10/SF11 need BW >= 250 kHz. SF9 / BW 125 kHz (our PHY, see lora_rf.h)
+ * is comfortably inside that envelope.
+ */
+&spi00 {
+	status = "okay";
+	cs-gpios = <&gpio2 5 GPIO_ACTIVE_LOW>;
+	pinctrl-0 = <&spi00_default>;
+	pinctrl-1 = <&spi00_sleep>;
+	pinctrl-names = "default", "sleep";
+
+	lora0: lora@0 {
+		compatible = "semtech,sx1262";
+		status = "okay";
+		reg = <0>;
+		/* LLCC68 SPI tops out at 16 MHz; 8 MHz leaves margin. */
+		spi-max-frequency = <8000000>;
+
+		reset-gpios = <&gpio0 2 GPIO_ACTIVE_LOW>;
+		busy-gpios = <&gpio0 1 GPIO_ACTIVE_HIGH>;
+		dio1-gpios = <&gpio0 0 GPIO_ACTIVE_HIGH>;
+
+		/*
+		 * P0.03 powers the FM8625H antenna switch (its VDD pin, net
+		 * ANT_SW2). The datasheet's own note says to hold it high or
+		 * strap it to VCC; R4/R5 let you do the latter in hardware.
+		 */
+		antenna-enable-gpios = <&gpio0 3 GPIO_ACTIVE_HIGH>;
+
+		/*
+		 * The switch's VCTL (net ANT_SW1) is driven by the LLCC68's own
+		 * DIO2, so the chip flips the TX/RX path itself. High = TX path
+		 * (ANT to RF2), low = RX path (ANT to RF1).
+		 */
+		dio2-tx-enable;
+
+		/* ~3 dB more sensitivity for ~2 mA. Worth it on a pager. */
+		rx-boosted;
+
+		/* No TCXO. Y3 is a plain 32 MHz crystal across XTA/XTB — verified
+		 * empirically 2026-07-31: enabling dio3-tcxo-voltage changed
+		 * nothing (and with a passive crystal, TCXO mode would itself
+		 * kill the oscillator, so it must stay off).
+		 */
+	};
+};
+
+&cpuapp_rram {
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		slot0_partition: partition@0 {
+			label = "image-0";
+			reg = <0x00000000 DT_SIZE_K(1508)>;
+		};
+
+		storage_partition: partition@179000 {
+			label = "storage";
+			reg = <0x00179000 DT_SIZE_K(16)>;
+		};
+	};
+};

@@ -1,0 +1,645 @@
+#!/usr/bin/env python3
+"""Edge router daemon — RPi + ME25LS02 anchor (see AGENT_PROMPT.md).
+
+Reads the anchor board's console stream over USB serial, parses it into
+structured events, aggregates state, and serves it over HTTP. Optionally
+publishes to MQTT. Stdlib + pyserial only; paho-mqtt is imported only when
+a broker is configured.
+
+Serial rules (learned the hard way on real hardware, do not "simplify"):
+  * open the port ONCE and keep it — DTR toggling on open resets the board
+  * writes are slow-fed one byte per 20 ms — the board's UART drops bursts
+  * the stream carries ANSI colour, shell prompts and boot noise — strip it
+  * USB drops happen; reconnect with backoff and count the board reboot
+"""
+
+import argparse
+import base64
+import configparser
+import io
+import json
+import os
+import re
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# ── Parsing ──────────────────────────────────────────────────────────────────
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+PROMPT_RE = re.compile(r"pager:~\$\s*")
+
+PATTERNS = [
+    ("cs_distance",
+     re.compile(r"I: distance: ifft ([\d.]+) m, phase_slope ([\d.]+) m, rtt ([\d.]+) m"),
+     lambda m: {"ifft": float(m[1]), "phase_slope": float(m[2]), "rtt": float(m[3])}),
+    ("lora_message",
+     re.compile(r"I: message \[(-?\d+) dBm / (-?\d+) dB\]: (.*)"),
+     lambda m: {"rssi": int(m[1]), "snr": int(m[2]), "text": m[3].strip()}),
+    ("lora_neighbour",
+     re.compile(r'I: new neighbour "(.+?)"(?: \(reported rssi (-?\d+) dBm\))?'),
+     lambda m: {"id": m[1], "rssi": int(m[2]) if m[2] else None}),
+    ("lora_beacon",
+     re.compile(r'I: <<< beacon from "(.+?)"(?: \(reported rssi (-?\d+) dBm\))?'),
+     lambda m: {"id": m[1], "rssi": int(m[2]) if m[2] else None}),
+    ("hb_tx",
+     re.compile(r"I: >>> HB\t(\S+)(?:\trssi=(-?\d+))?(?:\tcs=([\d.]+))?"),
+     lambda m: {"id": m[1], "rssi": int(m[2]) if m[2] else None,
+                "cs": float(m[3]) if m[3] else None}),
+    ("mesh_rx",
+     re.compile(r'I: <<< mesh MHB "(.+?)" from 0x([0-9A-Fa-f]{1,4}) \(ttl (\d+), rssi (-?\d+)\)'),
+     lambda m: {"id": m[1], "addr": int(m[2], 16), "ttl": int(m[3]), "rssi": int(m[4])}),
+    ("mesh_tx",
+     re.compile(r'I: >>> mesh MHB "(.+?)" -> 0x([0-9A-Fa-f]{1,4})'),
+     lambda m: {"id": m[1], "group": int(m[2], 16)}),
+    ("ble_connected",
+     re.compile(r"I: connected to (\S+ \(\w+\)) \(err 0x([0-9A-Fa-f]{2})\)"),
+     lambda m: {"peer": m[1], "err": int(m[2], 16)}),
+    ("ble_disconnected",
+     re.compile(r"I: disconnected \(reason 0x([0-9A-Fa-f]{2})\)"),
+     lambda m: {"reason": int(m[1], 16)}),
+    ("tx_fail",
+     re.compile(r"E: transmit failed \(err (-?\d+)\): (.*)"),
+     lambda m: {"err": int(m[1]), "line": m[2].strip()}),
+    ("radio_unwedge",
+     re.compile(r"radio IRQ latch cleared|radio wedged.*rebooting"),
+     lambda m: {}),
+    ("boot",
+     re.compile(r"\*\*\* Booting nRF Connect SDK ([^*]+?) \*\*\*"),
+     lambda m: {"ncs": m[1].strip()}),
+    ("sys_applied",
+     re.compile(r"I: sweep retuned: (\d+) s connected / (\d+) s mesh gap"),
+     lambda m: {"connected_s": int(m[1]), "gap_s": int(m[2])}),
+]
+
+# Text payloads of lora_message that are themselves structured.
+CS_REPORT_RE = re.compile(
+    r"CS ifft=([\d.]+|-)m? ps=([\d.]+|-)m? rtt=([\d.]+|-)m?")
+
+
+def _num(s):
+    return None if s == "-" else float(s)
+
+
+def parse_line(raw_line):
+    """One cleaned console line -> event dict, or None if it is noise."""
+    line = PROMPT_RE.sub("", ANSI_RE.sub("", raw_line)).strip()
+    if not line:
+        return None
+    for etype, rx, extract in PATTERNS:
+        m = rx.search(line)
+        if not m:
+            continue
+        ev = {"type": etype, "raw": line}
+        ev.update(extract(m))
+        if etype == "lora_message":
+            r = CS_REPORT_RE.search(ev["text"])
+            if r:
+                ev["type"] = "cs_report"
+                ev.update(ifft=_num(r[1]), phase_slope=_num(r[2]), rtt=_num(r[3]))
+        return ev
+    return None
+
+
+class LineAssembler:
+    """Byte stream -> cleaned lines. Tolerates binary boot noise."""
+
+    def __init__(self):
+        self._buf = b""
+
+    def feed(self, data):
+        self._buf += data
+        while b"\n" in self._buf:
+            chunk, self._buf = self._buf.split(b"\n", 1)
+            yield chunk.decode("utf-8", "replace").replace("\r", "")
+
+
+# ── State aggregation ────────────────────────────────────────────────────────
+
+class State:
+    def __init__(self, anchor_id):
+        self._lock = threading.Lock()
+        self.anchor_id = anchor_id
+        self.started = time.time()
+        self.port_connected = False
+        self.board_boots = 0
+        self.cs_connected = False
+        self.last_distance = None      # {"ifft":..,"ts":..}
+        self.lora_neighbours = {}      # id -> {"rssi":..,"last_seen":..}
+        self.mesh_peers = {}           # "0x0011" -> {"id":..,"rssi":..,"last_seen":..}
+        self.lora_messages = []        # ring of {"dir","text","rssi","snr","ts"}
+        self.counters = {}
+
+    def add_message(self, direction, text, rssi=None, snr=None):
+        with self._lock:
+            self.lora_messages.append({"dir": direction, "text": text,
+                                       "rssi": rssi, "snr": snr,
+                                       "ts": time.time()})
+            del self.lora_messages[:-50]
+
+    def apply(self, ev):
+        now = time.time()
+        with self._lock:
+            self.counters[ev["type"]] = self.counters.get(ev["type"], 0) + 1
+            t = ev["type"]
+            if t == "boot":
+                self.board_boots += 1
+                self.cs_connected = False
+            elif t == "cs_distance":
+                self.cs_connected = True
+                self.last_distance = {"ifft": ev["ifft"], "phase_slope": ev["phase_slope"],
+                                      "rtt": ev["rtt"], "ts": now}
+            elif t == "ble_connected" and ev.get("err") == 0:
+                self.cs_connected = True
+            elif t == "ble_disconnected":
+                self.cs_connected = False
+            elif t in ("lora_neighbour", "lora_beacon"):
+                n = self.lora_neighbours.setdefault(ev["id"], {})
+                n["last_seen"] = now
+                if ev.get("rssi") is not None:
+                    n["rssi"] = ev["rssi"]
+            elif t == "lora_message":
+                # [SOF]/[EOF] are chunking frame markers, not content — they
+                # still land in the JSONL event log, just not in the chat.
+                if ev["text"] not in ("[SOF]", "[EOF]"):
+                    self.lora_messages.append({"dir": "rx", "text": ev["text"],
+                                               "rssi": ev.get("rssi"),
+                                               "snr": ev.get("snr"), "ts": now})
+                    del self.lora_messages[:-50]
+            elif t == "sys_applied":
+                # the anchor's own confirmation that a SYS command took effect
+                self.lora_messages.append({
+                    "dir": "sys",
+                    "text": f"⚙️ 앵커 적용됨 — 연결 {ev['connected_s']}s / "
+                            f"메시 갭 {ev['gap_s']}s",
+                    "rssi": None, "snr": None, "ts": now})
+                del self.lora_messages[:-50]
+            elif t == "mesh_rx":
+                key = "0x%04X" % ev["addr"]
+                self.mesh_peers[key] = {"id": ev["id"], "rssi": ev["rssi"],
+                                        "ttl": ev["ttl"], "last_seen": now}
+
+    def snapshot(self):
+        with self._lock:
+            return {
+                "anchor_id": self.anchor_id,
+                "uptime_s": int(time.time() - self.started),
+                "port_connected": self.port_connected,
+                "board_boots": self.board_boots,
+                "cs": {"connected": self.cs_connected, "last": self.last_distance},
+                "lora_neighbours": self.lora_neighbours,
+                "mesh_peers": self.mesh_peers,
+                "lora_messages": self.lora_messages,
+                "event_counts": self.counters,
+            }
+
+
+# ── Sinks ────────────────────────────────────────────────────────────────────
+
+class JsonlSink:
+    def __init__(self, path, max_bytes=10 * 1024 * 1024):
+        self.path = path
+        self.max_bytes = max_bytes
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self._fh = open(path, "a", buffering=1)
+        self._lock = threading.Lock()
+
+    def write(self, ev):
+        with self._lock:
+            self._fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
+            if self._fh.tell() > self.max_bytes:
+                self._fh.close()
+                os.replace(self.path, self.path + ".1")
+                self._fh = open(self.path, "a", buffering=1)
+
+
+class MqttSink:
+    def __init__(self, broker, port, anchor_id):
+        import paho.mqtt.client as mqtt  # optional dependency
+        self.anchor = anchor_id
+        self.cli = mqtt.Client(client_id=f"edge-{anchor_id}")
+        self.cli.connect_async(broker, port)
+        self.cli.loop_start()
+
+    def write(self, ev):
+        t = ev["type"]
+        if t in ("cs_distance", "cs_report"):
+            topic = f"edge/{self.anchor}/cs/connected"
+        elif t == "mesh_rx":
+            topic = f"edge/{self.anchor}/mesh/0x{ev['addr']:04X}"
+        elif t in ("lora_neighbour", "lora_beacon", "lora_message"):
+            topic = f"edge/{self.anchor}/lora/{ev.get('id', 'msg')}"
+        else:
+            return
+        self.cli.publish(topic, json.dumps(ev, ensure_ascii=False))
+
+    def publish_status(self, snapshot):
+        self.cli.publish(f"edge/{self.anchor}/status",
+                         json.dumps(snapshot, ensure_ascii=False), retain=True)
+
+
+# ── Serial I/O ───────────────────────────────────────────────────────────────
+
+class SerialLink(threading.Thread):
+    """Owns the port. Reads forever, reconnects on failure, slow-feeds writes."""
+
+    def __init__(self, port, on_event, state):
+        super().__init__(daemon=True, name="serial")
+        self.port_path = port
+        self.on_event = on_event
+        self.state = state
+        self._ser = None
+        self._wlock = threading.Lock()
+
+    def slow_send(self, text):
+        with self._wlock:
+            ser = self._ser
+            if ser is None:
+                raise IOError("serial not connected")
+            for ch in (text + "\n").encode():
+                ser.write(bytes([ch]))
+                time.sleep(0.02)
+
+    def run(self):
+        import serial  # pyserial
+        backoff = 2
+        asm = LineAssembler()
+        while True:
+            try:
+                self._ser = serial.Serial(self.port_path, 115200, timeout=1,
+                                          exclusive=True)
+                self.state.port_connected = True
+                self.on_event({"type": "port_open", "raw": self.port_path})
+                backoff = 2
+                while True:
+                    data = self._ser.read(4096)
+                    if not data:
+                        continue
+                    for line in asm.feed(data):
+                        ev = parse_line(line)
+                        if ev:
+                            self.on_event(ev)
+            except (OSError, Exception) as e:  # SerialException is OSError-ish
+                self.state.port_connected = False
+                try:
+                    if self._ser:
+                        self._ser.close()
+                except Exception:
+                    pass
+                self._ser = None
+                self.on_event({"type": "port_lost", "raw": str(e)})
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 30)
+
+
+# ── Long-message handling ────────────────────────────────────────────────────
+#
+# The board's shell imposes limits the dashboard must respect: the `pager
+# send` command takes at most 32 whitespace-separated arguments (prose dies
+# here first), the shell line buffer is 256 bytes, and the firmware caps one
+# message at 512 bytes. Quoting the text makes it a single shell argument,
+# and splitting keeps each piece inside the line buffer. Pieces go out
+# sequentially with a pause sized to the on-air time of a chunked message.
+
+SEND_PIECE_BYTES = 200
+SEND_PIECE_GAP_S = 8
+SEND_MAX_BYTES = 2000
+
+
+def split_utf8(text, max_bytes=SEND_PIECE_BYTES):
+    """Split into <=max_bytes UTF-8 pieces, preferring space boundaries."""
+    pieces = []
+    rest = text.strip()
+    while rest:
+        raw = rest.encode("utf-8")
+        if len(raw) <= max_bytes:
+            pieces.append(rest)
+            break
+        # decode with "ignore" drops any trailing partial character; since we
+        # advance `rest` by decoded characters, the dropped bytes are simply
+        # re-attempted as the head of the next piece.
+        piece = raw[:max_bytes].decode("utf-8", errors="ignore")
+        sp = piece.rfind(" ", max(0, len(piece) - 30))
+        if sp > 0:
+            piece = piece[:sp]
+        pieces.append(piece)
+        rest = rest[len(piece):].lstrip()
+    return pieces
+
+
+def shell_quote(text):
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+# ── HTTP ─────────────────────────────────────────────────────────────────────
+
+DASHBOARD_HTML = """<!doctype html><html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Edge Router — P10</title><style>
+:root{--bg:#0d1117;--card:#161b22;--line:#30363d;--fg:#e6edf3;--dim:#8b949e;
+--ok:#3fb950;--bad:#f85149;--accent:#58a6ff}
+*{box-sizing:border-box;margin:0}body{background:var(--bg);color:var(--fg);
+font:14px/1.5 -apple-system,'Apple SD Gothic Neo',sans-serif;padding:16px;max-width:960px;margin:auto}
+h1{font-size:18px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.pill{font-size:11px;padding:2px 10px;border-radius:99px;border:1px solid var(--line)}
+.pill.ok{color:var(--ok);border-color:var(--ok)}.pill.bad{color:var(--bad);border-color:var(--bad)}
+.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));margin-top:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px}
+.card h2{font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:8px}
+.big{font-size:44px;font-weight:700;color:var(--accent)}.big small{font-size:16px;color:var(--dim)}
+.sub{color:var(--dim);font-size:12px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+td,th{padding:4px 6px;text-align:left;border-bottom:1px solid var(--line)}
+th{color:var(--dim);font-weight:500}
+canvas{width:100%;height:64px;margin-top:8px}
+footer{margin-top:14px;color:var(--dim);font-size:11px}
+</style></head><body>
+<h1>🛰️ Edge Router <span id=anchor></span>
+ <span class=pill id=port>port</span><span class=pill id=cs>CS</span>
+ <span class=pill bad id=snd style="cursor:pointer">🔕 클릭해서 소리 켜기</span>
+ <span class=sub id=up></span></h1>
+<div class=grid>
+ <div class=card><h2>Channel Sounding 거리</h2>
+  <div class=big id=ifft>—<small> m</small></div>
+  <div class=sub id=csdetail></div><canvas id=spark width=600 height=96></canvas></div>
+ <div class=card><h2>LoRa 이웃</h2><table id=lora><tr><th>ID</th><th>RSSI</th><th>마지막 수신</th></tr></table></div>
+ <div class=card><h2>Mesh 피어</h2><table id=mesh><tr><th>주소</th><th>ID</th><th>RSSI</th><th>마지막 MHB</th></tr></table></div>
+ <div class=card style="grid-column:1/-1"><h2>LoRa 메시지</h2>
+  <div id=msgs style="max-height:220px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;margin-bottom:10px"></div>
+  <form id=sendform style="display:flex;gap:8px">
+   <input id=msgin placeholder="LoRa로 보낼 메시지 (페이저 메시 전체에 방송)" autocomplete=off
+    style="flex:1;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:8px 12px;font:inherit">
+   <button style="background:var(--accent);border:0;border-radius:8px;color:#0d1117;font-weight:600;padding:8px 18px;cursor:pointer">전송</button>
+  </form></div>
+</div>
+<footer id=counts></footer>
+<script>
+const hist=[];
+function age(t){const s=Date.now()/1e3-t;return s<60?`${s|0}초 전`:s<3600?`${s/60|0}분 전`:`${s/3600|0}시간 전`}
+function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
+// ---- 수신 차임: chime_webaudio.html의 "FM 합성 (원본 재현)" 프리셋 이식 ----
+const LN1000=Math.log(1000);
+const FM_PATCH={pairs:[
+{fc:3363.1,adb:0.0,t60:0.280,fm:1691.7,i0:0.0,iEnv:0.09,iTau:0.012},
+{fc:2513.2,adb:-13.0,t60:0.317,fm:841.8,i0:0.40,iEnv:0.38,iTau:0.015},
+{fc:2612.0,adb:-15.0,t60:0.045,fm:250.0,i0:0.0,iEnv:2.50,iTau:0.005}],
+sines:[{fc:1539.0,adb:-28.0,t60:0.440},{fc:7542.7,adb:-25.5,t60:0.262}],
+attack:0.0015,haas:0.00116};
+const mulberry32=s=>()=>{s|=0;s=s+0x6D2B79F5|0;let t=Math.imul(s^s>>>15,1|s);
+t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296};
+let actx=null;
+function fmStrike(ctx,dest,t0,tail,rand){
+const stop=t0+tail,jit=f=>t0+rand()/f;
+for(const p of FM_PATCH.pairs){
+const car=new OscillatorNode(ctx,{frequency:p.fc});
+const amp=new GainNode(ctx,{gain:0});
+const a=Math.pow(10,p.adb/20);
+amp.gain.setValueAtTime(0,t0);
+amp.gain.linearRampToValueAtTime(a,t0+FM_PATCH.attack);
+amp.gain.setTargetAtTime(0,t0+FM_PATCH.attack,p.t60/LN1000);
+if(p.iEnv>0||p.i0>0){
+const mod=new OscillatorNode(ctx,{frequency:p.fm});
+const dev=new GainNode(ctx);
+dev.gain.setValueAtTime((p.i0+p.iEnv)*p.fm,t0);
+dev.gain.setTargetAtTime(p.i0*p.fm,t0,p.iTau);
+mod.connect(dev).connect(car.frequency);
+mod.start(jit(p.fm));mod.stop(stop);}
+car.connect(amp).connect(dest);
+car.start(jit(p.fc));car.stop(stop);}
+for(const s of FM_PATCH.sines){
+const osc=new OscillatorNode(ctx,{frequency:s.fc});
+const amp=new GainNode(ctx,{gain:0});
+const a=Math.pow(10,s.adb/20);
+amp.gain.setValueAtTime(0,t0);
+amp.gain.linearRampToValueAtTime(a,t0+FM_PATCH.attack);
+amp.gain.setTargetAtTime(0,t0+FM_PATCH.attack,s.t60/LN1000);
+osc.connect(amp).connect(dest);
+osc.start(jit(s.fc));osc.stop(stop);}}
+function playChime(){
+if(!audioReady)return; // 잠금 상태에선 조용히 스킵 (배지가 안내)
+try{
+const ctx=actx,now=ctx.currentTime;
+const bus=new GainNode(ctx,{gain:0.55*0.8});
+const merger=new ChannelMergerNode(ctx,{numberOfInputs:2});
+const delay=new DelayNode(ctx,{delayTime:FM_PATCH.haas,maxDelayTime:0.01});
+bus.connect(merger,0,0);bus.connect(delay).connect(merger,0,1);
+merger.connect(ctx.destination);
+const rand=mulberry32(8),STRIKES=4,INTERVAL=0.128;
+const dur=(STRIKES-1)*INTERVAL+0.6;
+for(let k=0;k<STRIKES;k++)
+fmStrike(ctx,bus,now+0.02+k*INTERVAL,dur-k*INTERVAL,rand);
+}catch(e){}}
+let lastRxTs=null,audioReady=false;
+// 브라우저 오토플레이 정책: AudioContext는 반드시 사용자 제스처 안에서
+// 생성·재개해야 한다. 성공(state==='running')할 때까지 모든 클릭/키에서
+// 재시도하고, 잠금 상태는 헤더 배지로 보여준다.
+function tryUnlock(){
+if(audioReady)return;
+try{
+if(!actx)actx=new (window.AudioContext||window.webkitAudioContext)();
+actx.resume().then(()=>{
+if(actx.state==='running'){
+audioReady=true;
+const b=document.getElementById('snd');
+b.textContent='🔔 소리 켜짐';b.className='pill ok';b.style.cursor='default';
+// 확인음 없음 — 차임은 오직 수신 메시지에만 울린다
+}});
+}catch(e){}}
+addEventListener('pointerdown',tryUnlock);
+addEventListener('keydown',tryUnlock);
+function draw(){const c=document.getElementById('spark'),x=c.getContext('2d');
+x.clearRect(0,0,c.width,c.height);if(hist.length<2)return;
+const min=Math.min(...hist),max=Math.max(...hist),pad=(max-min)||1;
+x.beginPath();x.strokeStyle='#58a6ff';x.lineWidth=2;
+hist.forEach((v,i)=>{const px=i/(hist.length-1)*c.width,
+py=c.height-8-((v-min)/pad)*(c.height-16);i?x.lineTo(px,py):x.moveTo(px,py)});x.stroke()}
+async function tick(){try{
+const d=await (await fetch('/status')).json();
+document.getElementById('anchor').textContent=d.anchor_id;
+document.getElementById('up').textContent=`daemon ${(d.uptime_s/60)|0}분 · 보드 재부팅 ${d.board_boots}회`;
+const p=document.getElementById('port');p.textContent=d.port_connected?'시리얼 연결':'시리얼 끊김';
+p.className='pill '+(d.port_connected?'ok':'bad');
+const cs=document.getElementById('cs');cs.textContent=d.cs.connected?'CS 측정 중':'CS 끊김';
+cs.className='pill '+(d.cs.connected?'ok':'bad');
+if(d.cs.last){document.getElementById('ifft').innerHTML=d.cs.last.ifft.toFixed(2)+'<small> m</small>';
+document.getElementById('csdetail').textContent=
+`phase_slope ${d.cs.last.phase_slope?.toFixed(2)} m · rtt ${d.cs.last.rtt?.toFixed(2)} m · ${age(d.cs.last.ts)}`;
+hist.push(d.cs.last.ifft);if(hist.length>150)hist.shift();draw()}
+const lt=document.getElementById('lora');lt.innerHTML='<tr><th>ID</th><th>RSSI</th><th>마지막 수신</th></tr>';
+for(const[id,n]of Object.entries(d.lora_neighbours))
+lt.innerHTML+=`<tr><td>${id}</td><td>${n.rssi??'—'} dBm</td><td>${age(n.last_seen)}</td></tr>`;
+const mt=document.getElementById('mesh');mt.innerHTML='<tr><th>주소</th><th>ID</th><th>RSSI</th><th>마지막 MHB</th></tr>';
+for(const[a,m]of Object.entries(d.mesh_peers))
+mt.innerHTML+=`<tr><td>${a}</td><td>${m.id}</td><td>${m.rssi} dBm</td><td>${age(m.last_seen)}</td></tr>`;
+const mbox=document.getElementById('msgs');
+const stick=mbox.scrollTop+mbox.clientHeight>=mbox.scrollHeight-10;
+mbox.innerHTML=(d.lora_messages||[]).map(m=>{
+if(m.dir==='sys')
+return `<div style="align-self:center;color:var(--dim);font-size:11px;`+
+`padding:2px 0">${esc(m.text)} · ${age(m.ts)}</div>`;
+const tx=m.dir==='tx';
+const meta=tx?'송신':`${m.rssi??'?'} dBm`;
+return `<div style="align-self:${tx?'flex-end':'flex-start'};max-width:80%;`+
+`background:${tx?'#1f3a5f':'#21262d'};border:1px solid var(--line);`+
+`border-radius:10px;padding:5px 10px;font-size:13px">${esc(m.text)}`+
+`<span style="color:var(--dim);font-size:10px;margin-left:8px">${meta} · ${age(m.ts)}</span></div>`;
+}).join('');
+if(stick)mbox.scrollTop=mbox.scrollHeight;
+const rx=(d.lora_messages||[]).filter(m=>m.dir==='rx');
+const newest=rx.length?Math.max(...rx.map(m=>m.ts)):0;
+if(lastRxTs===null){lastRxTs=newest}          // 초기 로드: 과거분엔 침묵
+else if(newest>lastRxTs){lastRxTs=newest;playChime()}
+document.getElementById('counts').textContent='events: '+
+Object.entries(d.event_counts).map(([k,v])=>`${k} ${v}`).join(' · ');
+}catch(e){document.getElementById('port').className='pill bad'}}
+document.getElementById('sendform').addEventListener('submit',async ev=>{
+ev.preventDefault();
+const inp=document.getElementById('msgin'),text=inp.value.trim();
+if(!text)return;
+inp.disabled=true;
+try{await fetch('/send',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({text})});inp.value='';tick()}
+catch(e){alert('전송 실패: '+e)}
+inp.disabled=false;inp.focus();
+});
+tick();setInterval(tick,2000);
+</script></body></html>"""
+
+
+def make_handler(state, link):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):  # quiet
+            pass
+
+        def _json(self, code, obj):
+            body = json.dumps(obj, ensure_ascii=False).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/status":
+                self._json(200, state.snapshot())
+            elif self.path in ("/", "/index.html"):
+                body = DASHBOARD_HTML.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self._json(404, {"error": "not found"})
+
+        def do_POST(self):
+            if self.path != "/send":
+                return self._json(404, {"error": "not found"})
+            try:
+                n = int(self.headers.get("Content-Length", 0))
+                text = json.loads(self.rfile.read(n))["text"].strip()
+                if not text:
+                    return self._json(400, {"error": "empty message"})
+                if len(text.encode("utf-8")) > SEND_MAX_BYTES:
+                    return self._json(400, {"error":
+                                            f"too long (max {SEND_MAX_BYTES} bytes)"})
+                pieces = split_utf8(text)
+
+                def pump():
+                    total = len(pieces)
+                    for i, piece in enumerate(pieces, 1):
+                        tag = f"({i}/{total}) " if total > 1 else ""
+                        try:
+                            # base64 so non-ASCII survives the board's shell,
+                            # which silently drops raw bytes >= 0x80.
+                            b64 = base64.b64encode(
+                                (tag + piece).encode("utf-8")).decode()
+                            link.slow_send("pager sendb64 " + b64)
+                            state.add_message("tx", tag + piece)
+                        except Exception as e:
+                            state.add_message("tx", f"[전송 실패: {e}]")
+                            return
+                        if i < total:
+                            time.sleep(SEND_PIECE_GAP_S)
+
+                threading.Thread(target=pump, daemon=True).start()
+                self._json(200, {"ok": True, "pieces": len(pieces)})
+            except Exception as e:
+                self._json(500, {"error": str(e)})
+
+    return Handler
+
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+
+def load_config(path):
+    cfg = configparser.ConfigParser()
+    cfg["edge"] = {
+        "port": "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B42080090-if00",
+        "anchor_id": "P10",
+        "http_port": "8080",
+        "events_log": "/var/log/edge-router/events.jsonl",
+        "mqtt_broker": "",
+        "mqtt_port": "1883",
+    }
+    if path and os.path.exists(path):
+        cfg.read(path)
+    return cfg["edge"]
+
+
+def replay(path):
+    asm = LineAssembler()
+    with open(path, "rb") as fh:
+        for line in asm.feed(fh.read() + b"\n"):
+            ev = parse_line(line)
+            if ev:
+                ev["ts"] = None
+                print(json.dumps(ev, ensure_ascii=False))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--config", default="/etc/edge-router.conf")
+    ap.add_argument("--replay", metavar="FILE", help="parse a captured log and exit")
+    ap.add_argument("--port", help="serial port override")
+    args = ap.parse_args()
+
+    if args.replay:
+        replay(args.replay)
+        return 0
+
+    cfg = load_config(args.config)
+    port = args.port or cfg["port"]
+    state = State(cfg["anchor_id"])
+    jsonl = JsonlSink(cfg["events_log"])
+    mqtt = None
+    if cfg["mqtt_broker"]:
+        mqtt = MqttSink(cfg["mqtt_broker"], int(cfg["mqtt_port"]), cfg["anchor_id"])
+
+    def on_event(ev):
+        ev = dict(ev, ts=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+        state.apply(ev)
+        jsonl.write(ev)
+        if mqtt:
+            mqtt.write(ev)
+
+    link = SerialLink(port, on_event, state)
+    link.start()
+
+    if mqtt:
+        def status_loop():
+            while True:
+                time.sleep(30)
+                mqtt.publish_status(state.snapshot())
+        threading.Thread(target=status_loop, daemon=True).start()
+
+    httpd = ThreadingHTTPServer(("0.0.0.0", int(cfg["http_port"])),
+                                make_handler(state, link))
+    print(f"edge-router up: anchor={cfg['anchor_id']} port={port} "
+          f"http=:{cfg['http_port']}", flush=True)
+    httpd.serve_forever()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

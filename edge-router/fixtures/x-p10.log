@@ -1,0 +1,44 @@
+FF�cFF�cFF�cFF�cF[�cFF�cFF�cBB�cFF�SB�SB�cFF�cFF�cFF�gkV�bVcFF�cBB�c�B�SF�cBF�cFF�cBF�cB[�cFF�cF�cBBcBB�c�F�cBB�cFF�cFB�cFF�cFF�cFF�cB[�cBScBF�cBF�cBF�BF�cF[�SB�B�SB[�cF[�cFF�cBB�cF[�cFF�SF�cFF�SFB�cB�cFF�c��*** Booting nRF Connect SDK v3.4.0-99553055607b ***
+*** Using Zephyr OS v4.4.0-bf801e4e3d19 ***
+I: ME25LS02 LoRa pager starting
+I: 4 Sectors of 4096 bytes
+I: alloc wra: 0, fd0
+I: data wra: 0, 0
+I: node_id=P10 sender_id=me25ls02
+[m
+[1;32mpager:~$ [mI: SF9 BW125000 CR4/6 freq=922000000 Hz power=22 dBm -> ToA(80B)=525 ms, eof_timeout=3150 ms
+I: SoftDevice Controller build revision: 
+I: c8 da 30 98 f9 f0 34 a4 |..0...4.
+I: 4b 6e ba d3 08 19 cc 0c |Kn......
+I: ea 51 da 47             |.Q.G    
+I: HW Platform: Nordic Semiconductor (0x0002)
+I: HW Variant: nRF54Lx (0x0005)
+I: Firmware: Standard Bluetooth controller (0x00) Version 200.12506 Build 888207768
+I: HCI transport: SDC
+I: Identity: E2:35:41:58:81:BD (random)
+I: HCI: version 6.3 (0x11) revision 0x3039, manufacturer 0x0059
+I: LMP: version 6.3 (0x11) subver 0x3039
+I: Primary Element: 0x0010
+I: scanning for "ME25LS02 CS Reflector"
+I: mesh node 0x0010 up, group 0xC000, MHB every 15 s
+I: node "P10" ready
+I: <<< mesh MHB "P11" from 0x0011 (ttl 7, rssi -39)
+I: LoRa mesh up
+I: new neighbour "P11" (reported rssi -43 dBm)
+I: <<< beacon from "P11" (reported rssi -43 dBm)
+I: <<< mesh MHB "P10" from 0x0010 (ttl 7, rssi 0)
+I: >>> mesh MHB "P10" -> 0xC000
+I: <<< mesh MHB "P11" from 0x0011 (ttl 7, rssi -48)
+I: new neighbour "맛밤" (reported rssi 0 dBm)
+I: <<< beacon from "맛밤"
+I: <<< mesh MHB "P10" from 0x0010 (ttl 7, rssi 0)
+I: >>> mesh MHB "P10" -> 0xC000
+I: <<< mesh MHB "P11" from 0x0011 (ttl 7, rssi -43)
+I: <<< mesh MHB "P10" from 0x0010 (ttl 7, rssi 0)
+I: >>> mesh MHB "P10" -> 0xC000
+I: <<< mesh MHB "P11" from 0x0011 (ttl 7, rssi -41)
+I: <<< mesh MHB "P10" from 0x0010 (ttl 7, rssi 0)
+I: >>> mesh MHB "P10" -> 0xC000
+I: >>> HB	P10	rssi=-34
+I: <<< mesh MHB "P11" from 0x0011 (ttl 7, rssi -41)
+I: <<< beacon from "P11" (reported rssi -43 dBm)

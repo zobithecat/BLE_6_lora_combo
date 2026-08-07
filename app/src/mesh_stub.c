@@ -1,0 +1,233 @@
+/*
+ * Bluetooth Mesh bench node — self-provisioning demo mesh.
+ *
+ * Forms a real mesh between bench boards with NO external provisioner:
+ * every node provisions itself at boot with the same fixed test net/app key
+ * and a unicast address derived from its pager node id ("P10" -> 0x0010).
+ * A tiny vendor model then publishes a heartbeat ("MHB <id>") to the
+ * all-bench group every MHB_PERIOD, and logs every heartbeat it hears —
+ * visible proof on the console that mesh traffic flows (and, with three or
+ * more nodes spread out, that relaying works).
+ *
+ * The keys below are fixed and public: bench use only. Production mesh gets
+ * a real provisioner and per-network keys.
+ *
+ * Enabled by CONFIG_APP_MESH_STUB (see mesh-test.conf).
+ */
+
+#include "node_cfg.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include <zephyr/bluetooth/mesh.h>
+#include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
+#include <zephyr/settings/settings.h>
+
+LOG_MODULE_REGISTER(mesh_stub, CONFIG_APP_LOG_LEVEL);
+
+#define CID_BENCH 0x05F1 /* Zephyr's test company id, as in upstream samples */
+#define MHB_MODEL_ID 0x0001
+#define MHB_GROUP_ADDR 0xC000
+#define MHB_PERIOD K_SECONDS(15)
+
+#define OP_MHB BT_MESH_MODEL_OP_3(0x0A, CID_BENCH)
+
+static const uint8_t net_key[16] = "me25-bench-netk";
+static const uint8_t app_key[16] = "me25-bench-appk";
+static const uint8_t dev_key[16] = "me25-bench-devk";
+
+/* "P10" -> 0x0010. Anything unparseable lands on 0x00FE so it still joins. */
+static uint16_t own_addr(void)
+{
+	const char *id = node_cfg_node_id();
+	long v = strtol(id + 1, NULL, 16);
+
+	return (v > 0 && v < 0x7FFF) ? (uint16_t)v : 0x00FE;
+}
+
+static int mhb_recv(const struct bt_mesh_model *model, struct bt_mesh_msg_ctx *ctx,
+		    struct net_buf_simple *buf)
+{
+	ARG_UNUSED(model);
+
+	char text[24] = "";
+	size_t n = MIN(buf->len, sizeof(text) - 1);
+
+	memcpy(text, buf->data, n);
+	LOG_INF("<<< mesh MHB \"%s\" from 0x%04X (ttl %u, rssi %d)", text, ctx->addr,
+		ctx->recv_ttl, ctx->recv_rssi);
+	return 0;
+}
+
+static const struct bt_mesh_model_op mhb_ops[] = {
+	{ OP_MHB, BT_MESH_LEN_MIN(1), mhb_recv },
+	BT_MESH_MODEL_OP_END,
+};
+
+static struct bt_mesh_cfg_cli cfg_cli;
+static struct bt_mesh_health_srv health_srv;
+
+BT_MESH_HEALTH_PUB_DEFINE(health_pub, 0);
+
+static struct bt_mesh_model root_models[] = {
+	BT_MESH_MODEL_CFG_SRV,
+	BT_MESH_MODEL_CFG_CLI(&cfg_cli),
+	BT_MESH_MODEL_HEALTH_SRV(&health_srv, &health_pub),
+};
+
+static struct bt_mesh_model vnd_models[] = {
+	BT_MESH_MODEL_VND(CID_BENCH, MHB_MODEL_ID, mhb_ops, NULL, NULL),
+};
+
+static const struct bt_mesh_elem elements[] = {
+	BT_MESH_ELEM(0, root_models, vnd_models),
+};
+
+static const struct bt_mesh_comp comp = {
+	.cid = CID_BENCH,
+	.elem = elements,
+	.elem_count = ARRAY_SIZE(elements),
+};
+
+static const uint8_t dev_uuid[16] = { 0xe2, 0x55 };
+
+static const struct bt_mesh_prov prov = {
+	.uuid = dev_uuid,
+};
+
+/* Bind the app key and group subscription onto ourselves with the config
+ * client. Every status is checked: a half-configured mesh node "works" just
+ * well enough to waste a day.
+ */
+static int self_configure(uint16_t addr)
+{
+	uint8_t status;
+	int err;
+
+	err = bt_mesh_cfg_cli_app_key_add(0, addr, 0, 0, app_key, &status);
+	if (err || status) {
+		LOG_ERR("app key add failed (err %d status %u)", err, status);
+		return err ? err : -EIO;
+	}
+
+	err = bt_mesh_cfg_cli_mod_app_bind_vnd(0, addr, addr, 0, MHB_MODEL_ID, CID_BENCH,
+					       &status);
+	if (err || status) {
+		LOG_ERR("model app bind failed (err %d status %u)", err, status);
+		return err ? err : -EIO;
+	}
+
+	err = bt_mesh_cfg_cli_mod_sub_add_vnd(0, addr, addr, MHB_GROUP_ADDR, MHB_MODEL_ID,
+					      CID_BENCH, &status);
+	if (err || status) {
+		LOG_ERR("group subscribe failed (err %d status %u)", err, status);
+		return err ? err : -EIO;
+	}
+
+	return 0;
+}
+
+static K_SEM_DEFINE(mhb_kick_sem, 0, 1);
+
+/* Ask for an immediate heartbeat. Called by the CS layer the moment a link
+ * drops: with this SDC the reflector's mesh advertising only gets through
+ * while neither the connectable adv nor the CS link is active, and that
+ * window is exactly when the sweep-mode anchor is listening. Publishing on
+ * the kick instead of a free-running 15 s timer makes the two windows meet
+ * instead of relying on luck.
+ */
+void mesh_stub_kick(void)
+{
+	k_sem_give(&mhb_kick_sem);
+}
+
+static void mhb_thread(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	while (true) {
+		(void)k_sem_take(&mhb_kick_sem, MHB_PERIOD);
+
+		if (!bt_mesh_is_provisioned()) {
+			continue;
+		}
+
+		const char *id = node_cfg_node_id();
+
+		BT_MESH_MODEL_BUF_DEFINE(msg, OP_MHB, 24);
+		bt_mesh_model_msg_init(&msg, OP_MHB);
+		net_buf_simple_add_mem(&msg, id, strlen(id));
+
+		struct bt_mesh_msg_ctx ctx = {
+			.net_idx = 0,
+			.app_idx = 0,
+			.addr = MHB_GROUP_ADDR,
+			.send_ttl = BT_MESH_TTL_DEFAULT,
+		};
+
+		int err = bt_mesh_model_send(&vnd_models[0], &ctx, &msg, NULL, NULL);
+
+		if (err) {
+			LOG_WRN("mesh MHB send failed (err %d)", err);
+		} else {
+			LOG_INF(">>> mesh MHB \"%s\" -> 0x%04X", id, MHB_GROUP_ADDR);
+		}
+	}
+}
+
+K_THREAD_DEFINE(mhb_tid, 2048, mhb_thread, NULL, NULL, NULL, 8, 0, 0);
+
+int mesh_stub_start(void)
+{
+	uint16_t addr = own_addr();
+	int err = bt_mesh_init(&prov, &comp);
+
+	if (err) {
+		LOG_ERR("mesh init failed (err %d)", err);
+		return err;
+	}
+
+	if (IS_ENABLED(CONFIG_SETTINGS)) {
+		settings_load();
+	}
+
+	err = bt_mesh_provision(net_key, 0, 0, 0, addr, dev_key);
+	if (err == -EALREADY && elements[0].rt->addr != addr) {
+		/* Provisioning restored from settings, but under a different
+		 * unicast address than the node id demands — happens when the
+		 * first boot after an NVS wipe provisions under the default id
+		 * before `pager cfg node-id` runs. Two nodes sharing an address
+		 * silently poison the whole network, so reset and start over.
+		 */
+		LOG_WRN("stored mesh addr 0x%04X != 0x%04X — re-provisioning",
+			elements[0].rt->addr, addr);
+		bt_mesh_reset();
+		err = bt_mesh_provision(net_key, 0, 0, 0, addr, dev_key);
+	}
+	if (err && err != -EALREADY) {
+		LOG_ERR("self-provision failed (err %d)", err);
+		return err;
+	}
+	if (err == -EALREADY) {
+		LOG_INF("mesh provisioning restored from settings");
+	}
+
+	/* Run the app-key bind and subscription EVERY boot, restored or not.
+	 * The config messages are idempotent (re-adding the identical key or
+	 * bind returns success), and a settings restore that came back without
+	 * them leaves a node that advertises but silently cannot publish —
+	 * observed on hardware 2026-08-07 after a power-drop reboot.
+	 */
+	err = self_configure(addr);
+	if (err) {
+		return err;
+	}
+
+	LOG_INF("mesh node 0x%04X up, group 0x%04X, MHB every %d s", addr, MHB_GROUP_ADDR,
+		(int)(k_ticks_to_ms_floor64(MHB_PERIOD.ticks) / 1000));
+	return 0;
+}

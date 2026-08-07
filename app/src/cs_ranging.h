@@ -1,0 +1,59 @@
+#pragma once
+/* ───────────────────────────────────────────────────────────────────────────
+ * Bluetooth Channel Sounding — short-range precise ranging against one peer.
+ *
+ * The role is fixed at build time (CONFIG_APP_CS_ROLE_*), because the
+ * SoftDevice Controller's initiator-only / reflector-only options are what
+ * keep the build small enough to share the SoC with the LoRa stack. Flash one
+ * module as initiator, its partner as reflector.
+ *
+ * Only the initiator computes distances; a reflector build answers sounding
+ * steps and reports nothing. Both roles present the same API so the shell and
+ * the beacon path do not have to care which image they are running on.
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+#include <stdbool.h>
+#include <stddef.h>
+
+/* Distances in metres, from the three estimators the CS distance engine runs.
+ * Any of them may be NAN when that method had no usable data this round:
+ *   ifft         inverse-FFT over the phase measurements. Usually the best.
+ *   phase_slope  linear fit of phase against frequency. Cheap, more fragile.
+ *   rtt          round-trip time. Coarse, but it does not care about
+ *                multipath the way the phase methods do.
+ */
+struct cs_distance {
+	float ifft;
+	float phase_slope;
+	float rtt;
+};
+
+/* Brings up Bluetooth and starts the configured role. Returns 0, or -errno.
+ * On a CONFIG_APP_CS_ROLE_NONE build this succeeds and does nothing.
+ */
+int cs_ranging_start(void);
+
+/* True while an ACL connection to the ranging peer is up. */
+bool cs_ranging_connected(void);
+
+/* Latest median-filtered estimate. False if nothing valid has arrived yet,
+ * which is always the case on a reflector build.
+ */
+bool cs_ranging_distance(struct cs_distance *out);
+
+/* Single best number to show a human, in metres: ifft if it is finite,
+ * else phase_slope, else rtt. False if none of them are.
+ */
+bool cs_ranging_best_distance(float *out_m);
+
+/* Human-readable one-liner for the shell and the LoRa beacon. Always
+ * NUL-terminates.
+ */
+void cs_ranging_status(char *out, size_t out_sz);
+
+/* Retune the initiator's sweep at runtime (seconds connected per peer /
+ * mesh-listening gap between connections). Takes effect from the next sweep
+ * cycle. No-op on reflector and lora-only builds. Values are clamped to the
+ * same ranges as the Kconfig options.
+ */
+void cs_ranging_set_sweep(unsigned int connected_s, unsigned int gap_s);

@@ -1,0 +1,313 @@
+/*
+ * Channel Sounding Reflector with Ranging Responder.
+ *
+ * Derived from nRF Connect SDK's samples/bluetooth/channel_sounding/
+ * ras_reflector (Copyright (c) 2024 Nordic Semiconductor ASA,
+ * LicenseRef-Nordic-5-Clause). Changes from the sample:
+ *   - runs in its own thread so main() can drive the LoRa link
+ *   - no DK LEDs (the module has none)
+ *   - a disconnect restarts advertising instead of rebooting the SoC, which
+ *     would take the LoRa side down with it
+ */
+
+#include "cs_ranging.h"
+
+#include <errno.h>
+#include <stdio.h>
+
+#include <zephyr/kernel.h>
+#include <zephyr/types.h>
+#include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/cs.h>
+#include <zephyr/bluetooth/uuid.h>
+#include <zephyr/sys/byteorder.h>
+#include <bluetooth/services/ras.h>
+
+#include <zephyr/logging/log.h>
+LOG_MODULE_REGISTER(cs_reflector, CONFIG_APP_LOG_LEVEL);
+
+#define CS_THREAD_STACK_SIZE 2048
+#define CS_THREAD_PRIORITY   5
+
+static K_SEM_DEFINE(sem_connected, 0, 1);
+static K_SEM_DEFINE(sem_disconnected, 0, 1);
+static K_SEM_DEFINE(sem_config, 0, 1);
+
+static struct bt_conn *connection;
+static atomic_t peer_connected;
+
+static const struct bt_data ad[] = {
+	BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
+	BT_DATA_BYTES(BT_DATA_UUID16_ALL, BT_UUID_16_ENCODE(BT_UUID_RANGING_SERVICE_VAL)),
+	BT_DATA(BT_DATA_NAME_COMPLETE, CONFIG_BT_DEVICE_NAME, sizeof(CONFIG_BT_DEVICE_NAME) - 1),
+};
+
+static void connected_cb(struct bt_conn *conn, uint8_t err)
+{
+	char addr[BT_ADDR_LE_STR_LEN];
+
+	(void)bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
+	LOG_INF("connected to %s (err 0x%02X)", addr, err);
+
+	if (err) {
+		/* Failed connection establishment. No reference was ever taken
+		 * on this conn — unreffing it underflows the refcount and
+		 * asserts in host/conn.c (same bug class as the initiator's).
+		 */
+		return;
+	}
+
+	connection = bt_conn_ref(conn);
+	atomic_set(&peer_connected, 1);
+	k_sem_give(&sem_connected);
+}
+
+static void disconnected_cb(struct bt_conn *conn, uint8_t reason)
+{
+	ARG_UNUSED(conn);
+
+	LOG_INF("disconnected (reason 0x%02X)", reason);
+
+	/* Release only the reference we took in connected_cb. */
+	if (connection != NULL) {
+		bt_conn_unref(connection);
+	}
+	connection = NULL;
+	atomic_set(&peer_connected, 0);
+
+	/* Clear any config wait the worker thread may be parked on, so it can
+	 * fall through to restarting advertising.
+	 */
+	k_sem_reset(&sem_config);
+	k_sem_give(&sem_disconnected);
+}
+
+static void remote_capabilities_cb(struct bt_conn *conn, uint8_t status,
+				   struct bt_conn_le_cs_capabilities *params)
+{
+	ARG_UNUSED(conn);
+	ARG_UNUSED(params);
+
+	if (status == BT_HCI_ERR_SUCCESS) {
+		LOG_INF("CS capability exchange completed");
+	} else {
+		LOG_WRN("CS capability exchange failed (HCI status 0x%02x)", status);
+	}
+}
+
+static void config_create_cb(struct bt_conn *conn, uint8_t status,
+			     struct bt_conn_le_cs_config *config)
+{
+	ARG_UNUSED(conn);
+
+	if (status != BT_HCI_ERR_SUCCESS) {
+		LOG_WRN("CS config creation failed (HCI status 0x%02x)", status);
+		return;
+	}
+
+	LOG_INF("CS config %u created: mode %u, role %u, %u..%u main-mode steps",
+		config->id, config->mode, config->role, config->min_main_mode_steps,
+		config->max_main_mode_steps);
+
+	k_sem_give(&sem_config);
+}
+
+static void security_enable_cb(struct bt_conn *conn, uint8_t status)
+{
+	ARG_UNUSED(conn);
+
+	if (status == BT_HCI_ERR_SUCCESS) {
+		LOG_INF("CS security enabled");
+	} else {
+		LOG_WRN("CS security enable failed (HCI status 0x%02x)", status);
+	}
+}
+
+static void procedure_enable_cb(struct bt_conn *conn, uint8_t status,
+				struct bt_conn_le_cs_procedure_enable_complete *params)
+{
+	ARG_UNUSED(conn);
+
+	if (status != BT_HCI_ERR_SUCCESS) {
+		LOG_WRN("CS procedure enable failed (HCI status 0x%02x)", status);
+		return;
+	}
+
+	if (params->state == 1) {
+		LOG_INF("CS procedures enabled: config %u, %u us subevents, "
+			"procedure interval %u",
+			params->config_id, params->subevent_len, params->procedure_interval);
+	} else {
+		LOG_INF("CS procedures disabled");
+	}
+}
+
+BT_CONN_CB_DEFINE(conn_cb) = {
+	.connected = connected_cb,
+	.disconnected = disconnected_cb,
+	.le_cs_read_remote_capabilities_complete = remote_capabilities_cb,
+	.le_cs_config_complete = config_create_cb,
+	.le_cs_security_enable_complete = security_enable_cb,
+	.le_cs_procedure_enable_complete = procedure_enable_cb,
+};
+
+/* Plain legacy-API advertising. An owned ext-adv instance was tried to dodge
+ * the mesh -ENOMEM contention but broke re-advertising after disconnects;
+ * legacy start/stop survived 9 sweep cycles in a row, so it stays. The mesh
+ * TX contention is handled by timing instead — see the kick in the worker.
+ */
+static int advertising_start(void)
+{
+	int err = bt_le_adv_start(BT_LE_ADV_CONN_FAST_2, ad, ARRAY_SIZE(ad), NULL, 0);
+
+	if (err && err != -EALREADY) {
+		LOG_ERR("advertising failed to start (err %d)", err);
+		return err;
+	}
+
+	LOG_INF("advertising as \"%s\"", CONFIG_BT_DEVICE_NAME);
+	return 0;
+}
+
+static void cs_reflector_thread(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	while (true) {
+		if (advertising_start() != 0) {
+			k_sleep(K_SECONDS(5));
+			continue;
+		}
+
+		/* Wait for a peer — but never forever. After a messy disconnect
+		 * (initiator reflashed/rebooted mid-link) the advertiser can die
+		 * while the API keeps answering -EALREADY, leaving a node that
+		 * claims to advertise with a silent radio; happened twice on
+		 * hardware during rapid sweep reconnects. Cycling the advertiser
+		 * whenever no peer shows up within 30 s makes that state
+		 * self-healing instead of reboot-only.
+		 */
+		while (k_sem_take(&sem_connected, K_SECONDS(30)) != 0) {
+			LOG_WRN("no peer in 30 s — cycling the advertiser");
+			(void)bt_le_adv_stop();
+			if (advertising_start() != 0) {
+				k_sleep(K_SECONDS(5));
+			}
+		}
+
+		const struct bt_le_cs_set_default_settings_param default_settings = {
+			.enable_initiator_role = false,
+			.enable_reflector_role = true,
+			.cs_sync_antenna_selection = BT_LE_CS_ANTENNA_SELECTION_OPT_REPETITIVE,
+			.max_tx_power = BT_HCI_OP_LE_CS_MAX_MAX_TX_POWER,
+		};
+
+		int err = bt_le_cs_set_default_settings(connection, &default_settings);
+
+		if (err) {
+			LOG_ERR("failed to configure default CS settings (err %d)", err);
+		}
+
+		/* The initiator drives config creation; wait for it, but give up if
+		 * the link drops first so we get back to advertising.
+		 */
+		if (k_sem_take(&sem_config, K_SECONDS(30)) != 0) {
+			LOG_WRN("no CS config from the initiator within 30 s");
+			goto wait_disconnect;
+		}
+
+		const struct bt_le_cs_set_procedure_parameters_param procedure_params = {
+			.config_id = 0,
+			.max_procedure_len = 1000,
+			.min_procedure_interval = 1,
+			.max_procedure_interval = 100,
+			.max_procedure_count = 0,
+			.min_subevent_len = 10000,
+			.max_subevent_len = 75000,
+			.tone_antenna_config_selection = BT_LE_CS_TONE_ANTENNA_CONFIGURATION_A1_B1,
+			.phy = BT_LE_CS_PROCEDURE_PHY_2M,
+			.tx_power_delta = 0x80,
+			.preferred_peer_antenna = BT_LE_CS_PROCEDURE_PREFERRED_PEER_ANTENNA_1,
+			.snr_control_initiator = BT_LE_CS_SNR_CONTROL_NOT_USED,
+			.snr_control_reflector = BT_LE_CS_SNR_CONTROL_NOT_USED,
+		};
+
+		err = bt_le_cs_set_procedure_parameters(connection, &procedure_params);
+		if (err) {
+			LOG_ERR("failed to set procedure parameters (err %d)", err);
+		}
+
+wait_disconnect:
+		k_sem_take(&sem_disconnected, K_FOREVER);
+		k_sem_reset(&sem_connected);
+
+#if defined(CONFIG_APP_MESH_STUB)
+		/* The link just dropped: the sweep-mode anchor is opening its
+		 * mesh listening window right now, and OUR mesh advertising
+		 * only works while neither the CS link nor the connectable adv
+		 * is active. Publish a heartbeat into that gap before touching
+		 * the advertiser again.
+		 */
+		{
+			extern void mesh_stub_kick(void);
+
+			k_sleep(K_SECONDS(1));
+			mesh_stub_kick();
+			k_sleep(K_SECONDS(2));
+		}
+#endif
+	}
+}
+
+K_THREAD_STACK_DEFINE(cs_thread_stack, CS_THREAD_STACK_SIZE);
+static struct k_thread cs_thread;
+
+int cs_ranging_start(void)
+{
+	int err = bt_enable(NULL);
+
+	if (err) {
+		LOG_ERR("Bluetooth init failed (err %d)", err);
+		return err;
+	}
+
+	k_thread_create(&cs_thread, cs_thread_stack, CS_THREAD_STACK_SIZE, cs_reflector_thread,
+			NULL, NULL, NULL, CS_THREAD_PRIORITY, 0, K_NO_WAIT);
+	k_thread_name_set(&cs_thread, "cs_reflector");
+
+	return 0;
+}
+
+bool cs_ranging_connected(void)
+{
+	return atomic_get(&peer_connected) == 1;
+}
+
+bool cs_ranging_distance(struct cs_distance *out)
+{
+	ARG_UNUSED(out);
+	/* Only the initiator runs the distance engine. */
+	return false;
+}
+
+bool cs_ranging_best_distance(float *out_m)
+{
+	ARG_UNUSED(out_m);
+	return false;
+}
+
+void cs_ranging_status(char *out, size_t out_sz)
+{
+	snprintf(out, out_sz, "reflector, %s",
+		 cs_ranging_connected() ? "connected" : "advertising");
+}
+
+void cs_ranging_set_sweep(unsigned int connected_s, unsigned int gap_s)
+{
+	/* The initiator drives the sweep; a reflector just follows. */
+	ARG_UNUSED(connected_s);
+	ARG_UNUSED(gap_s);
+}

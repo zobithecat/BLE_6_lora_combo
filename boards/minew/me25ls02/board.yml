@@ -1,0 +1,6 @@
+board:
+  name: me25ls02
+  full_name: Minew ME25LS02 (nRF54L15 + LLCC68)
+  vendor: minew
+  socs:
+    - name: nrf54l15

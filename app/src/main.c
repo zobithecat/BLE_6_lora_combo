@@ -1,0 +1,158 @@
+/*
+ * ME25LS02 — LoRa pager + Bluetooth Channel Sounding.
+ *
+ * Two radios with complementary weaknesses. LoRa reaches kilometres but can
+ * only tell you a peer is "somewhere out there" with an RSSI that multipath
+ * makes nearly meaningless as a distance. Channel Sounding measures distance
+ * to well under a metre but only while the peer is in Bluetooth range. This
+ * node runs both and, on an initiator build, folds the CS distance into its
+ * LoRa beacons so the rest of the mesh learns how far apart two locally-paired
+ * nodes actually are.
+ */
+
+#include "cs_ranging.h"
+#include "lora_link.h"
+#include "node_cfg.h"
+
+#include <stdio.h>
+
+#include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
+
+LOG_MODULE_REGISTER(main, CONFIG_APP_LOG_LEVEL);
+
+/* How often the CS distance is copied into the beacon payload. Beacons go out
+ * once a minute by default, so sampling every few seconds is plenty.
+ */
+#define CS_BRIDGE_INTERVAL_MS 5000
+
+static void on_lora_message(const char *text)
+{
+	int16_t rssi;
+	int8_t snr;
+
+	if (lora_link_last_signal(&rssi, &snr)) {
+		LOG_INF("message [%d dBm / %d dB]: %s", rssi, snr, text);
+	} else {
+		LOG_INF("message: %s", text);
+	}
+
+	/* System broadcasts: operational commands carried as ordinary LoRa
+	 * messages, so the dashboard (or any pager) can retune the whole fleet
+	 * with one send. Deliberately unauthenticated for the bench — anyone on
+	 * the private-sync-word mesh is trusted. Revisit before production.
+	 *
+	 *   "SYS CSRATE <connected_s> <gap_s>"  — sweep timing (initiators)
+	 */
+	unsigned int a, b;
+
+	if (sscanf(text, "SYS CSRATE %u %u", &a, &b) == 2) {
+		cs_ranging_set_sweep(a, b);
+	}
+}
+
+static void on_lora_connection(bool connected)
+{
+	LOG_INF("LoRa mesh %s", connected ? "up" : "down");
+}
+
+#if defined(CONFIG_APP_CS_BRIDGE_TO_LORA)
+/* "3.42m", or "-" when this estimator produced nothing this round. Integer
+ * maths so it does not depend on libc float formatting.
+ */
+static void fmt_metres(char *out, size_t out_sz, float m)
+{
+	if (m != m) { /* NAN */
+		(void)snprintf(out, out_sz, "-");
+		return;
+	}
+
+	int cm = (int)(m * 100.0f + 0.5f);
+
+	(void)snprintf(out, out_sz, "%d.%02dm", cm / 100, cm % 100);
+}
+
+static void cs_bridge_thread(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	int64_t last_report_ms = 0;
+
+	while (true) {
+		k_sleep(K_MSEC(CS_BRIDGE_INTERVAL_MS));
+
+		float metres;
+		bool have_fix = cs_ranging_connected() && cs_ranging_best_distance(&metres);
+
+		lora_link_set_cs_distance(have_fix ? metres : 0.0f, have_fix);
+
+		/* Full measurement line as a one-shot LoRa message, so anyone on
+		 * the pager mesh can watch the ranging live without a debugger.
+		 */
+		if (CONFIG_APP_CS_LORA_REPORT_INTERVAL_S > 0 && have_fix &&
+		    (k_uptime_get() - last_report_ms) >=
+			    (int64_t)CONFIG_APP_CS_LORA_REPORT_INTERVAL_S * 1000) {
+			struct cs_distance d;
+
+			if (cs_ranging_distance(&d)) {
+				char ifft[16], ps[16], rtt[16];
+				char line[LORA_MAX_LINE_BYTES + 1];
+
+				fmt_metres(ifft, sizeof(ifft), d.ifft);
+				fmt_metres(ps, sizeof(ps), d.phase_slope);
+				fmt_metres(rtt, sizeof(rtt), d.rtt);
+				(void)snprintf(line, sizeof(line), "CS ifft=%s ps=%s rtt=%s",
+					       ifft, ps, rtt);
+
+				if (lora_link_send_line(line) == 0) {
+					last_report_ms = k_uptime_get();
+				}
+			}
+		}
+	}
+}
+
+K_THREAD_DEFINE(cs_bridge_tid, 2048, cs_bridge_thread, NULL, NULL, NULL, 9, 0, 0);
+#endif /* CONFIG_APP_CS_BRIDGE_TO_LORA */
+
+int main(void)
+{
+	LOG_INF("ME25LS02 LoRa pager starting");
+
+	/* Best effort: a settings failure just means we run on the compiled-in
+	 * defaults, which is far better than refusing to boot.
+	 */
+	(void)node_cfg_init();
+
+	lora_link_set_callbacks(on_lora_message, on_lora_connection);
+
+	int err = lora_link_init();
+
+	if (err) {
+		LOG_ERR("LoRa init failed (err %d) — continuing without it", err);
+	}
+
+	err = cs_ranging_start();
+	if (err) {
+		LOG_ERR("Channel Sounding start failed (err %d)", err);
+	}
+
+#if defined(CONFIG_APP_MESH_STUB)
+	{
+		/* Needs the Bluetooth stack, which cs_ranging_start brought up. */
+		extern int mesh_stub_start(void);
+
+		err = mesh_stub_start();
+		if (err) {
+			LOG_ERR("mesh stub start failed (err %d)", err);
+		}
+	}
+#endif
+
+	LOG_INF("node \"%s\" ready", node_cfg_node_id());
+
+	/* Everything runs on the link and ranging threads from here. */
+	return 0;
+}

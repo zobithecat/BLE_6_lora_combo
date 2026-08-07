@@ -1,0 +1,1217 @@
+/*
+ * Channel Sounding Initiator with Ranging Requestor.
+ *
+ * Derived from nRF Connect SDK's samples/bluetooth/channel_sounding/
+ * ras_initiator (Copyright (c) 2024 Nordic Semiconductor ASA,
+ * LicenseRef-Nordic-5-Clause). The measurement path — subevent capture, step
+ * parsing, IQ accumulation, the distance engine and the median filter — is the
+ * sample's, kept as-is because it is the part that has been validated against
+ * real hardware. What changed is the orchestration around it:
+ *
+ *   - the linear main() became a restartable thread, so main() is free to run
+ *     the LoRa link
+ *   - a disconnect rescans instead of rebooting the SoC (the sample reboots;
+ *     here that would take the LoRa pager down with it)
+ *   - results are published through cs_ranging.h instead of only being logged
+ *   - no DK LEDs — the module has none
+ */
+
+#include "cs_ranging.h"
+
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <zephyr/kernel.h>
+#include <zephyr/types.h>
+#include <zephyr/sys/byteorder.h>
+#include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/cs.h>
+#include <zephyr/bluetooth/gatt.h>
+#include <bluetooth/scan.h>
+#include <bluetooth/gatt_dm.h>
+#include <bluetooth/cs_de.h>
+#include <bluetooth/services/ras.h>
+
+#include <zephyr/logging/log.h>
+LOG_MODULE_REGISTER(cs_initiator, CONFIG_APP_LOG_LEVEL);
+
+#define CS_THREAD_STACK_SIZE 4096
+#define CS_THREAD_PRIORITY   5
+
+#define CS_CONFIG_ID           0
+#define NUM_MODE_0_STEPS       3
+#define PROCEDURE_COUNTER_NONE (-1)
+#define DE_SLIDING_WINDOW_SIZE 9
+#define MAX_AP                 CONFIG_BT_RAS_MAX_ANTENNA_PATHS
+
+#if defined(CONFIG_APP_CS_STEP_MODE_2_SUB_MODE_1)
+#define CS_CONFIG_MODE BT_CONN_LE_CS_MAIN_MODE_2_SUB_MODE_1
+#elif defined(CONFIG_APP_CS_STEP_MODE_2)
+#define CS_CONFIG_MODE BT_CONN_LE_CS_MAIN_MODE_2_NO_SUB_MODE
+#elif defined(CONFIG_APP_CS_STEP_MODE_1)
+#define CS_CONFIG_MODE BT_CONN_LE_CS_MAIN_MODE_1_NO_SUB_MODE
+#elif defined(CONFIG_APP_CS_STEP_MODE_3)
+#define CS_CONFIG_MODE BT_CONN_LE_CS_MAIN_MODE_3_NO_SUB_MODE
+#else
+BUILD_ASSERT(false, "Invalid ranging mode");
+#endif
+
+#define LOCAL_PROCEDURE_MEM                                                                        \
+	((BT_RAS_MAX_STEPS_PER_PROCEDURE * sizeof(struct bt_le_cs_subevent_step)) +                \
+	 (BT_RAS_MAX_STEPS_PER_PROCEDURE * BT_RAS_MAX_STEP_DATA_LEN))
+
+#define CHANNEL_INDEX_OFFSET            2
+#define TONE_QI_OK_TONE_COUNT_THRESHOLD 15
+
+static K_SEM_DEFINE(sem_remote_capabilities_obtained, 0, 1);
+static K_SEM_DEFINE(sem_config_created, 0, 1);
+static K_SEM_DEFINE(sem_cs_security_enabled, 0, 1);
+static K_SEM_DEFINE(sem_connected, 0, 1);
+static K_SEM_DEFINE(sem_disconnected, 0, 1);
+static K_SEM_DEFINE(sem_discovery_done, 0, 1);
+static K_SEM_DEFINE(sem_mtu_exchange_done, 0, 1);
+static K_SEM_DEFINE(sem_security, 0, 1);
+static K_SEM_DEFINE(sem_ras_features, 0, 1);
+static K_SEM_DEFINE(sem_local_steps, 1, 1);
+static K_SEM_DEFINE(sem_distance_estimate_updated, 0, 1);
+
+static K_MUTEX_DEFINE(distance_estimate_buffer_mutex);
+
+static struct bt_conn *connection;
+static atomic_t peer_connected;
+
+/* Sweep timing, runtime-tunable over the LoRa mesh ("SYS CSRATE <c> <g>",
+ * see main.c). Plain writes are fine: the sweep loop reads each value once
+ * per cycle and any torn intermediate is still a sane number of seconds.
+ */
+static uint32_t sweep_connected_s = CONFIG_APP_CS_SWEEP_CONNECTED_S;
+static uint32_t sweep_gap_s = CONFIG_APP_CS_SWEEP_GAP_S;
+
+void cs_ranging_set_sweep(unsigned int connected_s, unsigned int gap_s)
+{
+	sweep_connected_s = CLAMP(connected_s, 3, 120);
+	sweep_gap_s = CLAMP(gap_s, 1, 60);
+	LOG_INF("sweep retuned: %u s connected / %u s mesh gap",
+		sweep_connected_s, sweep_gap_s);
+}
+
+NET_BUF_SIMPLE_DEFINE_STATIC(latest_local_steps, LOCAL_PROCEDURE_MEM);
+NET_BUF_SIMPLE_DEFINE_STATIC(latest_peer_steps, BT_RAS_PROCEDURE_MEM);
+
+static int32_t most_recent_local_ranging_counter = PROCEDURE_COUNTER_NONE;
+static int32_t dropped_ranging_counter = PROCEDURE_COUNTER_NONE;
+static uint32_t ras_feature_bits;
+
+struct distance_estimate_buffer {
+	cs_de_dist_estimates_t estimates[DE_SLIDING_WINDOW_SIZE];
+	uint8_t num_valid;
+	uint8_t index;
+};
+
+static struct distance_estimate_buffer distance_estimate_buffers[MAX_AP];
+static struct bt_conn_le_cs_config cs_config;
+
+static uint16_t m_n_iqs[CONFIG_BT_RAS_MAX_ANTENNA_PATHS][CS_DE_NUM_CHANNELS];
+static cs_de_report_t m_cs_de_report;
+
+/* ── Distance bookkeeping ───────────────────────────────────────────────── */
+
+static void store_distance_estimates_in_buffer(cs_de_dist_estimates_t *p_estimates,
+					       struct distance_estimate_buffer *buffer)
+{
+	k_mutex_lock(&distance_estimate_buffer_mutex, K_FOREVER);
+
+	memcpy(&buffer->estimates[buffer->index], p_estimates, sizeof(cs_de_dist_estimates_t));
+	buffer->index = (buffer->index + 1) % DE_SLIDING_WINDOW_SIZE;
+
+	if (buffer->num_valid < DE_SLIDING_WINDOW_SIZE) {
+		buffer->num_valid++;
+	}
+
+	k_mutex_unlock(&distance_estimate_buffer_mutex);
+}
+
+static int float_cmp(const void *a, const void *b)
+{
+	float fa = *(const float *)a;
+	float fb = *(const float *)b;
+
+	return (fa > fb) - (fa < fb);
+}
+
+static float median_inplace(int count, float *values)
+{
+	if (count == 0) {
+		return NAN;
+	}
+
+	qsort(values, count, sizeof(float), float_cmp);
+
+	if (count % 2 == 0) {
+		return (values[count / 2] + values[count / 2 - 1]) / 2;
+	}
+	return values[count / 2];
+}
+
+/* Median over the sliding window rather than a mean: a single multipath
+ * outlier can be metres off, and a mean would carry that error for the whole
+ * window.
+ */
+static cs_de_dist_estimates_t get_distance(uint8_t ap)
+{
+	cs_de_dist_estimates_t averaged_result = {};
+	uint8_t num_ifft = 0;
+	uint8_t num_phase_slope = 0;
+	uint8_t num_rtt = 0;
+
+	static float temp_ifft[DE_SLIDING_WINDOW_SIZE];
+	static float temp_phase_slope[DE_SLIDING_WINDOW_SIZE];
+	static float temp_rtt[DE_SLIDING_WINDOW_SIZE];
+
+	struct distance_estimate_buffer *buffer = &distance_estimate_buffers[ap];
+
+	k_mutex_lock(&distance_estimate_buffer_mutex, K_FOREVER);
+
+	for (uint8_t i = 0; i < buffer->num_valid; i++) {
+		if (isfinite(buffer->estimates[i].ifft)) {
+			temp_ifft[num_ifft++] = buffer->estimates[i].ifft;
+		}
+		if (isfinite(buffer->estimates[i].phase_slope)) {
+			temp_phase_slope[num_phase_slope++] = buffer->estimates[i].phase_slope;
+		}
+		if (isfinite(buffer->estimates[i].rtt)) {
+			temp_rtt[num_rtt++] = buffer->estimates[i].rtt;
+		}
+	}
+
+	k_mutex_unlock(&distance_estimate_buffer_mutex);
+
+	averaged_result.ifft = median_inplace(num_ifft, temp_ifft);
+	averaged_result.phase_slope = median_inplace(num_phase_slope, temp_phase_slope);
+	averaged_result.rtt = median_inplace(num_rtt, temp_rtt);
+
+	return averaged_result;
+}
+
+static void distance_buffers_reset(void)
+{
+	k_mutex_lock(&distance_estimate_buffer_mutex, K_FOREVER);
+	memset(distance_estimate_buffers, 0, sizeof(distance_estimate_buffers));
+	k_mutex_unlock(&distance_estimate_buffer_mutex);
+}
+
+/* ── Step data extraction (verbatim from the NCS sample) ─────────────────── */
+
+static bool m_is_tone_quality_ok(uint16_t num_iqs[CS_DE_NUM_CHANNELS], uint8_t channel_map[10])
+{
+	uint8_t ok_tones_count = 0;
+
+	for (uint8_t i = 0; i < CS_DE_NUM_CHANNELS; ++i) {
+		if (BT_LE_CS_CHANNEL_BIT_GET(channel_map, i + CHANNEL_INDEX_OFFSET) &&
+		    num_iqs[i] >= 1) {
+			ok_tones_count += 1;
+		}
+	}
+	return ok_tones_count >= TONE_QI_OK_TONE_COUNT_THRESHOLD;
+}
+
+static void cumulate_mean(float *avg, float new_value, uint16_t *N)
+{
+	float a = 1.0f / (*N);
+	float b = 1.0f - a;
+
+	*avg = a * new_value + b * (*avg);
+}
+
+static void extract_pcts(cs_de_report_t *p_report, uint8_t channel_index,
+			 uint8_t antenna_permutation_index,
+			 struct bt_hci_le_cs_step_data_tone_info *local_tone_info,
+			 struct bt_hci_le_cs_step_data_tone_info *remote_tone_info)
+{
+	for (uint8_t tone_index = 0; tone_index < p_report->n_ap; tone_index++) {
+		int antenna_path = bt_le_cs_get_antenna_path(p_report->n_ap,
+							     antenna_permutation_index, tone_index);
+
+		if (antenna_path < 0 || antenna_path > MAX_AP) {
+			LOG_WRN("invalid antenna path: %d", antenna_path);
+			return;
+		}
+
+		if (local_tone_info[tone_index].quality_indicator !=
+			    BT_HCI_LE_CS_TONE_QUALITY_HIGH ||
+		    remote_tone_info[tone_index].quality_indicator !=
+			    BT_HCI_LE_CS_TONE_QUALITY_HIGH) {
+			return;
+		}
+
+		struct bt_le_cs_iq_sample local_iq =
+			bt_le_cs_parse_pct(local_tone_info[tone_index].phase_correction_term);
+		struct bt_le_cs_iq_sample remote_iq =
+			bt_le_cs_parse_pct(remote_tone_info[tone_index].phase_correction_term);
+
+		m_n_iqs[antenna_path][channel_index]++;
+
+		if (m_n_iqs[antenna_path][channel_index] == 1) {
+			p_report->iq_tones[antenna_path].i_local[channel_index] = local_iq.i;
+			p_report->iq_tones[antenna_path].q_local[channel_index] = local_iq.q;
+			p_report->iq_tones[antenna_path].i_remote[channel_index] = remote_iq.i;
+			p_report->iq_tones[antenna_path].q_remote[channel_index] = remote_iq.q;
+		} else {
+			cumulate_mean(&p_report->iq_tones[antenna_path].i_local[channel_index],
+				      local_iq.i, &m_n_iqs[antenna_path][channel_index]);
+			cumulate_mean(&p_report->iq_tones[antenna_path].q_local[channel_index],
+				      local_iq.q, &m_n_iqs[antenna_path][channel_index]);
+			cumulate_mean(&p_report->iq_tones[antenna_path].i_remote[channel_index],
+				      remote_iq.i, &m_n_iqs[antenna_path][channel_index]);
+			cumulate_mean(&p_report->iq_tones[antenna_path].q_remote[channel_index],
+				      remote_iq.q, &m_n_iqs[antenna_path][channel_index]);
+		}
+	}
+}
+
+static void extract_rtt_timings(cs_de_report_t *p_report,
+				struct bt_hci_le_cs_step_data_mode_1 *local_rtt_data,
+				struct bt_hci_le_cs_step_data_mode_1 *peer_rtt_data)
+{
+	if (local_rtt_data->packet_quality_aa_check !=
+		    BT_HCI_LE_CS_PACKET_QUALITY_AA_CHECK_SUCCESSFUL ||
+	    local_rtt_data->packet_rssi == BT_HCI_LE_CS_PACKET_RSSI_NOT_AVAILABLE ||
+	    local_rtt_data->tod_toa_reflector == BT_HCI_LE_CS_TIME_DIFFERENCE_NOT_AVAILABLE ||
+	    peer_rtt_data->packet_quality_aa_check !=
+		    BT_HCI_LE_CS_PACKET_QUALITY_AA_CHECK_SUCCESSFUL ||
+	    peer_rtt_data->packet_rssi == BT_HCI_LE_CS_PACKET_RSSI_NOT_AVAILABLE ||
+	    peer_rtt_data->tod_toa_reflector == BT_HCI_LE_CS_TIME_DIFFERENCE_NOT_AVAILABLE) {
+		return;
+	}
+
+	if (p_report->role == BT_CONN_LE_CS_ROLE_INITIATOR) {
+		p_report->rtt_accumulated_half_ns +=
+			local_rtt_data->toa_tod_initiator - peer_rtt_data->tod_toa_reflector;
+	} else {
+		p_report->rtt_accumulated_half_ns +=
+			peer_rtt_data->toa_tod_initiator - local_rtt_data->tod_toa_reflector;
+	}
+
+	p_report->rtt_count++;
+}
+
+static bool process_ranging_header(struct ras_ranging_header *ranging_header, void *user_data)
+{
+	cs_de_report_t *p_report = (cs_de_report_t *)user_data;
+
+	p_report->n_ap = MAX(1, ((ranging_header->antenna_paths_mask & BIT(0)) +
+				 ((ranging_header->antenna_paths_mask & BIT(1)) >> 1) +
+				 ((ranging_header->antenna_paths_mask & BIT(2)) >> 2) +
+				 ((ranging_header->antenna_paths_mask & BIT(3)) >> 3)));
+	return true;
+}
+
+static bool process_step_data(struct bt_le_cs_subevent_step *local_step,
+			      struct bt_le_cs_subevent_step *peer_step, void *user_data)
+{
+	cs_de_report_t *p_report = (cs_de_report_t *)user_data;
+
+	if (local_step->mode == BT_HCI_OP_LE_CS_MAIN_MODE_2) {
+		struct bt_hci_le_cs_step_data_mode_2 *local_step_data =
+			(struct bt_hci_le_cs_step_data_mode_2 *)local_step->data;
+		struct bt_hci_le_cs_step_data_mode_2 *peer_step_data =
+			(struct bt_hci_le_cs_step_data_mode_2 *)peer_step->data;
+
+		extract_pcts(p_report, local_step->channel - CHANNEL_INDEX_OFFSET,
+			     local_step_data->antenna_permutation_index,
+			     local_step_data->tone_info, peer_step_data->tone_info);
+	} else if (local_step->mode == BT_HCI_OP_LE_CS_MAIN_MODE_1) {
+		extract_rtt_timings(p_report,
+				    (struct bt_hci_le_cs_step_data_mode_1 *)local_step->data,
+				    (struct bt_hci_le_cs_step_data_mode_1 *)peer_step->data);
+	} else if (local_step->mode == BT_HCI_OP_LE_CS_MAIN_MODE_3) {
+		struct bt_hci_le_cs_step_data_mode_3 *local_step_data =
+			(struct bt_hci_le_cs_step_data_mode_3 *)local_step->data;
+		struct bt_hci_le_cs_step_data_mode_3 *peer_step_data =
+			(struct bt_hci_le_cs_step_data_mode_3 *)peer_step->data;
+
+		extract_pcts(p_report, local_step->channel - CHANNEL_INDEX_OFFSET,
+			     local_step_data->antenna_permutation_index,
+			     local_step_data->tone_info, peer_step_data->tone_info);
+
+		extract_rtt_timings(p_report,
+				    (struct bt_hci_le_cs_step_data_mode_1 *)local_step_data,
+				    (struct bt_hci_le_cs_step_data_mode_1 *)peer_step_data);
+	}
+
+	return true;
+}
+
+/* ── Ranging data callbacks ─────────────────────────────────────────────── */
+
+static void ranging_data_cb(struct bt_conn *conn, uint16_t ranging_counter, int err)
+{
+	ARG_UNUSED(conn);
+
+	if (err) {
+		LOG_ERR("error receiving ranging data, counter %d (err %d)", ranging_counter, err);
+		return;
+	}
+
+	if (ranging_counter != most_recent_local_ranging_counter) {
+		LOG_DBG("dropping ranging data: peer counter %u, local %d", ranging_counter,
+			most_recent_local_ranging_counter);
+		net_buf_simple_reset(&latest_local_steps);
+		k_sem_give(&sem_local_steps);
+		return;
+	}
+
+	if (latest_local_steps.len == 0) {
+		LOG_WRN("all subevents in ranging counter %d were aborted",
+			most_recent_local_ranging_counter);
+		net_buf_simple_reset(&latest_local_steps);
+		k_sem_give(&sem_local_steps);
+
+		if (!(ras_feature_bits & RAS_FEAT_REALTIME_RD)) {
+			net_buf_simple_reset(&latest_peer_steps);
+		}
+		return;
+	}
+
+	memset(&m_cs_de_report, 0, sizeof(cs_de_report_t));
+	memset(m_n_iqs, 0, sizeof(m_n_iqs));
+
+	bt_ras_rreq_rd_subevent_data_parse(&latest_peer_steps, &latest_local_steps, cs_config.role,
+					   process_ranging_header, NULL, process_step_data,
+					   &m_cs_de_report);
+
+	for (uint8_t ap = 0; ap < m_cs_de_report.n_ap; ap++) {
+		m_cs_de_report.distance_estimates[ap].ifft = NAN;
+		m_cs_de_report.distance_estimates[ap].phase_slope = NAN;
+		m_cs_de_report.distance_estimates[ap].rtt = NAN;
+		m_cs_de_report.distance_estimates[ap].best = NAN;
+
+		m_cs_de_report.tone_quality[ap] =
+			m_is_tone_quality_ok(m_n_iqs[ap], cs_config.channel_map)
+				? CS_DE_TONE_QUALITY_OK
+				: CS_DE_TONE_QUALITY_BAD;
+	}
+
+	net_buf_simple_reset(&latest_local_steps);
+
+	if (!(ras_feature_bits & RAS_FEAT_REALTIME_RD)) {
+		net_buf_simple_reset(&latest_peer_steps);
+	}
+
+	k_sem_give(&sem_local_steps);
+
+	if (cs_de_calc(&m_cs_de_report) != CS_DE_QUALITY_OK) {
+		return;
+	}
+
+	for (uint8_t ap = 0; ap < m_cs_de_report.n_ap; ap++) {
+		if (m_cs_de_report.tone_quality[ap] == CS_DE_TONE_QUALITY_OK ||
+		    isfinite(m_cs_de_report.distance_estimates[ap].rtt)) {
+			store_distance_estimates_in_buffer(&m_cs_de_report.distance_estimates[ap],
+							   &distance_estimate_buffers[ap]);
+		}
+	}
+	k_sem_give(&sem_distance_estimate_updated);
+}
+
+static void subevent_result_cb(struct bt_conn *conn, struct bt_conn_le_cs_subevent_result *result)
+{
+	ARG_UNUSED(conn);
+
+	if (dropped_ranging_counter == result->header.procedure_counter) {
+		return;
+	}
+
+	if (most_recent_local_ranging_counter !=
+	    bt_ras_rreq_get_ranging_counter(result->header.procedure_counter)) {
+		if (k_sem_take(&sem_local_steps, K_NO_WAIT) < 0) {
+			dropped_ranging_counter = result->header.procedure_counter;
+			LOG_DBG("dropped subevent results, still waiting on peer ranging data");
+			return;
+		}
+
+		most_recent_local_ranging_counter =
+			bt_ras_rreq_get_ranging_counter(result->header.procedure_counter);
+	}
+
+	if (result->header.subevent_done_status == BT_CONN_LE_CS_SUBEVENT_ABORTED) {
+		/* The steps from this subevent will not be used. */
+	} else if (result->step_data_buf) {
+		if (result->step_data_buf->len <= net_buf_simple_tailroom(&latest_local_steps)) {
+			uint16_t len = result->step_data_buf->len;
+			uint8_t *step_data = net_buf_simple_pull_mem(result->step_data_buf, len);
+
+			net_buf_simple_add_mem(&latest_local_steps, step_data, len);
+		} else {
+			LOG_ERR("not enough memory for step data (%d > %d)",
+				latest_local_steps.len + result->step_data_buf->len,
+				latest_local_steps.size);
+			net_buf_simple_reset(&latest_local_steps);
+			dropped_ranging_counter = result->header.procedure_counter;
+			return;
+		}
+	}
+
+	dropped_ranging_counter = PROCEDURE_COUNTER_NONE;
+
+	if (result->header.procedure_done_status == BT_CONN_LE_CS_PROCEDURE_COMPLETE) {
+		most_recent_local_ranging_counter =
+			bt_ras_rreq_get_ranging_counter(result->header.procedure_counter);
+	} else if (result->header.procedure_done_status == BT_CONN_LE_CS_PROCEDURE_ABORTED) {
+		LOG_WRN("procedure %u aborted", result->header.procedure_counter);
+		net_buf_simple_reset(&latest_local_steps);
+		k_sem_give(&sem_local_steps);
+	}
+}
+
+static void ranging_data_ready_cb(struct bt_conn *conn, uint16_t ranging_counter)
+{
+	ARG_UNUSED(conn);
+
+	if (ranging_counter != most_recent_local_ranging_counter) {
+		return;
+	}
+
+	int err = bt_ras_rreq_cp_get_ranging_data(connection, &latest_peer_steps, ranging_counter,
+						  ranging_data_cb);
+
+	if (err) {
+		LOG_ERR("get ranging data failed (err %d)", err);
+		net_buf_simple_reset(&latest_local_steps);
+		net_buf_simple_reset(&latest_peer_steps);
+		k_sem_give(&sem_local_steps);
+	}
+}
+
+static void ranging_data_overwritten_cb(struct bt_conn *conn, uint16_t ranging_counter)
+{
+	ARG_UNUSED(conn);
+	LOG_DBG("ranging data overwritten %u", ranging_counter);
+}
+
+/* ── GATT / connection plumbing ─────────────────────────────────────────── */
+
+static void mtu_exchange_cb(struct bt_conn *conn, uint8_t err,
+			    struct bt_gatt_exchange_params *params)
+{
+	ARG_UNUSED(params);
+
+	if (err) {
+		LOG_ERR("MTU exchange failed (err %d)", err);
+		return;
+	}
+
+	LOG_INF("MTU exchange success (%u)", bt_gatt_get_mtu(conn));
+	k_sem_give(&sem_mtu_exchange_done);
+}
+
+static void discovery_completed_cb(struct bt_gatt_dm *dm, void *context)
+{
+	ARG_UNUSED(context);
+
+	LOG_INF("Ranging Service discovered");
+
+	int err = bt_ras_rreq_alloc_and_assign_handles(dm, bt_gatt_dm_conn_get(dm));
+
+	if (err) {
+		LOG_ERR("RAS RREQ alloc failed (err %d)", err);
+	}
+
+	err = bt_gatt_dm_data_release(dm);
+	if (err) {
+		LOG_ERR("could not release discovery data (err %d)", err);
+	}
+
+	k_sem_give(&sem_discovery_done);
+}
+
+static void discovery_service_not_found_cb(struct bt_conn *conn, void *context)
+{
+	ARG_UNUSED(context);
+	LOG_WRN("no Ranging Service on the peer, disconnecting");
+	bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+}
+
+static void discovery_error_found_cb(struct bt_conn *conn, int err, void *context)
+{
+	ARG_UNUSED(context);
+	LOG_ERR("discovery failed (err %d)", err);
+	bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+}
+
+static struct bt_gatt_dm_cb discovery_cb = {
+	.completed = discovery_completed_cb,
+	.service_not_found = discovery_service_not_found_cb,
+	.error_found = discovery_error_found_cb,
+};
+
+static void security_changed(struct bt_conn *conn, bt_security_t level, enum bt_security_err err)
+{
+	char addr[BT_ADDR_LE_STR_LEN];
+
+	bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
+
+	if (err) {
+		LOG_ERR("security failed: %s level %u err %d", addr, level, err);
+		return;
+	}
+
+	LOG_INF("security changed: %s level %u", addr, level);
+	k_sem_give(&sem_security);
+}
+
+static bool le_param_req(struct bt_conn *conn, struct bt_le_conn_param *param)
+{
+	/* CS timing is built around the interval we asked for; ignore the peer's
+	 * preferences rather than letting it renegotiate underneath us.
+	 */
+	ARG_UNUSED(conn);
+	ARG_UNUSED(param);
+	return false;
+}
+
+static void connected_cb(struct bt_conn *conn, uint8_t err)
+{
+	char addr[BT_ADDR_LE_STR_LEN];
+
+	(void)bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
+	LOG_INF("connected to %s (err 0x%02X)", addr, err);
+
+	if (err) {
+		/* Failed create-conn (e.g. creation timeout, err 0x02). We never
+		 * took a reference — the scan module manages its own — so there
+		 * is nothing to release. Unreffing here underflows the refcount
+		 * and asserts in host/conn.c on the BT RX workqueue (seen on
+		 * hardware 2026-08-06: panic → reboot on every failed attempt).
+		 */
+		k_sem_give(&sem_disconnected);
+		return;
+	}
+
+	connection = bt_conn_ref(conn);
+	atomic_set(&peer_connected, 1);
+	k_sem_give(&sem_connected);
+}
+
+static void disconnected_cb(struct bt_conn *conn, uint8_t reason)
+{
+	ARG_UNUSED(conn);
+
+	LOG_INF("disconnected (reason 0x%02X)", reason);
+
+	/* Release only the reference we took in connected_cb. */
+	if (connection != NULL) {
+		bt_conn_unref(connection);
+	}
+	connection = NULL;
+	atomic_set(&peer_connected, 0);
+
+	/* Release anything the worker thread could still be parked on, so it
+	 * unwinds to the top of the loop and rescans.
+	 */
+	k_sem_give(&sem_security);
+	k_sem_give(&sem_mtu_exchange_done);
+	k_sem_give(&sem_discovery_done);
+	k_sem_give(&sem_ras_features);
+	k_sem_give(&sem_remote_capabilities_obtained);
+	k_sem_give(&sem_config_created);
+	k_sem_give(&sem_cs_security_enabled);
+	k_sem_give(&sem_disconnected);
+}
+
+static void remote_capabilities_cb(struct bt_conn *conn, uint8_t status,
+				   struct bt_conn_le_cs_capabilities *params)
+{
+	ARG_UNUSED(conn);
+	ARG_UNUSED(params);
+
+	if (status == BT_HCI_ERR_SUCCESS) {
+		LOG_INF("CS capability exchange completed");
+		k_sem_give(&sem_remote_capabilities_obtained);
+	} else {
+		LOG_WRN("CS capability exchange failed (HCI status 0x%02x)", status);
+	}
+}
+
+static void config_create_cb(struct bt_conn *conn, uint8_t status,
+			     struct bt_conn_le_cs_config *config)
+{
+	ARG_UNUSED(conn);
+
+	if (status != BT_HCI_ERR_SUCCESS) {
+		LOG_WRN("CS config creation failed (HCI status 0x%02x)", status);
+		return;
+	}
+
+	cs_config = *config;
+
+	LOG_INF("CS config %u created: mode %u, %u..%u main-mode steps, "
+		"channel_map 0x%08X%08X%04X",
+		config->id, config->mode, config->min_main_mode_steps,
+		config->max_main_mode_steps, sys_get_le32(&config->channel_map[6]),
+		sys_get_le32(&config->channel_map[2]), sys_get_le16(&config->channel_map[0]));
+
+	k_sem_give(&sem_config_created);
+}
+
+static void security_enable_cb(struct bt_conn *conn, uint8_t status)
+{
+	ARG_UNUSED(conn);
+
+	if (status == BT_HCI_ERR_SUCCESS) {
+		LOG_INF("CS security enabled");
+		k_sem_give(&sem_cs_security_enabled);
+	} else {
+		LOG_WRN("CS security enable failed (HCI status 0x%02x)", status);
+	}
+}
+
+static void procedure_enable_cb(struct bt_conn *conn, uint8_t status,
+				struct bt_conn_le_cs_procedure_enable_complete *params)
+{
+	ARG_UNUSED(conn);
+
+	if (status != BT_HCI_ERR_SUCCESS) {
+		LOG_WRN("CS procedure enable failed (HCI status 0x%02x)", status);
+		return;
+	}
+
+	if (params->state == 1) {
+		LOG_INF("CS procedures enabled: config %u, TX power %d dBm, "
+			"subevent %u us, procedure interval %u",
+			params->config_id, params->selected_tx_power, params->subevent_len,
+			params->procedure_interval);
+	} else {
+		LOG_INF("CS procedures disabled");
+	}
+}
+
+static void ras_features_read_cb(struct bt_conn *conn, uint32_t feature_bits, int err)
+{
+	ARG_UNUSED(conn);
+
+	if (err) {
+		LOG_WRN("could not read RAS feature bits (err %d)", err);
+	} else {
+		LOG_INF("RAS feature bits: 0x%x", feature_bits);
+		ras_feature_bits = feature_bits;
+	}
+
+	k_sem_give(&sem_ras_features);
+}
+
+BT_CONN_CB_DEFINE(conn_cb) = {
+	.connected = connected_cb,
+	.disconnected = disconnected_cb,
+	.le_param_req = le_param_req,
+	.security_changed = security_changed,
+	.le_cs_read_remote_capabilities_complete = remote_capabilities_cb,
+	.le_cs_config_complete = config_create_cb,
+	.le_cs_security_enable_complete = security_enable_cb,
+	.le_cs_procedure_enable_complete = procedure_enable_cb,
+	.le_cs_subevent_data_available = subevent_result_cb,
+};
+
+/* ── Scanning ───────────────────────────────────────────────────────────── */
+
+static void scan_filter_match(struct bt_scan_device_info *device_info,
+			      struct bt_scan_filter_match *filter_match, bool connectable)
+{
+	ARG_UNUSED(filter_match);
+	char addr[BT_ADDR_LE_STR_LEN];
+
+	bt_addr_le_to_str(device_info->recv_info->addr, addr, sizeof(addr));
+	LOG_INF("reflector found: %s (connectable %d)", addr, connectable);
+}
+
+static void scan_connecting_error(struct bt_scan_device_info *device_info)
+{
+	ARG_UNUSED(device_info);
+	LOG_WRN("connect failed, restarting scan");
+
+	int err = bt_scan_start(BT_SCAN_TYPE_SCAN_PASSIVE);
+
+	if (err) {
+		LOG_ERR("failed to restart scanning (err %d)", err);
+	}
+}
+
+BT_SCAN_CB_INIT(scan_cb, scan_filter_match, NULL, scan_connecting_error, NULL);
+
+static const struct bt_le_conn_param *conn_param =
+	BT_LE_CONN_PARAM(0x10, 0x10, 0, BT_GAP_MS_TO_CONN_TIMEOUT(4000));
+
+static int scan_setup(void)
+{
+	struct bt_scan_init_param scan_params = {
+		.scan_param = NULL,
+		.conn_param = conn_param,
+		.connect_if_match = 1,
+	};
+
+	bt_scan_init(&scan_params);
+	bt_scan_cb_register(&scan_cb);
+
+	int err = bt_scan_filter_add(BT_SCAN_FILTER_TYPE_UUID, BT_UUID_RANGING_SERVICE);
+
+	if (err) {
+		LOG_ERR("UUID scan filter cannot be set (err %d)", err);
+		return err;
+	}
+
+	err = bt_scan_filter_add(BT_SCAN_FILTER_TYPE_NAME, CONFIG_APP_CS_PEER_NAME);
+	if (err) {
+		LOG_ERR("name scan filter cannot be set (err %d)", err);
+		return err;
+	}
+
+	err = bt_scan_filter_enable(BT_SCAN_UUID_FILTER | BT_SCAN_NAME_FILTER, true);
+	if (err) {
+		LOG_ERR("scan filters cannot be turned on (err %d)", err);
+		return err;
+	}
+
+	return 0;
+}
+
+/* ── Session ────────────────────────────────────────────────────────────── */
+
+static void cs_config_get(struct bt_le_cs_create_config_params *config_params)
+{
+	memset(config_params, 0, sizeof(*config_params));
+	config_params->id = CS_CONFIG_ID;
+	config_params->mode = CS_CONFIG_MODE;
+	config_params->min_main_mode_steps = 2;
+	config_params->max_main_mode_steps = 5;
+	config_params->main_mode_repetition = 0;
+	config_params->mode_0_steps = NUM_MODE_0_STEPS;
+	config_params->role = BT_CONN_LE_CS_ROLE_INITIATOR;
+	config_params->rtt_type = BT_CONN_LE_CS_RTT_TYPE_AA_ONLY;
+	config_params->cs_sync_phy = BT_CONN_LE_CS_SYNC_1M_PHY;
+	config_params->channel_map_repetition = 1;
+	config_params->channel_selection_type = BT_CONN_LE_CS_CHSEL_TYPE_3B;
+	config_params->ch3c_shape = BT_CONN_LE_CS_CH3C_SHAPE_HAT;
+	config_params->ch3c_jump = 2;
+}
+
+static void session_state_reset(void)
+{
+	k_sem_reset(&sem_connected);
+	k_sem_reset(&sem_disconnected);
+	k_sem_reset(&sem_security);
+	k_sem_reset(&sem_mtu_exchange_done);
+	k_sem_reset(&sem_discovery_done);
+	k_sem_reset(&sem_ras_features);
+	k_sem_reset(&sem_remote_capabilities_obtained);
+	k_sem_reset(&sem_config_created);
+	k_sem_reset(&sem_cs_security_enabled);
+	k_sem_reset(&sem_distance_estimate_updated);
+
+	k_sem_reset(&sem_local_steps);
+	k_sem_give(&sem_local_steps);
+
+	net_buf_simple_reset(&latest_local_steps);
+	net_buf_simple_reset(&latest_peer_steps);
+
+	most_recent_local_ranging_counter = PROCEDURE_COUNTER_NONE;
+	dropped_ranging_counter = PROCEDURE_COUNTER_NONE;
+	ras_feature_bits = 0;
+
+	distance_buffers_reset();
+}
+
+/* Each step waits on a semaphore that disconnected_cb also signals, so a
+ * dropped link unwinds the whole sequence instead of hanging it. Returns
+ * false as soon as the connection is gone.
+ */
+static bool still_connected(void)
+{
+	return connection != NULL && atomic_get(&peer_connected) == 1;
+}
+
+#define AWAIT(sem)                                                                                 \
+	do {                                                                                       \
+		k_sem_take((sem), K_FOREVER);                                                      \
+		if (!still_connected()) {                                                          \
+			return -ENOTCONN;                                                          \
+		}                                                                                  \
+	} while (0)
+
+static int session_run(void)
+{
+	int err;
+
+	/* The connection may already be up: in sweep mode the reflector can
+	 * match and auto-connect during the mesh gap, i.e. BEFORE the caller
+	 * reset the semaphores — waiting here would then deadlock on a signal
+	 * that was already consumed. The connected_cb state flags survive the
+	 * reset, so trust them.
+	 */
+	if (!still_connected()) {
+		AWAIT(&sem_connected);
+	}
+
+	err = bt_conn_set_security(connection, BT_SECURITY_L2);
+	if (err) {
+		LOG_ERR("failed to encrypt connection (err %d)", err);
+		return err;
+	}
+	AWAIT(&sem_security);
+
+	static struct bt_gatt_exchange_params mtu_exchange_params = {.func = mtu_exchange_cb};
+
+	err = bt_gatt_exchange_mtu(connection, &mtu_exchange_params);
+	if (err) {
+		LOG_ERR("MTU exchange request failed (err %d)", err);
+		return err;
+	}
+	AWAIT(&sem_mtu_exchange_done);
+
+	err = bt_gatt_dm_start(connection, BT_UUID_RANGING_SERVICE, &discovery_cb, NULL);
+	if (err) {
+		LOG_ERR("discovery failed to start (err %d)", err);
+		return err;
+	}
+	AWAIT(&sem_discovery_done);
+
+	const struct bt_le_cs_set_default_settings_param default_settings = {
+		.enable_initiator_role = true,
+		.enable_reflector_role = false,
+		.cs_sync_antenna_selection = BT_LE_CS_ANTENNA_SELECTION_OPT_REPETITIVE,
+		.max_tx_power = BT_HCI_OP_LE_CS_MAX_MAX_TX_POWER,
+	};
+
+	err = bt_le_cs_set_default_settings(connection, &default_settings);
+	if (err) {
+		LOG_ERR("failed to configure default CS settings (err %d)", err);
+		return err;
+	}
+
+	err = bt_ras_rreq_read_features(connection, ras_features_read_cb);
+	if (err) {
+		LOG_ERR("could not request RAS features (err %d)", err);
+		return err;
+	}
+	AWAIT(&sem_ras_features);
+
+	const bool realtime_rd = (ras_feature_bits & RAS_FEAT_REALTIME_RD) != 0;
+
+	if (realtime_rd) {
+		err = bt_ras_rreq_realtime_rd_subscribe(connection, &latest_peer_steps,
+							ranging_data_cb);
+		if (err) {
+			LOG_ERR("real-time ranging data subscribe failed (err %d)", err);
+			return err;
+		}
+	} else {
+		err = bt_ras_rreq_rd_overwritten_subscribe(connection,
+							   ranging_data_overwritten_cb);
+		if (err) {
+			LOG_ERR("overwritten subscribe failed (err %d)", err);
+			return err;
+		}
+
+		err = bt_ras_rreq_rd_ready_subscribe(connection, ranging_data_ready_cb);
+		if (err) {
+			LOG_ERR("data-ready subscribe failed (err %d)", err);
+			return err;
+		}
+
+		err = bt_ras_rreq_on_demand_rd_subscribe(connection);
+		if (err) {
+			LOG_ERR("on-demand subscribe failed (err %d)", err);
+			return err;
+		}
+
+		err = bt_ras_rreq_cp_subscribe(connection);
+		if (err) {
+			LOG_ERR("control point subscribe failed (err %d)", err);
+			return err;
+		}
+	}
+
+	err = bt_le_cs_read_remote_supported_capabilities(connection);
+	if (err) {
+		LOG_ERR("failed to exchange CS capabilities (err %d)", err);
+		return err;
+	}
+	AWAIT(&sem_remote_capabilities_obtained);
+
+	struct bt_le_cs_create_config_params config_params;
+
+	cs_config_get(&config_params);
+	bt_le_cs_set_valid_chmap_bits(config_params.channel_map);
+
+	err = bt_le_cs_create_config(connection, &config_params,
+				     BT_LE_CS_CREATE_CONFIG_CONTEXT_LOCAL_AND_REMOTE);
+	if (err) {
+		LOG_ERR("failed to create CS config (err %d)", err);
+		return err;
+	}
+	AWAIT(&sem_config_created);
+
+	err = bt_le_cs_security_enable(connection);
+	if (err) {
+		LOG_ERR("failed to start CS security (err %d)", err);
+		return err;
+	}
+	AWAIT(&sem_cs_security_enabled);
+
+	/* Procedure intervals count in 0.625 ms units and connection intervals
+	 * in 1.25 ms, hence the factor of two.
+	 */
+	const uint16_t acl_interval_in_proc_interval_units = conn_param->interval_max * 2;
+	/* How often a new CS procedure starts, in ACL connection events (20 ms
+	 * each here). The sample's 5 (~10 measurements/s) monopolises the radio:
+	 * with Bluetooth Mesh in the same build the scanner never got a slot and
+	 * the node went mesh-deaf while measuring (observed 2026-08-07: 498
+	 * distances in 50 s, zero over-the-air MHB received). Mesh builds raise
+	 * this via CONFIG_APP_CS_PROCEDURE_INTERVAL; non-realtime ranging data
+	 * transfers over GATT need extra headroom, hence the doubling.
+	 */
+	const uint16_t desired_procedure_interval =
+		realtime_rd ? CONFIG_APP_CS_PROCEDURE_INTERVAL
+			    : (2 * CONFIG_APP_CS_PROCEDURE_INTERVAL);
+	/* Cap each procedure at ~4 connection intervals (~80 ms) REGARDLESS of
+	 * how sparse the procedures are. The sample's formula scaled the cap
+	 * with the interval, so raising the interval to free the radio for
+	 * Bluetooth Mesh silently allowed each procedure to stretch across the
+	 * whole gap instead (interval 50 -> ~1 s long procedures, radio still
+	 * 100% CS) — the mesh scanner ran but never got a microsecond of air.
+	 */
+	const uint16_t desired_max_procedure_length =
+		acl_interval_in_proc_interval_units * 4;
+
+	const struct bt_le_cs_set_procedure_parameters_param procedure_params = {
+		.config_id = CS_CONFIG_ID,
+		.max_procedure_len = desired_max_procedure_length,
+		.min_procedure_interval = desired_procedure_interval,
+		.max_procedure_interval = desired_procedure_interval,
+		.max_procedure_count = 0,
+		.min_subevent_len = 16000,
+		.max_subevent_len = 16000,
+		.tone_antenna_config_selection = BT_LE_CS_TONE_ANTENNA_CONFIGURATION_A1_B1,
+		.phy = BT_LE_CS_PROCEDURE_PHY_2M,
+		.tx_power_delta = 0x80,
+		.preferred_peer_antenna = BT_LE_CS_PROCEDURE_PREFERRED_PEER_ANTENNA_1,
+		.snr_control_initiator = BT_LE_CS_SNR_CONTROL_NOT_USED,
+		.snr_control_reflector = BT_LE_CS_SNR_CONTROL_NOT_USED,
+	};
+
+	err = bt_le_cs_set_procedure_parameters(connection, &procedure_params);
+	if (err) {
+		LOG_ERR("failed to set procedure parameters (err %d)", err);
+		return err;
+	}
+
+	struct bt_le_cs_procedure_enable_param enable_params = {
+		.config_id = CS_CONFIG_ID,
+		.enable = 1,
+	};
+
+	err = bt_le_cs_procedure_enable(connection, &enable_params);
+	if (err) {
+		LOG_ERR("failed to enable CS procedures (err %d)", err);
+		return err;
+	}
+
+#if defined(CONFIG_BT_MESH)
+	/* Sweep mode. This SDC (NCS v3.4) grants the scanner no receive slots
+	 * while the central + CS roles are active — verified on hardware
+	 * 2026-08-07 after eliminating every app-level cause (procedure duty,
+	 * procedure length, replay list, address collision, scanner ownership):
+	 * the reflector heard every mesh heartbeat, a permanently-connected
+	 * initiator heard none. So hold the link only long enough to fill the
+	 * median window, then release it and give Bluetooth Mesh an uncontested
+	 * listening gap. This is the shape a multi-node anchor needs anyway —
+	 * one connection per node, round robin.
+	 */
+	int bt_mesh_scan_enable(void);
+	uint32_t connected_s = sweep_connected_s;
+	uint32_t gap_s = sweep_gap_s;
+
+	if (k_sem_take(&sem_disconnected, K_SECONDS(connected_s)) == -EAGAIN &&
+	    still_connected()) {
+		LOG_INF("sweep: releasing CS link for a %u s mesh window", gap_s);
+		bt_conn_disconnect(connection, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+		k_sem_take(&sem_disconnected, K_SECONDS(5));
+
+		/* Hand the scanner to mesh for the whole gap. Two traps here,
+		 * both hit on hardware: (a) the scan module's filters hook the
+		 * shared scan callbacks, so the reflector can match inside
+		 * MESH's scan and auto-reconnect mid-gap — that is tolerated,
+		 * session_run's entry re-checks still_connected() so the early
+		 * connect is picked up instead of deadlocking; (b) disabling
+		 * the filters instead is WORSE: no filters means everything
+		 * matches, and connect_if_match then latches onto whatever
+		 * random neighbour advertises first.
+		 */
+		/* Whatever scan is active (the scan module auto-resumes after a
+		 * disconnect) must stop FIRST, or bt_mesh_scan_enable() returns
+		 * -EALREADY and the whole gap is silently deaf. Log the result —
+		 * a swallowed error here cost half an evening.
+		 */
+		(void)bt_le_scan_stop();
+		err = bt_mesh_scan_enable();
+		if (err) {
+			LOG_WRN("mesh scan enable failed (err %d)", err);
+		} else {
+			LOG_INF("sweep: mesh listening");
+		}
+		k_sleep(K_SECONDS(gap_s));
+		(void)bt_le_scan_stop();
+	}
+	return 0;
+#else
+	/* Ranging runs until the link drops. */
+	k_sem_take(&sem_disconnected, K_FOREVER);
+	return 0;
+#endif
+}
+
+static void cs_initiator_thread(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	if (scan_setup() != 0) {
+		LOG_ERR("scan setup failed, Channel Sounding disabled");
+		return;
+	}
+
+	while (true) {
+		session_state_reset();
+
+		int err = bt_scan_start(BT_SCAN_TYPE_SCAN_PASSIVE);
+
+		if (err && err != -EALREADY) {
+			LOG_ERR("scanning failed to start (err %d)", err);
+			k_sleep(K_SECONDS(5));
+			continue;
+		}
+
+		LOG_INF("scanning for \"%s\"", CONFIG_APP_CS_PEER_NAME);
+
+		err = session_run();
+		if (err && err != -ENOTCONN) {
+			LOG_WRN("ranging session ended (err %d)", err);
+			if (still_connected()) {
+				bt_conn_disconnect(connection,
+						   BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+				k_sem_take(&sem_disconnected, K_SECONDS(5));
+			}
+		}
+
+		/* Let the controller finish tearing the link down before the next
+		 * scan; without this the restart usually returns -EALREADY.
+		 */
+		k_sleep(K_MSEC(500));
+	}
+}
+
+K_THREAD_STACK_DEFINE(cs_thread_stack, CS_THREAD_STACK_SIZE);
+static struct k_thread cs_thread;
+
+/* ── Public API ─────────────────────────────────────────────────────────── */
+
+int cs_ranging_start(void)
+{
+	int err = bt_enable(NULL);
+
+	if (err) {
+		LOG_ERR("Bluetooth init failed (err %d)", err);
+		return err;
+	}
+
+	k_thread_create(&cs_thread, cs_thread_stack, CS_THREAD_STACK_SIZE, cs_initiator_thread,
+			NULL, NULL, NULL, CS_THREAD_PRIORITY, 0, K_NO_WAIT);
+	k_thread_name_set(&cs_thread, "cs_initiator");
+
+	return 0;
+}
+
+bool cs_ranging_connected(void)
+{
+	return atomic_get(&peer_connected) == 1;
+}
+
+bool cs_ranging_distance(struct cs_distance *out)
+{
+	if (distance_estimate_buffers[0].num_valid == 0) {
+		return false;
+	}
+
+	cs_de_dist_estimates_t d = get_distance(0);
+
+	out->ifft = d.ifft;
+	out->phase_slope = d.phase_slope;
+	out->rtt = d.rtt;
+	return true;
+}
+
+bool cs_ranging_best_distance(float *out_m)
+{
+	struct cs_distance d;
+
+	if (!cs_ranging_distance(&d)) {
+		return false;
+	}
+
+	if (isfinite(d.ifft)) {
+		*out_m = d.ifft;
+	} else if (isfinite(d.phase_slope)) {
+		*out_m = d.phase_slope;
+	} else if (isfinite(d.rtt)) {
+		*out_m = d.rtt;
+	} else {
+		return false;
+	}
+
+	return true;
+}
+
+void cs_ranging_status(char *out, size_t out_sz)
+{
+	if (!cs_ranging_connected()) {
+		snprintf(out, out_sz, "initiator, scanning");
+		return;
+	}
+
+	struct cs_distance d;
+
+	if (!cs_ranging_distance(&d)) {
+		snprintf(out, out_sz, "initiator, connected, no estimate yet");
+		return;
+	}
+
+	snprintf(out, out_sz, "initiator, connected, ifft %.2f m / slope %.2f m / rtt %.2f m",
+		 (double)d.ifft, (double)d.phase_slope, (double)d.rtt);
+}
+
+/* Logs every new estimate, mirroring the NCS sample's output so a bring-up
+ * session looks familiar.
+ */
+static void cs_report_thread(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	while (true) {
+		k_sem_take(&sem_distance_estimate_updated, K_FOREVER);
+
+		struct cs_distance d;
+
+		if (cs_ranging_distance(&d)) {
+			LOG_INF("distance: ifft %.2f m, phase_slope %.2f m, rtt %.2f m",
+				(double)d.ifft, (double)d.phase_slope, (double)d.rtt);
+		}
+	}
+}
+
+K_THREAD_DEFINE(cs_report_tid, 1024, cs_report_thread, NULL, NULL, NULL, 7, 0, 0);

@@ -1,0 +1,1043 @@
+/*
+ * LoRa messaging link — see lora_link.h.
+ *
+ * Ported from pager-lora-seeeed/lora.cpp (RadioLib on ESP32/Arduino) to
+ * Zephyr's LoRa driver API. The on-air format is unchanged; what changed is
+ * everything underneath it.
+ *
+ * Three things about Zephyr's LoRa driver shape the design here:
+ *
+ *  1. The modem is a single exclusive resource. `lora_recv_async()` holds it
+ *     for as long as reception is armed, so `lora_send()` returns -EBUSY
+ *     unless RX is cancelled first. Every transmit therefore has to stop
+ *     listening, retune, send, retune back, and re-arm.
+ *  2. `lora_config()` programs either the TX or the RX parameter set depending
+ *     on `config.tx`, so switching direction is a config call, not a flag.
+ *  3. `lora_send()` blocks for the whole time on air — multiple seconds at
+ *     SF9. That is why transmits live on their own thread behind a queue.
+ */
+
+#include "lora_link.h"
+#include "lora_rf.h"
+#include "node_cfg.h"
+#include "relay.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <zephyr/device.h>
+#include <zephyr/drivers/lora.h>
+#include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
+#include <zephyr/logging/log_ctrl.h>
+#include <zephyr/sys/reboot.h>
+#include <zephyr/random/random.h>
+
+LOG_MODULE_REGISTER(lora_link, CONFIG_APP_LOG_LEVEL);
+
+BUILD_ASSERT(LLCC68_SF_IS_LEGAL,
+	     "RF_SF/RF_BW_HZ are outside what the LLCC68 supports (SF5..SF11, "
+	     "and SF10/SF11 need BW >= 250 kHz)");
+
+/* ── Sizing ─────────────────────────────────────────────────────────────── */
+
+/* One wrapped protocol line: "R|<src>|<pktid>|<ttl>|" is at most ~20 bytes on
+ * top of a 60-byte chunk.
+ */
+#define LINE_BUF_SZ 128
+
+#define TX_QUEUE_DEPTH 4
+#define RX_QUEUE_DEPTH 8
+
+#define TX_THREAD_STACK 2048
+#define RX_THREAD_STACK 2048
+#define HK_THREAD_STACK 1536
+
+#define TX_THREAD_PRIO 6
+#define RX_THREAD_PRIO 6
+#define HK_THREAD_PRIO 8
+
+/* Housekeeping tick. Fine-grained enough for the deferred PONG and the frame
+ * reassembly timeout, both of which are on the order of a second.
+ */
+#define HK_TICK_MS 100
+
+struct tx_item {
+	char text[LORA_MSG_MAX_BYTES];
+};
+
+struct rx_item {
+	uint16_t len;
+	int16_t rssi;
+	int8_t snr;
+	char data[LINE_BUF_SZ];
+};
+
+K_MSGQ_DEFINE(tx_q, sizeof(struct tx_item), TX_QUEUE_DEPTH, 4);
+K_MSGQ_DEFINE(rx_q, sizeof(struct rx_item), RX_QUEUE_DEPTH, 4);
+
+/* Serialises every radio operation. The RX callback deliberately does NOT take
+ * it — it runs in the driver's context and only copies bytes into rx_q.
+ */
+static K_MUTEX_DEFINE(radio_mtx);
+
+static const struct device *lora_dev;
+static struct lora_modem_config tx_cfg;
+static struct lora_modem_config rx_cfg;
+static bool rx_armed;
+
+static lora_msg_cb cb_msg;
+static lora_conn_cb cb_conn;
+
+/* ── State ──────────────────────────────────────────────────────────────── */
+
+static bool link_connected;
+static int64_t last_hb_rx_ms;
+static int64_t last_hb_tx_ms;
+static bool beacon_forced;
+
+static int16_t last_rssi;
+static int8_t last_snr;
+static bool signal_valid;
+
+static float cs_distance_m;
+static bool cs_distance_valid;
+
+/* Frame reassembly */
+static char rx_msg[LORA_RX_MSG_MAX_BYTES];
+static size_t rx_msg_len;
+static bool in_frame;
+static uint16_t rx_chunk_count;
+static int64_t rx_sof_ms;
+static int64_t rx_last_line_ms;
+static uint32_t eof_timeout_ms = 500;
+
+/* Deferred range PONG */
+static bool pong_pending;
+static int64_t pong_due_ms;
+static int32_t range_last_seq;
+
+static struct relay_seen relay_seen_state;
+
+/* Neighbours */
+struct neighbor {
+	char id[NODE_ID_MAX_BYTES + 1];
+	int64_t last_seen_ms;
+	int16_t rssi_reported;
+	bool rssi_valid;
+	bool valid;
+};
+
+static struct neighbor neighbors[CONFIG_APP_LORA_NEIGHBOR_MAX];
+
+/* ── Time on air ────────────────────────────────────────────────────────── */
+
+/* Semtech's airtime formula, same arithmetic as the RadioLib-side node so both
+ * ends derive identical pacing. Integer ceil on the payload-symbol term.
+ */
+uint32_t lora_link_toa_ms(uint16_t payload_bytes)
+{
+	const uint8_t sf = RF_SF;
+	const uint32_t bw = RF_BW_HZ;
+	const uint8_t cr = RF_CR_DENOM - 4; /* 1..4 */
+	const bool low_dr = (sf >= 11 && bw <= 125000);
+
+	float t_sym_ms = (float)(1UL << sf) * 1000.0f / (float)bw;
+	float t_pre_ms = ((float)RF_PREAMBLE + 4.25f) * t_sym_ms;
+
+	int crc_bit = RF_CRC_ON ? 1 : 0;
+	int de = low_dr ? 1 : 0;
+	int h = 0; /* explicit header */
+
+	int num = 8 * (int)payload_bytes - 4 * sf + 28 + 16 * crc_bit - 20 * h;
+	int den = 4 * (sf - 2 * de);
+	int ceil_term = (num + (den > 0 ? den - 1 : 0)) / den;
+
+	if (ceil_term < 0) {
+		ceil_term = 0;
+	}
+
+	int n_pay = 8 + ceil_term * (cr + 4);
+	float total_ms = t_pre_ms + (float)n_pay * t_sym_ms;
+
+	return (uint32_t)(total_ms + 0.5f);
+}
+
+/* Gap between packets of a multi-chunk frame. Two airtimes is generous, but
+ * the receiver has to finish its own RX, run the relay dedup, and re-arm
+ * between packets, and a relay in earshot is retransmitting at the same time.
+ */
+static uint32_t packet_delay_ms(size_t bytes)
+{
+	uint32_t d = lora_link_toa_ms((uint16_t)bytes) * 2;
+
+	return MAX(d, 300u);
+}
+
+/* ── Radio direction switching ──────────────────────────────────────────── */
+
+static void rx_callback(const struct device *dev, uint8_t *data, uint16_t size, int16_t rssi,
+			int8_t snr, void *user_data);
+
+/* Caller must hold radio_mtx. */
+static int rx_disarm(void)
+{
+	if (!rx_armed) {
+		return 0;
+	}
+
+	int err = lora_recv_async(lora_dev, NULL, NULL);
+
+	if (err && err != -EINVAL) {
+		LOG_ERR("could not cancel async RX (err %d)", err);
+		return err;
+	}
+
+	rx_armed = false;
+	return 0;
+}
+
+/* Caller must hold radio_mtx. */
+static int rx_arm(void)
+{
+	if (rx_armed) {
+		return 0;
+	}
+
+	int err = lora_config(lora_dev, &rx_cfg);
+
+	if (err) {
+		LOG_ERR("RX config failed (err %d)", err);
+		return err;
+	}
+
+	err = lora_recv_async(lora_dev, rx_callback, NULL);
+	if (err) {
+		LOG_ERR("could not arm async RX (err %d)", err);
+		return err;
+	}
+
+	rx_armed = true;
+	return 0;
+}
+
+/* The SX126x latches DIO1 high until its IRQ status register is cleared. If a
+ * packet finishes arriving in the gap where reception is disarmed for a
+ * transmit, nobody services that IRQ: DIO1 sticks high, the edge-triggered
+ * GPIOTE never fires again, and from then on every TX times out (err -11)
+ * while RX goes deaf — permanently, until reboot. Confirmed on hardware
+ * 2026-08-06 (chip alive on SPI, GetStatus "data available", nbr table empty).
+ * Clearing the latch drops DIO1 so edges work again; the caller then re-arms
+ * RX as usual. The HAL function is a plain global in the loramac-node glue,
+ * same trick as shell_cmds.c's radioreg.
+ */
+void SX126xClearIrqStatus(uint16_t irq);
+
+static void radio_unwedge(void)
+{
+	SX126xClearIrqStatus(0xFFFF);
+	LOG_WRN("radio IRQ latch cleared (DIO1 unwedge)");
+}
+
+/* Transmits one already-wrapped line. Caller must hold radio_mtx and must have
+ * disarmed RX. Paces afterwards when `pace` is set.
+ */
+static int emit_raw(const char *line, bool pace)
+{
+	/* The pager fleet parses each LoRa payload as a text line and needs the
+	 * trailing '\n' to terminate it (their lora_emit appends one, and their
+	 * RX loop only completes a line on '\n'/'\r'). Without it our packets
+	 * reach the DX-LR02 silicon but sit forever in the pager's line buffer
+	 * — proven on hardware 2026-08-06 at point-blank range.
+	 */
+	static char frame[LINE_BUF_SZ + 1];
+	size_t len = strlen(line);
+
+	memcpy(frame, line, len);
+	frame[len++] = '\n';
+
+	int err = lora_send(lora_dev, (uint8_t *)frame, len);
+
+	if (err) {
+		LOG_ERR("transmit failed (err %d): %s", err, line);
+		if (err == -EAGAIN) {
+			/* TxDone never arrived. Clearing the chip-side latch
+			 * (below) is sometimes enough, but on hardware the MCU
+			 * side of the DIO1 interrupt can be wedged too, and the
+			 * only reliable recovery observed is a reboot — see
+			 * consecutive-failure handling in emit_line().
+			 */
+			radio_unwedge();
+		}
+		return err;
+	}
+
+	LOG_DBG(">>> %s", line);
+
+	if (pace) {
+		k_sleep(K_MSEC(packet_delay_ms(len)));
+	}
+	return 0;
+}
+
+/* Reboot when transmission has failed this many times in a row. The wedge
+ * that motivates this (DIO1 interrupt dead at the MCU level, radio deaf-mute,
+ * chip itself healthy on SPI) survives every chip-side recovery we tried and
+ * only a reset clears it. Node ids live in NVS and the CS peer re-connects on
+ * its own (both verified on hardware 2026-08-06), so a 2-second reboot is far
+ * cheaper than a silently dead radio in a 15-node fleet.
+ */
+#define TX_FAILURES_BEFORE_REBOOT 3
+
+/* Wraps a protocol line in the relay envelope and transmits it. Handles the
+ * whole listen → transmit → listen cycle, so it is safe to call from any
+ * thread that is not already holding radio_mtx.
+ */
+static int emit_line(const char *line, uint8_t ttl, bool pace)
+{
+	char wrapped[LINE_BUF_SZ];
+
+	k_mutex_lock(&radio_mtx, K_FOREVER);
+
+	int err = relay_wrap(wrapped, sizeof(wrapped), line, ttl);
+
+	if (err < 0) {
+		LOG_ERR("line too long to wrap: %s", line);
+		k_mutex_unlock(&radio_mtx);
+		return err;
+	}
+
+	rx_disarm();
+
+	/* A packet that finished arriving between disarm and here leaves its IRQ
+	 * latched with nobody listening; clear it so TxDone starts from a clean
+	 * slate instead of a stuck-high DIO1. Silent — this runs on every
+	 * transmit; the loud variant is reserved for the failure path.
+	 */
+	SX126xClearIrqStatus(0xFFFF);
+
+	err = lora_config(lora_dev, &tx_cfg);
+	if (err) {
+		LOG_ERR("TX config failed (err %d)", err);
+		goto out;
+	}
+
+	err = emit_raw(wrapped, pace);
+
+out:
+	rx_arm();
+	k_mutex_unlock(&radio_mtx);
+
+	static int consecutive_tx_failures;
+
+	if (err == -EAGAIN) {
+		consecutive_tx_failures++;
+		if (consecutive_tx_failures >= TX_FAILURES_BEFORE_REBOOT) {
+			LOG_ERR("radio wedged (%d TX failures in a row) — rebooting",
+				consecutive_tx_failures);
+			LOG_PANIC(); /* flush the log ring before we vanish */
+			sys_reboot(SYS_REBOOT_COLD);
+		}
+	} else if (err == 0) {
+		consecutive_tx_failures = 0;
+	}
+	return err;
+}
+
+/* ── Transmit path ──────────────────────────────────────────────────────── */
+
+/* Splits `body` into chunks of at most max_bytes, never cutting a UTF-8
+ * sequence in half — a chunk that ended mid-codepoint would render as a
+ * replacement character on the far side and corrupt the reassembled string.
+ */
+static void send_chunked(const char *body, size_t len, size_t max_bytes)
+{
+	size_t i = 0;
+
+	while (i < len) {
+		size_t end = i;
+		size_t bytes = 0;
+
+		while (end < len) {
+			uint8_t b = (uint8_t)body[end];
+			int sz = 1;
+
+			if ((b & 0xE0) == 0xC0) {
+				sz = 2;
+			} else if ((b & 0xF0) == 0xE0) {
+				sz = 3;
+			} else if ((b & 0xF8) == 0xF0) {
+				sz = 4;
+			}
+
+			if (bytes + sz > max_bytes) {
+				break;
+			}
+			if (end + sz > len) {
+				break;
+			}
+			bytes += sz;
+			end += sz;
+		}
+
+		/* Malformed input: no whole codepoint fit. Emit one byte so the
+		 * loop cannot stall.
+		 */
+		if (end == i) {
+			end = i + 1;
+		}
+
+		char chunk[LORA_MAX_LINE_BYTES + 1];
+		size_t n = end - i;
+
+		memcpy(chunk, body + i, n);
+		chunk[n] = '\0';
+
+		emit_line(chunk, RELAY_TTL_MESH, true);
+		i = end;
+	}
+}
+
+/* Replaces newlines with the literal "[NL]" and trims. Returns the new
+ * length, or (size_t)-1 if the escaped form does not fit.
+ */
+static size_t escape_newlines(const char *src, char *dst, size_t dst_sz)
+{
+	/* Trim leading and trailing whitespace, like the C++ String::trim(). */
+	while (*src == ' ' || *src == '\t' || *src == '\r' || *src == '\n') {
+		src++;
+	}
+
+	size_t src_len = strlen(src);
+
+	while (src_len > 0 && (src[src_len - 1] == ' ' || src[src_len - 1] == '\t' ||
+			       src[src_len - 1] == '\r' || src[src_len - 1] == '\n')) {
+		src_len--;
+	}
+
+	size_t o = 0;
+
+	for (size_t i = 0; i < src_len; i++) {
+		if (src[i] == '\n') {
+			if (o + 4 >= dst_sz) {
+				return (size_t)-1;
+			}
+			memcpy(dst + o, "[NL]", 4);
+			o += 4;
+		} else {
+			if (o + 1 >= dst_sz) {
+				return (size_t)-1;
+			}
+			dst[o++] = src[i];
+		}
+	}
+
+	dst[o] = '\0';
+	return o;
+}
+
+static void tx_thread(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	static struct tx_item item;
+	/* Worst case every byte is a newline and becomes the 4-byte "[NL]". */
+	static char body[LORA_MSG_MAX_BYTES * 4 + 1];
+
+	while (true) {
+		k_msgq_get(&tx_q, &item, K_FOREVER);
+
+		size_t body_len = escape_newlines(item.text, body, sizeof(body));
+
+		if (body_len == (size_t)-1) {
+			LOG_ERR("message too long after [NL] escaping, dropped");
+			continue;
+		}
+
+		LOG_INF(">>> SOF (%zu bytes)", body_len);
+		emit_line("[SOF]", RELAY_TTL_MESH, true);
+
+		if (body_len == 0) {
+			/* Empty message: the SOF/EOF pair alone. */
+		} else if (body_len > LORA_MAX_LINE_BYTES) {
+			send_chunked(body, body_len, LORA_MAX_LINE_BYTES);
+		} else {
+			emit_line(body, RELAY_TTL_MESH, true);
+		}
+
+		emit_line("[EOF]", RELAY_TTL_MESH, true);
+		LOG_INF(">>> EOF");
+
+		/* Our own transmission proves the radio works; treat it as a
+		 * beacon for pacing purposes.
+		 */
+		last_hb_tx_ms = k_uptime_get();
+	}
+}
+
+int lora_link_send(const char *text)
+{
+	if (strlen(text) >= LORA_MSG_MAX_BYTES) {
+		return -EMSGSIZE;
+	}
+
+	static struct tx_item item;
+
+	strncpy(item.text, text, sizeof(item.text) - 1);
+	item.text[sizeof(item.text) - 1] = '\0';
+
+	if (k_msgq_put(&tx_q, &item, K_NO_WAIT) != 0) {
+		LOG_WRN("TX queue full, message dropped");
+		return -ENOMSG;
+	}
+
+	return 0;
+}
+
+int lora_link_send_line(const char *line)
+{
+	if (strlen(line) > LORA_MAX_LINE_BYTES || strchr(line, '\n') != NULL) {
+		return -EMSGSIZE;
+	}
+
+	return emit_line(line, RELAY_TTL_MESH, false);
+}
+
+/* ── Neighbour table ────────────────────────────────────────────────────── */
+
+static void neighbor_seen(const char *id, int16_t rssi, bool rssi_valid)
+{
+	int64_t now = k_uptime_get();
+	int free_slot = -1;
+
+	for (int i = 0; i < CONFIG_APP_LORA_NEIGHBOR_MAX; i++) {
+		if (neighbors[i].valid && strcmp(neighbors[i].id, id) == 0) {
+			neighbors[i].last_seen_ms = now;
+			if (rssi_valid) {
+				neighbors[i].rssi_reported = rssi;
+				neighbors[i].rssi_valid = true;
+			}
+			return;
+		}
+		if (!neighbors[i].valid && free_slot < 0) {
+			free_slot = i;
+		}
+	}
+
+	if (free_slot < 0) {
+		return;
+	}
+
+	strncpy(neighbors[free_slot].id, id, NODE_ID_MAX_BYTES);
+	neighbors[free_slot].id[NODE_ID_MAX_BYTES] = '\0';
+	neighbors[free_slot].last_seen_ms = now;
+	neighbors[free_slot].rssi_reported = rssi;
+	neighbors[free_slot].rssi_valid = rssi_valid;
+	neighbors[free_slot].valid = true;
+
+	LOG_INF("new neighbour \"%s\" (reported rssi %d dBm)", id, rssi);
+}
+
+static void neighbor_purge_stale(int64_t now)
+{
+	for (int i = 0; i < CONFIG_APP_LORA_NEIGHBOR_MAX; i++) {
+		if (neighbors[i].valid &&
+		    (now - neighbors[i].last_seen_ms) > CONFIG_APP_LORA_HB_TIMEOUT_S * 1000) {
+			LOG_INF("neighbour \"%s\" timed out", neighbors[i].id);
+			neighbors[i].valid = false;
+		}
+	}
+}
+
+void lora_link_foreach_neighbor(lora_neighbor_cb cb, void *user_data)
+{
+	int64_t now = k_uptime_get();
+
+	for (int i = 0; i < CONFIG_APP_LORA_NEIGHBOR_MAX; i++) {
+		if (!neighbors[i].valid) {
+			continue;
+		}
+
+		struct lora_neighbor n = {
+			.id = neighbors[i].id,
+			.age_ms = (uint32_t)(now - neighbors[i].last_seen_ms),
+			.rssi_reported = neighbors[i].rssi_reported,
+			.rssi_valid = neighbors[i].rssi_valid,
+		};
+
+		cb(&n, user_data);
+	}
+}
+
+/* ── Receive path ───────────────────────────────────────────────────────── */
+
+static void rx_callback(const struct device *dev, uint8_t *data, uint16_t size, int16_t rssi,
+			int8_t snr, void *user_data)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(user_data);
+
+	struct rx_item item;
+
+	if (size == 0) {
+		return;
+	}
+
+	item.len = MIN(size, (uint16_t)(sizeof(item.data) - 1));
+	memcpy(item.data, data, item.len);
+	item.data[item.len] = '\0';
+	item.rssi = rssi;
+	item.snr = snr;
+
+	if (k_msgq_put(&rx_q, &item, K_NO_WAIT) != 0) {
+		LOG_WRN("RX queue full, packet dropped");
+	}
+}
+
+/* Turns every "[NL]" back into a newline, in place. */
+static void unescape_newlines(char *s)
+{
+	char *r = s;
+	char *w = s;
+
+	while (*r) {
+		if (strncmp(r, "[NL]", 4) == 0) {
+			*w++ = '\n';
+			r += 4;
+		} else {
+			*w++ = *r++;
+		}
+	}
+	*w = '\0';
+}
+
+static void deliver_message(const char *reason)
+{
+	if (rx_msg_len == 0) {
+		return;
+	}
+
+	rx_msg[rx_msg_len] = '\0';
+	unescape_newlines(rx_msg);
+
+	LOG_INF("<<< MSG (%zu bytes, %u chunks)%s", strlen(rx_msg), rx_chunk_count, reason);
+
+	if (cb_msg) {
+		cb_msg(rx_msg);
+	}
+
+	rx_msg_len = 0;
+	rx_chunk_count = 0;
+}
+
+static void frame_reset(int64_t now)
+{
+	rx_msg_len = 0;
+	in_frame = true;
+	rx_sof_ms = now;
+	rx_chunk_count = 0;
+	rx_last_line_ms = now;
+}
+
+static void mark_link_alive(int64_t now)
+{
+	last_hb_rx_ms = now;
+
+	if (!link_connected) {
+		link_connected = true;
+		if (cb_conn) {
+			cb_conn(true);
+		}
+	}
+}
+
+static void process_rx_line(const char *line)
+{
+	int64_t now = k_uptime_get();
+
+	if (strcmp(line, "[SOF]") == 0) {
+		/* A new SOF while still mid-frame means the previous EOF was
+		 * lost. Flush what we have rather than discarding it.
+		 */
+		if (in_frame && rx_chunk_count > 0) {
+			LOG_WRN("new SOF mid-frame, forcing EOF on the previous message");
+			deliver_message(" [forced]");
+		}
+		frame_reset(now);
+		LOG_DBG(">>> SOF received");
+		mark_link_alive(now);
+		return;
+	}
+
+	if (strcmp(line, "[EOF]") == 0) {
+		in_frame = false;
+		if (rx_msg_len > 0) {
+			LOG_DBG("frame took %lld ms", now - rx_sof_ms);
+			deliver_message("");
+		} else {
+			LOG_DBG("<<< EOF on an empty frame (SOF probably dropped)");
+		}
+		mark_link_alive(now);
+		return;
+	}
+
+	/* Range test: answer a PING with a PONG carrying the same sequence.
+	 *
+	 * The reply is deliberately delayed. A relay within earshot is
+	 * forwarding this same PING right now; replying immediately collides
+	 * with that forward and is missed by the half-duplex relay, which in
+	 * practice loses every single PONG whenever a relay is present. Waiting
+	 * roughly four airtimes lets the forwarding finish so the PONG lands on
+	 * a clear channel. With no relay around it just arrives slightly later,
+	 * still well inside the 5 s range-test interval.
+	 */
+	if (strncmp(line, "PING\t", 5) == 0) {
+		long seq = strtol(line + 5, NULL, 10);
+
+		range_last_seq = (int32_t)seq;
+
+		uint32_t hold = lora_link_toa_ms(40) * 4;
+
+		hold = MAX(hold, 600u);
+		pong_due_ms = now + hold;
+		pong_pending = true;
+
+		LOG_INF("PING #%ld, replying in %u ms", seq, hold);
+		mark_link_alive(now);
+		return;
+	}
+
+	/* Beacon. Three historical shapes, all still accepted:
+	 *   "HB"                        oldest, no id
+	 *   "HB\t<id>"                  id only
+	 *   "HB\t<id>\trssi=<v>"        id plus the sender's last RX RSSI
+	 * This node also appends "\tcs=<metres>" when it has a Channel Sounding
+	 * fix; older parsers stop at the rssi field and ignore the rest.
+	 */
+	if (strcmp(line, "HB") == 0 || strncmp(line, "HB\t", 3) == 0) {
+		mark_link_alive(now);
+
+		const char *p1 = strchr(line, '\t');
+
+		if (p1 == NULL) {
+			return;
+		}
+
+		char id[NODE_ID_MAX_BYTES + 1];
+		const char *p2 = strchr(p1 + 1, '\t');
+		size_t id_len = (p2 != NULL) ? (size_t)(p2 - (p1 + 1)) : strlen(p1 + 1);
+
+		if (id_len == 0) {
+			return;
+		}
+		id_len = MIN(id_len, (size_t)NODE_ID_MAX_BYTES);
+		memcpy(id, p1 + 1, id_len);
+		id[id_len] = '\0';
+
+		/* The Seeed pager terminates its beacon with a newline, which
+		 * would otherwise become part of the id and corrupt the
+		 * neighbour table display and dedup key.
+		 */
+		while (id_len > 0 && (id[id_len - 1] == '\n' || id[id_len - 1] == '\r' ||
+				      id[id_len - 1] == ' ')) {
+			id[--id_len] = '\0';
+		}
+		if (id_len == 0) {
+			return;
+		}
+
+		int16_t rssi = 0;
+		bool has_rssi = false;
+
+		if (p2 != NULL && strncmp(p2 + 1, "rssi=", 5) == 0) {
+			rssi = (int16_t)strtol(p2 + 6, NULL, 10);
+			has_rssi = true;
+		}
+
+		neighbor_seen(id, rssi, has_rssi);
+
+		if (has_rssi) {
+			LOG_INF("<<< beacon from \"%s\" (reported rssi %d dBm)", id, rssi);
+		} else {
+			LOG_INF("<<< beacon from \"%s\"", id);
+		}
+		return;
+	}
+
+	if (in_frame) {
+		size_t n = strlen(line);
+
+		if (rx_msg_len + n < sizeof(rx_msg)) {
+			memcpy(rx_msg + rx_msg_len, line, n);
+			rx_msg_len += n;
+			rx_chunk_count++;
+			rx_last_line_ms = now;
+			LOG_DBG("chunk #%u (+%zu B)", rx_chunk_count, n);
+		} else {
+			LOG_WRN("reassembly buffer full, chunk dropped");
+		}
+	} else {
+		/* An unframed one-off line. Deliver it as its own message. */
+		static char one_shot[LINE_BUF_SZ];
+
+		strncpy(one_shot, line, sizeof(one_shot) - 1);
+		one_shot[sizeof(one_shot) - 1] = '\0';
+		unescape_newlines(one_shot);
+
+		if (cb_msg) {
+			cb_msg(one_shot);
+		}
+	}
+
+	mark_link_alive(now);
+}
+
+/* Strips the relay envelope, drops our own echoes and duplicates, then
+ * processes the original line.
+ *
+ * An untagged line is not legacy traffic here — it is RF corruption. All real
+ * traffic on this mesh is wrapped, and with CRC configured off on the older
+ * nodes a mangled packet can and does surface as a plausible-looking string.
+ * Dropping it keeps garbage out of the [SOF]..[EOF] reassembly.
+ */
+static void rx_dispatch(const char *line)
+{
+	struct relay_hdr hdr;
+
+	if (!relay_parse(line, &hdr)) {
+		LOG_DBG("dropping untagged line (RF corruption): %s", line);
+		return;
+	}
+
+	if (strcmp(hdr.src, node_cfg_node_id()) == 0) {
+		return; /* our own packet, relayed back */
+	}
+
+	if (relay_seen_check(&relay_seen_state, hdr.src, hdr.pktid)) {
+		return; /* already handled, direct or via a relay */
+	}
+
+	process_rx_line(hdr.orig);
+}
+
+static void rx_thread(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	static struct rx_item item;
+
+	while (true) {
+		k_msgq_get(&rx_q, &item, K_FOREVER);
+
+		last_rssi = item.rssi;
+		last_snr = item.snr;
+		signal_valid = true;
+
+		LOG_DBG("<<< [%d dBm / %d dB] %s", item.rssi, item.snr, item.data);
+
+		rx_dispatch(item.data);
+	}
+}
+
+bool lora_link_last_signal(int16_t *rssi, int8_t *snr)
+{
+	if (!signal_valid) {
+		return false;
+	}
+	if (rssi) {
+		*rssi = last_rssi;
+	}
+	if (snr) {
+		*snr = last_snr;
+	}
+	return true;
+}
+
+/* ── Housekeeping ───────────────────────────────────────────────────────── */
+
+static void send_beacon(void)
+{
+	char hb[LORA_MAX_LINE_BYTES + 1];
+	int n = snprintf(hb, sizeof(hb), "HB\t%s", node_cfg_node_id());
+
+	if (signal_valid && n > 0 && n < (int)sizeof(hb)) {
+		n += snprintf(hb + n, sizeof(hb) - n, "\trssi=%d", last_rssi);
+	}
+
+	if (cs_distance_valid && n > 0 && n < (int)sizeof(hb)) {
+		snprintf(hb + n, sizeof(hb) - n, "\tcs=%.2f", (double)cs_distance_m);
+	}
+
+	/* TTL 1: a beacon describes this node's immediate neighbourhood, so
+	 * relaying it would be actively wrong.
+	 */
+	emit_line(hb, RELAY_TTL_LOCAL, false);
+	LOG_INF(">>> %s", hb);
+}
+
+static void housekeeping_thread(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	while (true) {
+		k_sleep(K_MSEC(HK_TICK_MS));
+
+		int64_t now = k_uptime_get();
+
+		/* Deferred range PONG. */
+		if (pong_pending && now >= pong_due_ms) {
+			char pong[LORA_MAX_LINE_BYTES + 1];
+
+			pong_pending = false;
+			snprintf(pong, sizeof(pong), "PONG\t%d\t%s", range_last_seq,
+				 node_cfg_node_id());
+			emit_line(pong, RELAY_TTL_MESH, false);
+			LOG_INF(">>> PONG #%d", range_last_seq);
+		}
+
+		/* Frame reassembly timeout: chunks stopped arriving, so the EOF
+		 * was lost. Synthesise one rather than waiting for the next SOF
+		 * and losing the whole message.
+		 */
+		if (in_frame && rx_chunk_count > 0 && (now - rx_last_line_ms) > eof_timeout_ms) {
+			LOG_WRN("EOF timeout after %lld ms idle, synthesising EOF",
+				now - rx_last_line_ms);
+			deliver_message(" [recovered]");
+			in_frame = false;
+		}
+
+		/* Beacon. */
+		if (beacon_forced ||
+		    (now - last_hb_tx_ms) >= CONFIG_APP_LORA_HB_INTERVAL_S * 1000) {
+			beacon_forced = false;
+			last_hb_tx_ms = now;
+			send_beacon();
+		}
+
+		neighbor_purge_stale(now);
+
+		/* Link watchdog. */
+		if (link_connected &&
+		    (now - last_hb_rx_ms) > CONFIG_APP_LORA_HB_TIMEOUT_S * 1000) {
+			link_connected = false;
+			if (cb_conn) {
+				cb_conn(false);
+			}
+		}
+	}
+}
+
+void lora_link_beacon_now(void)
+{
+	beacon_forced = true;
+}
+
+bool lora_link_connected(void)
+{
+	return link_connected;
+}
+
+void lora_link_set_callbacks(lora_msg_cb on_msg, lora_conn_cb on_conn)
+{
+	cb_msg = on_msg;
+	cb_conn = on_conn;
+}
+
+void lora_link_set_cs_distance(float metres, bool valid)
+{
+	cs_distance_m = metres;
+	cs_distance_valid = valid;
+}
+
+/* ── Init ───────────────────────────────────────────────────────────────── */
+
+K_THREAD_STACK_DEFINE(tx_stack, TX_THREAD_STACK);
+K_THREAD_STACK_DEFINE(rx_stack, RX_THREAD_STACK);
+K_THREAD_STACK_DEFINE(hk_stack, HK_THREAD_STACK);
+
+static struct k_thread tx_thread_data;
+static struct k_thread rx_thread_data;
+static struct k_thread hk_thread_data;
+
+static void modem_config_init(void)
+{
+	tx_cfg.frequency = RF_FREQ_HZ;
+	tx_cfg.bandwidth = BW_125_KHZ;
+	tx_cfg.datarate = SF_9;
+	tx_cfg.coding_rate = CR_4_6;
+	tx_cfg.preamble_len = RF_PREAMBLE;
+	tx_cfg.tx_power = CONFIG_APP_LORA_TX_POWER;
+	tx_cfg.tx = true;
+	tx_cfg.iq_inverted = false;
+	/* false selects the private sync word 0x12, matching RF_SYNC_WORD. */
+	tx_cfg.public_network = false;
+
+	rx_cfg = tx_cfg;
+	rx_cfg.tx = false;
+
+	BUILD_ASSERT(RF_BW_HZ == 125000UL, "modem_config_init() hardcodes BW_125_KHZ");
+	BUILD_ASSERT(RF_SF == 9, "modem_config_init() hardcodes SF_9");
+	BUILD_ASSERT(RF_CR_DENOM == 6, "modem_config_init() hardcodes CR_4_6");
+	BUILD_ASSERT(RF_SYNC_WORD == 0x12, "public_network=false means sync word 0x12");
+}
+
+int lora_link_init(void)
+{
+	lora_dev = DEVICE_DT_GET(DT_ALIAS(lora0));
+
+	if (!device_is_ready(lora_dev)) {
+		LOG_ERR("LLCC68 not ready — check the SPI wiring first, "
+			"MOSI/MISO in particular (see HARDWARE.md)");
+		return -ENODEV;
+	}
+
+	modem_config_init();
+	relay_init();
+
+	k_mutex_lock(&radio_mtx, K_FOREVER);
+	int err = rx_arm();
+
+	k_mutex_unlock(&radio_mtx);
+
+	if (err) {
+		return err;
+	}
+
+	/* Absorbs one or two dropped chunks before giving up on a frame; a
+	 * following SOF force-completes it anyway.
+	 */
+	uint32_t toa = lora_link_toa_ms(LORA_MAX_LINE_BYTES + 20);
+
+	eof_timeout_ms = toa * 6;
+
+	int64_t now = k_uptime_get();
+
+	last_hb_rx_ms = now;
+	last_hb_tx_ms = now;
+
+	k_thread_create(&rx_thread_data, rx_stack, RX_THREAD_STACK, rx_thread, NULL, NULL, NULL,
+			RX_THREAD_PRIO, 0, K_NO_WAIT);
+	k_thread_name_set(&rx_thread_data, "lora_rx");
+
+	k_thread_create(&tx_thread_data, tx_stack, TX_THREAD_STACK, tx_thread, NULL, NULL, NULL,
+			TX_THREAD_PRIO, 0, K_NO_WAIT);
+	k_thread_name_set(&tx_thread_data, "lora_tx");
+
+	k_thread_create(&hk_thread_data, hk_stack, HK_THREAD_STACK, housekeeping_thread, NULL,
+			NULL, NULL, HK_THREAD_PRIO, 0, K_NO_WAIT);
+	k_thread_name_set(&hk_thread_data, "lora_hk");
+
+	LOG_INF("SF%u BW%lu CR4/%u freq=%lu Hz power=%d dBm -> ToA(80B)=%u ms, eof_timeout=%u ms",
+		RF_SF, (unsigned long)RF_BW_HZ, RF_CR_DENOM, (unsigned long)RF_FREQ_HZ,
+		CONFIG_APP_LORA_TX_POWER, toa, eof_timeout_ms);
+
+	return 0;
+}

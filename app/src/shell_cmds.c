@@ -1,0 +1,326 @@
+/*
+ * Shell commands — the Zephyr equivalent of the pager's serial debug menu.
+ *
+ * Some of the original commands do not survive the port and are answered with
+ * an explanation rather than silently missing:
+ *   - channel selection ("Cnn") was a DX-LR02 concept. The LLCC68 is tuned to
+ *     an absolute frequency, so there is no channel to pick.
+ *   - the UART transparent bridge does not exist either; the LLCC68 is an SPI
+ *     peripheral with no AT command set behind it.
+ */
+
+#include "cs_ranging.h"
+#include "lora_link.h"
+#include "lora_rf.h"
+#include "node_cfg.h"
+
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <zephyr/kernel.h>
+#include <zephyr/shell/shell.h>
+#include <zephyr/sys/base64.h>
+
+/* The Zephyr shell silently drops every byte >= 0x80 from its input line, so
+ * `pager send 안녕` arrives as `pager send ` — Hangul (any non-ASCII) cannot
+ * pass through the console at all (measured 2026-08-08: "ABC한글XYZ" queued
+ * as 6 bytes). The reference implementations (t-deck-os, pager-lora-qwerty)
+ * never push text through a shell — their IMEs hand UTF-8 straight to the
+ * radio. For console/daemon senders the equivalent door is base64: pure
+ * ASCII on the wire, decoded here, identical chunked UTF-8 on air.
+ *
+ * Anchor builds only (CONFIG_BASE64 comes from initiator.conf) — see the
+ * prj.conf note for why the reflector must not carry this.
+ */
+static int cmd_sendb64(const struct shell *sh, size_t argc, char **argv)
+{
+#if defined(CONFIG_BASE64)
+	ARG_UNUSED(argc);
+
+	static char buf[LORA_MSG_MAX_BYTES];
+	size_t out_len;
+	int err = base64_decode((uint8_t *)buf, sizeof(buf) - 1, &out_len,
+				(const uint8_t *)argv[1], strlen(argv[1]));
+
+	if (err) {
+		shell_error(sh, "not valid base64 (err %d)", err);
+		return err;
+	}
+	buf[out_len] = '\0';
+
+	err = lora_link_send(buf);
+	if (err) {
+		shell_error(sh, "send failed (err %d)", err);
+		return err;
+	}
+
+	shell_print(sh, "queued (%zu bytes decoded)", out_len);
+	return 0;
+#else
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+	shell_error(sh, "not built into this role (CONFIG_BASE64=n)");
+	return -ENOTSUP;
+#endif
+}
+
+static int cmd_send(const struct shell *sh, size_t argc, char **argv)
+{
+	static char buf[LORA_MSG_MAX_BYTES];
+
+	buf[0] = '\0';
+
+	/* Re-join the arguments so unquoted multi-word text works. */
+	for (size_t i = 1; i < argc; i++) {
+		if (i > 1) {
+			strncat(buf, " ", sizeof(buf) - strlen(buf) - 1);
+		}
+		strncat(buf, argv[i], sizeof(buf) - strlen(buf) - 1);
+	}
+
+	int err = lora_link_send(buf);
+
+	if (err == -EMSGSIZE) {
+		shell_error(sh, "message exceeds %d bytes", LORA_MSG_MAX_BYTES);
+		return err;
+	}
+	if (err == -ENOMSG) {
+		shell_error(sh, "transmit queue is full");
+		return err;
+	}
+	if (err) {
+		shell_error(sh, "send failed (err %d)", err);
+		return err;
+	}
+
+	shell_print(sh, "queued (%zu bytes); at SF%d this takes a few seconds to go out",
+		    strlen(buf), RF_SF);
+	return 0;
+}
+
+static void print_neighbor(const struct lora_neighbor *n, void *user_data)
+{
+	const struct shell *sh = user_data;
+
+	if (n->rssi_valid) {
+		shell_print(sh, "  %-8s  age %5u s  reported rssi %4d dBm", n->id,
+			    n->age_ms / 1000, n->rssi_reported);
+	} else {
+		shell_print(sh, "  %-8s  age %5u s  reported rssi    -", n->id, n->age_ms / 1000);
+	}
+}
+
+static int cmd_neighbors(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	shell_print(sh, "neighbours (heard within %d s):", CONFIG_APP_LORA_HB_TIMEOUT_S);
+	lora_link_foreach_neighbor(print_neighbor, (void *)sh);
+	return 0;
+}
+
+static int cmd_rssi(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	int16_t rssi;
+	int8_t snr;
+
+	if (!lora_link_last_signal(&rssi, &snr)) {
+		shell_print(sh, "nothing received yet");
+		return 0;
+	}
+
+	shell_print(sh, "last packet: %d dBm, SNR %d dB", rssi, snr);
+
+	/* The interpretation matters more than the number, and getting this
+	 * wrong wastes a lot of bench time.
+	 */
+	if (rssi > -30) {
+		shell_warn(sh, "  that is saturated — the radios are too close together. "
+			       "Move them apart or lower CONFIG_APP_LORA_TX_POWER before "
+			       "drawing any conclusions about range.");
+	} else if (rssi > -90) {
+		shell_print(sh, "  healthy");
+	} else if (rssi > -110) {
+		shell_print(sh, "  weak but usable");
+	} else {
+		shell_warn(sh, "  at the noise floor; expect losses");
+	}
+
+	return 0;
+}
+
+static int cmd_rf(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	shell_print(sh, "LoRa PHY (from lora_rf.h — every node in the mesh must match):");
+	shell_print(sh, "  frequency    %lu Hz", (unsigned long)RF_FREQ_HZ);
+	shell_print(sh, "  spreading    SF%d", RF_SF);
+	shell_print(sh, "  bandwidth    %lu Hz", (unsigned long)RF_BW_HZ);
+	shell_print(sh, "  coding rate  4/%d", RF_CR_DENOM);
+	shell_print(sh, "  preamble     %d symbols", RF_PREAMBLE);
+	shell_print(sh, "  sync word    0x%02X (private)", RF_SYNC_WORD);
+	shell_print(sh, "  TX power     %d dBm", CONFIG_APP_LORA_TX_POWER);
+	shell_print(sh, "");
+	shell_print(sh, "  time on air: 20 B = %u ms, 80 B = %u ms, 255 B = %u ms",
+		    lora_link_toa_ms(20), lora_link_toa_ms(80), lora_link_toa_ms(255));
+	shell_print(sh, "");
+	shell_print(sh, "  note: Zephyr's LoRa driver hard-codes CRC on for transmit, so this");
+	shell_print(sh, "  node sends with CRC despite RF_CRC_ON=false. Explicit-header mode");
+	shell_print(sh, "  carries the CRC flag per packet, so the CRC-off nodes still decode");
+	shell_print(sh, "  us correctly — they just also get the CRC checked for free.");
+	return 0;
+}
+
+static int cmd_beacon(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	lora_link_beacon_now();
+	shell_print(sh, "beacon queued for the next housekeeping tick");
+	return 0;
+}
+
+static int cmd_cs(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	char status[128];
+
+	cs_ranging_status(status, sizeof(status));
+	shell_print(sh, "channel sounding: %s", status);
+
+	struct cs_distance d;
+
+	if (cs_ranging_distance(&d)) {
+		shell_print(sh, "  ifft         %.2f m", (double)d.ifft);
+		shell_print(sh, "  phase slope  %.2f m", (double)d.phase_slope);
+		shell_print(sh, "  rtt          %.2f m", (double)d.rtt);
+	}
+
+	return 0;
+}
+
+static int cmd_status(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	char cs_status[128];
+
+	cs_ranging_status(cs_status, sizeof(cs_status));
+
+	shell_print(sh, "node id       %s", node_cfg_node_id());
+	shell_print(sh, "sender id     %s", node_cfg_sender_id());
+	shell_print(sh, "LoRa mesh     %s", lora_link_connected() ? "up" : "down");
+	shell_print(sh, "channel sndg  %s", cs_status);
+	shell_print(sh, "uptime        %u s", (unsigned int)(k_uptime_get() / 1000));
+	return 0;
+}
+
+static int cmd_cfg_node_id(const struct shell *sh, size_t argc, char **argv)
+{
+	if (argc < 2) {
+		shell_print(sh, "%s", node_cfg_node_id());
+		return 0;
+	}
+
+	int err = node_cfg_set_node_id(argv[1]);
+
+	if (err) {
+		shell_error(sh, "rejected (err %d); 1..%d bytes", err, NODE_ID_MAX_BYTES);
+		return err;
+	}
+
+	shell_print(sh, "node id set to %s", node_cfg_node_id());
+	shell_warn(sh, "this is the mesh dedup address — make sure no other node uses it");
+	return 0;
+}
+
+static int cmd_cfg_sender_id(const struct shell *sh, size_t argc, char **argv)
+{
+	if (argc < 2) {
+		shell_print(sh, "%s", node_cfg_sender_id());
+		return 0;
+	}
+
+	int err = node_cfg_set_sender_id(argv[1]);
+
+	if (err) {
+		shell_error(sh, "rejected (err %d); 1..%d bytes", err, SENDER_ID_MAX_BYTES);
+		return err;
+	}
+
+	shell_print(sh, "sender id set to %s", node_cfg_sender_id());
+	return 0;
+}
+
+/* Raw SX126x register read, for bring-up only. The loramac-node HAL inside
+ * Zephyr's LoRa driver exposes these as plain global functions, so declaring
+ * them here is enough. This is the only way to positively confirm the radio
+ * answers on SPI — every code path in the driver's init is write-only and
+ * "succeeds" against a dead chip.
+ */
+uint8_t SX126xReadRegister(uint16_t address);
+uint8_t SX126xGetStatus(void);
+
+static int cmd_radioreg(const struct shell *sh, size_t argc, char **argv)
+{
+	uint16_t addr = (argc > 1) ? (uint16_t)strtoul(argv[1], NULL, 16) : 0x0740;
+
+	uint8_t status = SX126xGetStatus();
+	uint8_t val = SX126xReadRegister(addr);
+
+	shell_print(sh, "GetStatus       = 0x%02X  (chip mode %u, cmd status %u)",
+		    status, (status >> 4) & 0x7, (status >> 1) & 0x7);
+	shell_print(sh, "reg[0x%04X]     = 0x%02X", addr, val);
+	shell_print(sh, "");
+	shell_print(sh, "sanity: reg 0x0740 (sync word MSB) should read 0x14 after");
+	shell_print(sh, "lora_config; 0x00 or 0xFF everywhere means the chip is not");
+	shell_print(sh, "actually on the SPI bus (MOSI/MISO swap, see HARDWARE.md).");
+	return 0;
+}
+
+static int cmd_channel(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	shell_print(sh, "The LLCC68 has no channel concept — it is tuned to an absolute");
+	shell_print(sh, "frequency (%lu Hz, from lora_rf.h). Change RF_FREQ_HZ and rebuild,",
+		    (unsigned long)RF_FREQ_HZ);
+	shell_print(sh, "and keep it inside the band your module was matched for.");
+	return 0;
+}
+
+SHELL_STATIC_SUBCMD_SET_CREATE(sub_cfg,
+	SHELL_CMD_ARG(node-id, NULL, "Show or set the mesh node id", cmd_cfg_node_id, 1, 1),
+	SHELL_CMD_ARG(sender-id, NULL, "Show or set the display name", cmd_cfg_sender_id, 1, 1),
+	SHELL_SUBCMD_SET_END);
+
+SHELL_STATIC_SUBCMD_SET_CREATE(sub_pager,
+	SHELL_CMD_ARG(send, NULL, "Send a message over LoRa", cmd_send, 2, 32),
+	SHELL_COND_CMD_ARG(CONFIG_BASE64, sendb64, NULL,
+			   "Send base64-encoded UTF-8 over LoRa "
+			   "(the shell drops raw non-ASCII)", cmd_sendb64, 2, 0),
+	SHELL_CMD(status, NULL, "Node and link status", cmd_status),
+	SHELL_CMD(nbr, NULL, "List heard neighbours", cmd_neighbors),
+	SHELL_CMD(rssi, NULL, "Signal strength of the last received packet", cmd_rssi),
+	SHELL_CMD(rf, NULL, "Compiled LoRa PHY parameters and airtimes", cmd_rf),
+	SHELL_CMD(beacon, NULL, "Send a beacon now", cmd_beacon),
+	SHELL_CMD(cs, NULL, "Channel Sounding status and distance", cmd_cs),
+	SHELL_CMD(channel, NULL, "(Explains why there is no channel setting)", cmd_channel),
+	SHELL_CMD_ARG(radioreg, NULL, "Read a raw SX126x register (bring-up diag)", cmd_radioreg,
+		      1, 1),
+	SHELL_CMD(cfg, &sub_cfg, "Persistent node configuration", NULL),
+	SHELL_SUBCMD_SET_END);
+
+SHELL_CMD_REGISTER(pager, &sub_pager, "ME25LS02 LoRa pager", NULL);

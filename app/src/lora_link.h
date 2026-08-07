@@ -1,0 +1,99 @@
+#pragma once
+/* ───────────────────────────────────────────────────────────────────────────
+ * LoRa messaging link — port of pager-lora-seeeed/lora.{h,cpp} to Zephyr's
+ * LoRa driver API, keeping the on-air format byte-identical so this node talks
+ * to the existing pager / T-Deck / Heltec relay mesh unchanged.
+ *
+ * On-air, one protocol line is one LoRa packet, and every line is wrapped in
+ * the relay envelope (see relay.h):
+ *
+ *   send:  [SOF] → body chunks (<=60 B, split on UTF-8 boundaries, '\n' sent
+ *          as the literal "[NL]") → [EOF]
+ *   recv:  the same sequence is reassembled and handed to the message callback
+ *   HB:    "HB\t<id>\trssi=<v>" broadcast periodically; receiving one refreshes
+ *          the neighbour table and the link-up state
+ *   range: "PING\t<seq>" is answered with "PONG\t<seq>\t<id>" after a delay
+ *
+ * Call lora_link_init() once. Everything after that runs in this module's own
+ * threads — the caller never blocks on the radio.
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* Longest body chunk carried in one packet. Plus the relay header this stays
+ * well inside the 255-byte LoRa maximum.
+ */
+#define LORA_MAX_LINE_BYTES 60
+
+/* Longest single message this node will transmit. */
+#define LORA_MSG_MAX_BYTES 512
+
+/* Longest message this node will reassemble from received chunks. */
+#define LORA_RX_MSG_MAX_BYTES 1024
+
+/* A complete message arrived. Runs on the link's RX thread, not an ISR, but
+ * keep it short — the radio is not listening while this runs.
+ */
+typedef void (*lora_msg_cb)(const char *text);
+
+/* Link came up (first beacon heard) or went down (beacon timeout). */
+typedef void (*lora_conn_cb)(bool connected);
+
+/* Brings up the LLCC68, applies the lora_rf.h PHY, and starts the RX, TX and
+ * housekeeping threads. Returns 0, or -ENODEV if the radio is not ready.
+ */
+int lora_link_init(void);
+
+void lora_link_set_callbacks(lora_msg_cb on_msg, lora_conn_cb on_conn);
+
+/* Queues a message and returns immediately. The transmit itself takes several
+ * seconds at SF9 and runs on the TX thread. Returns -ENOMSG if the queue is
+ * full, -EMSGSIZE if the text exceeds LORA_MSG_MAX_BYTES.
+ */
+int lora_link_send(const char *text);
+
+/* Transmits one short protocol line as a single unframed packet — no
+ * [SOF]/[EOF], so a peer treats it as a one-shot message (the pagers display
+ * it with this node's id). Blocks for the packet's time on air, so call it
+ * from a thread that can afford ~200 ms, not from a callback. The line must
+ * fit LORA_MAX_LINE_BYTES and must not contain '\n'.
+ */
+int lora_link_send_line(const char *line);
+
+/* True while beacons from at least one peer are arriving. */
+bool lora_link_connected(void);
+
+/* RSSI (dBm) and SNR (dB) of the most recent received packet.
+ * False if nothing has been received yet.
+ */
+bool lora_link_last_signal(int16_t *rssi, int8_t *snr);
+
+/* Time on air in milliseconds for a payload of this size, under the compiled
+ * PHY. This is the number that governs everything else: inter-packet pacing,
+ * the deferred-PONG hold, and the frame reassembly timeout.
+ */
+uint32_t lora_link_toa_ms(uint16_t payload_bytes);
+
+/* Neighbour table iteration. `cb` is called once per live entry. */
+struct lora_neighbor {
+	const char *id;
+	uint32_t age_ms;
+	int16_t rssi_reported;
+	bool rssi_valid;
+};
+
+typedef void (*lora_neighbor_cb)(const struct lora_neighbor *n, void *user_data);
+
+void lora_link_foreach_neighbor(lora_neighbor_cb cb, void *user_data);
+
+/* Publishes the latest Channel Sounding distance so the next beacon can carry
+ * it. Pass valid=false to clear. Only meaningful on an initiator build.
+ */
+void lora_link_set_cs_distance(float metres, bool valid);
+
+/* Forces a beacon on the next housekeeping pass instead of waiting out the
+ * interval. Used by the shell.
+ */
+void lora_link_beacon_now(void);
