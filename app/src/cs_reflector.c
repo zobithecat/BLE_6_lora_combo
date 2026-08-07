@@ -152,15 +152,66 @@ BT_CONN_CB_DEFINE(conn_cb) = {
 	.le_cs_procedure_enable_complete = procedure_enable_cb,
 };
 
-/* Plain legacy-API advertising. An owned ext-adv instance was tried to dodge
- * the mesh -ENOMEM contention but broke re-advertising after disconnects;
- * legacy start/stop survived 9 sweep cycles in a row, so it stays. The mesh
- * TX contention is handled by timing instead — see the kick in the worker.
+/* One extended-advertising instance, dropped and recreated only at quiet
+ * points. Two failure modes fight each other here:
+ *
+ * (a) Deleting/recreating the set NEAR connection establishment races the
+ *     controller's ADV_SET_TERMINATED event; when the event loses, the host
+ *     hits "No valid adv", returns early, and leaks the cached
+ *     connection-complete — after which every connectable adv start fails
+ *     with -ENOMEM until reboot (host adv.c, observed repeatedly 2026-08-08).
+ *     This is what killed the legacy-API compat layer, which recreates its
+ *     set around every connection.
+ *
+ * (b) Keeping ONE permanent instance avoids (a), but after each connection
+ *     the controller-side set goes silent: bt_le_ext_adv_start keeps
+ *     returning success (or -EALREADY), yet nothing is on air. Proven on
+ *     hardware 2026-08-07 by cross-rebooting — a fresh-booted initiator with
+ *     a virgin scanner still cannot see the "advertising" reflector, while a
+ *     reflector reboot makes the same initiator connect within seconds.
+ *     stop→start on the existing set does NOT recover it.
+ *
+ * So: recreate the set (fixes b), but only ≥1 s after link teardown or after
+ * a 30 s idle window — never in the connection-establishment window where
+ * (a) lives.
  */
+static struct bt_le_ext_adv *adv_set;
+
+static void advertising_drop(void)
+{
+	if (adv_set != NULL) {
+		(void)bt_le_ext_adv_stop(adv_set);
+		(void)bt_le_ext_adv_delete(adv_set);
+		adv_set = NULL;
+	}
+}
+
 static int advertising_start(void)
 {
-	int err = bt_le_adv_start(BT_LE_ADV_CONN_FAST_2, ad, ARRAY_SIZE(ad), NULL, 0);
+	int err;
 
+	if (adv_set == NULL) {
+		static const struct bt_le_adv_param param = {
+			.id = BT_ID_DEFAULT,
+			.options = BT_LE_ADV_OPT_CONN,
+			.interval_min = BT_GAP_ADV_FAST_INT_MIN_2,
+			.interval_max = BT_GAP_ADV_FAST_INT_MAX_2,
+		};
+
+		err = bt_le_ext_adv_create(&param, NULL, &adv_set);
+		if (err) {
+			LOG_ERR("adv instance creation failed (err %d)", err);
+			return err;
+		}
+
+		err = bt_le_ext_adv_set_data(adv_set, ad, ARRAY_SIZE(ad), NULL, 0);
+		if (err) {
+			LOG_ERR("adv data set failed (err %d)", err);
+			return err;
+		}
+	}
+
+	err = bt_le_ext_adv_start(adv_set, BT_LE_EXT_ADV_START_DEFAULT);
 	if (err && err != -EALREADY) {
 		LOG_ERR("advertising failed to start (err %d)", err);
 		return err;
@@ -191,8 +242,8 @@ static void cs_reflector_thread(void *p1, void *p2, void *p3)
 		 * self-healing instead of reboot-only.
 		 */
 		while (k_sem_take(&sem_connected, K_SECONDS(30)) != 0) {
-			LOG_WRN("no peer in 30 s — cycling the advertiser");
-			(void)bt_le_adv_stop();
+			LOG_WRN("no peer in 30 s — recreating the advertiser");
+			advertising_drop();
 			if (advertising_start() != 0) {
 				k_sleep(K_SECONDS(5));
 			}
@@ -259,6 +310,15 @@ wait_disconnect:
 			k_sleep(K_SECONDS(2));
 		}
 #endif
+
+		/* The set is silent on air after every connection (mode (b) in
+		 * the note above adv_set); recreate it, well clear of the
+		 * terminated event.
+		 */
+#if !defined(CONFIG_APP_MESH_STUB)
+		k_sleep(K_SECONDS(1));
+#endif
+		advertising_drop();
 	}
 }
 
