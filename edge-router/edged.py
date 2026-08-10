@@ -125,6 +125,14 @@ class State:
     def __init__(self, anchor_id):
         self._lock = threading.Lock()
         self.anchor_id = anchor_id
+        # The anchor subscribes to its own mesh group, so every broadcast it
+        # sends loops straight back as a local rx (rssi 0). Mirror the
+        # firmware's id->address rule ("P10" -> 0x0010) so those self-echoes
+        # can be told apart from real peers.
+        try:
+            self.self_addr = int(anchor_id[1:], 16)
+        except ValueError:
+            self.self_addr = None
         self.started = time.time()
         self.port_connected = False
         self.board_boots = 0
@@ -188,16 +196,22 @@ class State:
                     "rssi": None, "snr": None, "ts": now})
                 del self.lora_messages[:-50]
             elif t == "mesh_rx":
-                key = "0x%04X" % ev["addr"]
-                self.mesh_peers[key] = {"id": ev["id"], "rssi": ev["rssi"],
-                                        "ttl": ev["ttl"], "last_seen": now}
+                if ev["addr"] == self.self_addr:
+                    pass  # own-group loopback, not a peer
+                else:
+                    key = "0x%04X" % ev["addr"]
+                    self.mesh_peers[key] = {"id": ev["id"], "rssi": ev["rssi"],
+                                            "ttl": ev["ttl"], "last_seen": now}
             elif t == "mesh_msg_rx":
-                key = "0x%04X" % ev["addr"]
-                sender = self.mesh_peers.get(key, {}).get("id")
-                self.mesh_messages.append({"dir": "rx", "text": ev["text"],
-                                           "addr": key, "from": sender,
-                                           "rssi": ev.get("rssi"), "ts": now})
-                del self.mesh_messages[:-50]
+                # Own broadcasts loop back through the group subscription;
+                # the tx bubble already shows them, so skip the echo.
+                if ev["addr"] != self.self_addr:
+                    key = "0x%04X" % ev["addr"]
+                    sender = self.mesh_peers.get(key, {}).get("id")
+                    self.mesh_messages.append({"dir": "rx", "text": ev["text"],
+                                               "addr": key, "from": sender,
+                                               "rssi": ev.get("rssi"), "ts": now})
+                    del self.mesh_messages[:-50]
 
     def snapshot(self):
         with self._lock:
