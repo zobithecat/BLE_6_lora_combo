@@ -65,6 +65,77 @@ static int cmd_sendb64(const struct shell *sh, size_t argc, char **argv)
 #endif
 }
 
+/* BLE mesh chat — same door as the LoRa chat, different radio. Text goes to
+ * the bench group (0xC000) via the vendor model in mesh_stub.c; one message
+ * carries at most 89 B of UTF-8 (the daemon splits longer text, as for LoRa).
+ */
+#if defined(CONFIG_APP_MESH_STUB)
+int mesh_stub_send_text(const char *text);
+#endif
+
+static int mesh_send_report(const struct shell *sh, const char *text)
+{
+#if defined(CONFIG_APP_MESH_STUB)
+	int err = mesh_stub_send_text(text);
+
+	if (err == -EMSGSIZE) {
+		shell_error(sh, "message exceeds 89 bytes");
+	} else if (err == -ENOTCONN) {
+		shell_error(sh, "mesh not provisioned yet");
+	} else if (err) {
+		shell_error(sh, "mesh send failed (err %d)", err);
+	} else {
+		shell_print(sh, "broadcast to mesh group (%zu bytes)", strlen(text));
+	}
+	return err;
+#else
+	ARG_UNUSED(text);
+	shell_error(sh, "not built into this role (CONFIG_APP_MESH_STUB=n)");
+	return -ENOTSUP;
+#endif
+}
+
+static int cmd_msend(const struct shell *sh, size_t argc, char **argv)
+{
+	static char buf[96];
+
+	buf[0] = '\0';
+
+	for (size_t i = 1; i < argc; i++) {
+		if (i > 1) {
+			strncat(buf, " ", sizeof(buf) - strlen(buf) - 1);
+		}
+		strncat(buf, argv[i], sizeof(buf) - strlen(buf) - 1);
+	}
+
+	return mesh_send_report(sh, buf);
+}
+
+static int cmd_msendb64(const struct shell *sh, size_t argc, char **argv)
+{
+#if defined(CONFIG_BASE64)
+	ARG_UNUSED(argc);
+
+	static char buf[96];
+	size_t out_len;
+	int err = base64_decode((uint8_t *)buf, sizeof(buf) - 1, &out_len,
+				(const uint8_t *)argv[1], strlen(argv[1]));
+
+	if (err) {
+		shell_error(sh, "not valid base64 (err %d)", err);
+		return err;
+	}
+	buf[out_len] = '\0';
+
+	return mesh_send_report(sh, buf);
+#else
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+	shell_error(sh, "not built into this role (CONFIG_BASE64=n)");
+	return -ENOTSUP;
+#endif
+}
+
 static int cmd_send(const struct shell *sh, size_t argc, char **argv)
 {
 	static char buf[LORA_MSG_MAX_BYTES];
@@ -311,6 +382,11 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_pager,
 	SHELL_COND_CMD_ARG(CONFIG_BASE64, sendb64, NULL,
 			   "Send base64-encoded UTF-8 over LoRa "
 			   "(the shell drops raw non-ASCII)", cmd_sendb64, 2, 0),
+	SHELL_COND_CMD_ARG(CONFIG_APP_MESH_STUB, msend, NULL,
+			   "Broadcast a message to the BLE mesh group", cmd_msend, 2, 32),
+	SHELL_COND_CMD_ARG(CONFIG_BASE64, msendb64, NULL,
+			   "Broadcast base64-encoded UTF-8 to the BLE mesh group",
+			   cmd_msendb64, 2, 0),
 	SHELL_CMD(status, NULL, "Node and link status", cmd_status),
 	SHELL_CMD(nbr, NULL, "List heard neighbours", cmd_neighbors),
 	SHELL_CMD(rssi, NULL, "Signal strength of the last received packet", cmd_rssi),

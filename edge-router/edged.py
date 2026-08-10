@@ -50,6 +50,10 @@ PATTERNS = [
     ("mesh_rx",
      re.compile(r'I: <<< mesh MHB "(.+?)" from 0x([0-9A-Fa-f]{1,4}) \(ttl (\d+), rssi (-?\d+)\)'),
      lambda m: {"id": m[1], "addr": int(m[2], 16), "ttl": int(m[3]), "rssi": int(m[4])}),
+    ("mesh_msg_rx",
+     re.compile(r"I: <<< mesh MSG from 0x([0-9A-Fa-f]{1,4}) \(ttl (\d+), rssi (-?\d+)\): (.*)"),
+     lambda m: {"addr": int(m[1], 16), "ttl": int(m[2]), "rssi": int(m[3]),
+                "text": m[4].strip()}),
     ("mesh_tx",
      re.compile(r'I: >>> mesh MHB "(.+?)" -> 0x([0-9A-Fa-f]{1,4})'),
      lambda m: {"id": m[1], "group": int(m[2], 16)}),
@@ -129,6 +133,7 @@ class State:
         self.lora_neighbours = {}      # id -> {"rssi":..,"last_seen":..}
         self.mesh_peers = {}           # "0x0011" -> {"id":..,"rssi":..,"last_seen":..}
         self.lora_messages = []        # ring of {"dir","text","rssi","snr","ts"}
+        self.mesh_messages = []        # ring of {"dir","text","from","addr","rssi","ts"}
         self.counters = {}
 
     def add_message(self, direction, text, rssi=None, snr=None):
@@ -137,6 +142,13 @@ class State:
                                        "rssi": rssi, "snr": snr,
                                        "ts": time.time()})
             del self.lora_messages[:-50]
+
+    def add_mesh_message(self, direction, text, addr=None, sender=None, rssi=None):
+        with self._lock:
+            self.mesh_messages.append({"dir": direction, "text": text,
+                                       "addr": addr, "from": sender,
+                                       "rssi": rssi, "ts": time.time()})
+            del self.mesh_messages[:-50]
 
     def apply(self, ev):
         now = time.time()
@@ -179,6 +191,13 @@ class State:
                 key = "0x%04X" % ev["addr"]
                 self.mesh_peers[key] = {"id": ev["id"], "rssi": ev["rssi"],
                                         "ttl": ev["ttl"], "last_seen": now}
+            elif t == "mesh_msg_rx":
+                key = "0x%04X" % ev["addr"]
+                sender = self.mesh_peers.get(key, {}).get("id")
+                self.mesh_messages.append({"dir": "rx", "text": ev["text"],
+                                           "addr": key, "from": sender,
+                                           "rssi": ev.get("rssi"), "ts": now})
+                del self.mesh_messages[:-50]
 
     def snapshot(self):
         with self._lock:
@@ -191,6 +210,7 @@ class State:
                 "lora_neighbours": self.lora_neighbours,
                 "mesh_peers": self.mesh_peers,
                 "lora_messages": self.lora_messages,
+                "mesh_messages": self.mesh_messages,
                 "event_counts": self.counters,
             }
 
@@ -226,7 +246,7 @@ class MqttSink:
         t = ev["type"]
         if t in ("cs_distance", "cs_report"):
             topic = f"edge/{self.anchor}/cs/connected"
-        elif t == "mesh_rx":
+        elif t in ("mesh_rx", "mesh_msg_rx"):
             topic = f"edge/{self.anchor}/mesh/0x{ev['addr']:04X}"
         elif t in ("lora_neighbour", "lora_beacon", "lora_message"):
             topic = f"edge/{self.anchor}/lora/{ev.get('id', 'msg')}"
@@ -306,6 +326,14 @@ SEND_PIECE_BYTES = 200
 SEND_PIECE_GAP_S = 8
 SEND_MAX_BYTES = 2000
 
+# BLE mesh chat (`pager msendb64`): one vendor-model message carries 89 B of
+# UTF-8 (8 transport segments), so pieces stay at 80 B to leave room for the
+# "(i/N) " tag. Mesh clears the air far faster than LoRa; a short gap between
+# pieces is enough for the segmented group broadcast to go out.
+MESH_PIECE_BYTES = 80
+MESH_PIECE_GAP_S = 3
+MESH_MAX_BYTES = 800
+
 
 def split_utf8(text, max_bytes=SEND_PIECE_BYTES):
     """Split into <=max_bytes UTF-8 pieces, preferring space boundaries."""
@@ -369,6 +397,13 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
   <div id=msgs style="max-height:220px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;margin-bottom:10px"></div>
   <form id=sendform style="display:flex;gap:8px">
    <input id=msgin placeholder="LoRa로 보낼 메시지 (페이저 메시 전체에 방송)" autocomplete=off
+    style="flex:1;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:8px 12px;font:inherit">
+   <button style="background:var(--accent);border:0;border-radius:8px;color:#0d1117;font-weight:600;padding:8px 18px;cursor:pointer">전송</button>
+  </form></div>
+ <div class=card style="grid-column:1/-1"><h2>BLE Mesh 메시지</h2>
+  <div id=mmsgs style="max-height:220px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;margin-bottom:10px"></div>
+  <form id=msendform style="display:flex;gap:8px">
+   <input id=mmsgin placeholder="BLE 메시 그룹(0xC000)에 방송할 메시지" autocomplete=off
     style="flex:1;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:8px 12px;font:inherit">
    <button style="background:var(--accent);border:0;border-radius:8px;color:#0d1117;font-weight:600;padding:8px 18px;cursor:pointer">전송</button>
   </form></div>
@@ -448,6 +483,20 @@ b.textContent='🔔 소리 켜짐';b.className='pill ok';b.style.cursor='default
 }catch(e){}}
 addEventListener('pointerdown',tryUnlock);
 addEventListener('keydown',tryUnlock);
+function renderChat(el,msgs,metaFn){
+const stick=el.scrollTop+el.clientHeight>=el.scrollHeight-10;
+el.innerHTML=msgs.map(m=>{
+if(m.dir==='sys')
+return `<div style="align-self:center;color:var(--dim);font-size:11px;`+
+`padding:2px 0">${esc(m.text)} · ${age(m.ts)}</div>`;
+const tx=m.dir==='tx';
+const meta=tx?'송신':metaFn(m);
+return `<div style="align-self:${tx?'flex-end':'flex-start'};max-width:80%;`+
+`background:${tx?'#1f3a5f':'#21262d'};border:1px solid var(--line);`+
+`border-radius:10px;padding:5px 10px;font-size:13px">${esc(m.text)}`+
+`<span style="color:var(--dim);font-size:10px;margin-left:8px">${meta} · ${age(m.ts)}</span></div>`;
+}).join('');
+if(stick)el.scrollTop=el.scrollHeight;}
 function draw(){const c=document.getElementById('spark'),x=c.getContext('2d');
 x.clearRect(0,0,c.width,c.height);if(hist.length<2)return;
 const min=Math.min(...hist),max=Math.max(...hist),pad=(max-min)||1;
@@ -472,37 +521,29 @@ lt.innerHTML+=`<tr><td>${id}</td><td>${n.rssi??'—'} dBm</td><td>${age(n.last_s
 const mt=document.getElementById('mesh');mt.innerHTML='<tr><th>주소</th><th>ID</th><th>RSSI</th><th>마지막 MHB</th></tr>';
 for(const[a,m]of Object.entries(d.mesh_peers))
 mt.innerHTML+=`<tr><td>${a}</td><td>${m.id}</td><td>${m.rssi} dBm</td><td>${age(m.last_seen)}</td></tr>`;
-const mbox=document.getElementById('msgs');
-const stick=mbox.scrollTop+mbox.clientHeight>=mbox.scrollHeight-10;
-mbox.innerHTML=(d.lora_messages||[]).map(m=>{
-if(m.dir==='sys')
-return `<div style="align-self:center;color:var(--dim);font-size:11px;`+
-`padding:2px 0">${esc(m.text)} · ${age(m.ts)}</div>`;
-const tx=m.dir==='tx';
-const meta=tx?'송신':`${m.rssi??'?'} dBm`;
-return `<div style="align-self:${tx?'flex-end':'flex-start'};max-width:80%;`+
-`background:${tx?'#1f3a5f':'#21262d'};border:1px solid var(--line);`+
-`border-radius:10px;padding:5px 10px;font-size:13px">${esc(m.text)}`+
-`<span style="color:var(--dim);font-size:10px;margin-left:8px">${meta} · ${age(m.ts)}</span></div>`;
-}).join('');
-if(stick)mbox.scrollTop=mbox.scrollHeight;
-const rx=(d.lora_messages||[]).filter(m=>m.dir==='rx');
+renderChat(document.getElementById('msgs'),d.lora_messages||[],m=>`${m.rssi??'?'} dBm`);
+renderChat(document.getElementById('mmsgs'),d.mesh_messages||[],
+m=>`${m.from??m.addr??'?'} · ${m.rssi??'?'} dBm`);
+const rx=[...(d.lora_messages||[]),...(d.mesh_messages||[])].filter(m=>m.dir==='rx');
 const newest=rx.length?Math.max(...rx.map(m=>m.ts)):0;
 if(lastRxTs===null){lastRxTs=newest}          // 초기 로드: 과거분엔 침묵
 else if(newest>lastRxTs){lastRxTs=newest;playChime()}
 document.getElementById('counts').textContent='events: '+
 Object.entries(d.event_counts).map(([k,v])=>`${k} ${v}`).join(' · ');
 }catch(e){document.getElementById('port').className='pill bad'}}
-document.getElementById('sendform').addEventListener('submit',async ev=>{
+function wireSend(formId,inputId,url){
+document.getElementById(formId).addEventListener('submit',async ev=>{
 ev.preventDefault();
-const inp=document.getElementById('msgin'),text=inp.value.trim();
+const inp=document.getElementById(inputId),text=inp.value.trim();
 if(!text)return;
 inp.disabled=true;
-try{await fetch('/send',{method:'POST',headers:{'Content-Type':'application/json'},
+try{await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify({text})});inp.value='';tick()}
 catch(e){alert('전송 실패: '+e)}
 inp.disabled=false;inp.focus();
-});
+});}
+wireSend('sendform','msgin','/send');
+wireSend('msendform','mmsgin','/mesh_send');
 tick();setInterval(tick,2000);
 </script></body></html>"""
 
@@ -534,34 +575,44 @@ def make_handler(state, link):
                 self._json(404, {"error": "not found"})
 
         def do_POST(self):
-            if self.path != "/send":
+            # Same chat protocol on two radios: /send -> LoRa (`pager
+            # sendb64`), /mesh_send -> BLE mesh (`pager msendb64`). Both
+            # base64 the text past the board's shell (raw bytes >= 0x80 are
+            # silently dropped there) and split long text into tagged pieces.
+            if self.path == "/send":
+                cmd, piece_bytes, gap_s, max_bytes, record = (
+                    "pager sendb64", SEND_PIECE_BYTES, SEND_PIECE_GAP_S,
+                    SEND_MAX_BYTES, state.add_message)
+            elif self.path == "/mesh_send":
+                cmd, piece_bytes, gap_s, max_bytes, record = (
+                    "pager msendb64", MESH_PIECE_BYTES, MESH_PIECE_GAP_S,
+                    MESH_MAX_BYTES, state.add_mesh_message)
+            else:
                 return self._json(404, {"error": "not found"})
             try:
                 n = int(self.headers.get("Content-Length", 0))
                 text = json.loads(self.rfile.read(n))["text"].strip()
                 if not text:
                     return self._json(400, {"error": "empty message"})
-                if len(text.encode("utf-8")) > SEND_MAX_BYTES:
+                if len(text.encode("utf-8")) > max_bytes:
                     return self._json(400, {"error":
-                                            f"too long (max {SEND_MAX_BYTES} bytes)"})
-                pieces = split_utf8(text)
+                                            f"too long (max {max_bytes} bytes)"})
+                pieces = split_utf8(text, piece_bytes)
 
                 def pump():
                     total = len(pieces)
                     for i, piece in enumerate(pieces, 1):
                         tag = f"({i}/{total}) " if total > 1 else ""
                         try:
-                            # base64 so non-ASCII survives the board's shell,
-                            # which silently drops raw bytes >= 0x80.
                             b64 = base64.b64encode(
                                 (tag + piece).encode("utf-8")).decode()
-                            link.slow_send("pager sendb64 " + b64)
-                            state.add_message("tx", tag + piece)
+                            link.slow_send(cmd + " " + b64)
+                            record("tx", tag + piece)
                         except Exception as e:
-                            state.add_message("tx", f"[전송 실패: {e}]")
+                            record("tx", f"[전송 실패: {e}]")
                             return
                         if i < total:
-                            time.sleep(SEND_PIECE_GAP_S)
+                            time.sleep(gap_s)
 
                 threading.Thread(target=pump, daemon=True).start()
                 self._json(200, {"ok": True, "pieces": len(pieces)})

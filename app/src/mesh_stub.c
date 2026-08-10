@@ -33,6 +33,15 @@ LOG_MODULE_REGISTER(mesh_stub, CONFIG_APP_LOG_LEVEL);
 #define MHB_PERIOD K_SECONDS(15)
 
 #define OP_MHB BT_MESH_MODEL_OP_3(0x0A, CID_BENCH)
+#define OP_MSG BT_MESH_MODEL_OP_3(0x0B, CID_BENCH)
+
+/* Broadcast chat text, group-addressed like the heartbeat. Group-addressed
+ * segmented messages are unacked, so delivery is best-effort — same contract
+ * as the LoRa chat. 8 segments × 12 B − 3 B opcode − 4 B TransMIC = 89 B of
+ * UTF-8 per message; the edge daemon splits longer text (as it already does
+ * for LoRa) instead of this layer growing a fragmentation protocol.
+ */
+#define MSG_MAX_BYTES 89
 
 static const uint8_t net_key[16] = "me25-bench-netk";
 static const uint8_t app_key[16] = "me25-bench-appk";
@@ -61,8 +70,24 @@ static int mhb_recv(const struct bt_mesh_model *model, struct bt_mesh_msg_ctx *c
 	return 0;
 }
 
+static int msg_recv(const struct bt_mesh_model *model, struct bt_mesh_msg_ctx *ctx,
+		    struct net_buf_simple *buf)
+{
+	ARG_UNUSED(model);
+
+	char text[MSG_MAX_BYTES + 1];
+	size_t n = MIN(buf->len, sizeof(text) - 1);
+
+	memcpy(text, buf->data, n);
+	text[n] = '\0';
+	LOG_INF("<<< mesh MSG from 0x%04X (ttl %u, rssi %d): %s", ctx->addr, ctx->recv_ttl,
+		ctx->recv_rssi, text);
+	return 0;
+}
+
 static const struct bt_mesh_model_op mhb_ops[] = {
 	{ OP_MHB, BT_MESH_LEN_MIN(1), mhb_recv },
+	{ OP_MSG, BT_MESH_LEN_MIN(1), msg_recv },
 	BT_MESH_MODEL_OP_END,
 };
 
@@ -141,6 +166,45 @@ static K_SEM_DEFINE(mhb_kick_sem, 0, 1);
 void mesh_stub_kick(void)
 {
 	k_sem_give(&mhb_kick_sem);
+}
+
+/* Chat broadcast to the bench group. Called from the shell (`pager msend` /
+ * `pager msendb64`); returns the bt_mesh_model_send error so the caller can
+ * report -EMSGSIZE / -ENOBUFS distinctly.
+ */
+int mesh_stub_send_text(const char *text)
+{
+	size_t len = strlen(text);
+
+	if (len == 0) {
+		return -EINVAL;
+	}
+	if (len > MSG_MAX_BYTES) {
+		return -EMSGSIZE;
+	}
+	if (!bt_mesh_is_provisioned()) {
+		return -ENOTCONN;
+	}
+
+	BT_MESH_MODEL_BUF_DEFINE(msg, OP_MSG, MSG_MAX_BYTES);
+	bt_mesh_model_msg_init(&msg, OP_MSG);
+	net_buf_simple_add_mem(&msg, text, len);
+
+	struct bt_mesh_msg_ctx ctx = {
+		.net_idx = 0,
+		.app_idx = 0,
+		.addr = MHB_GROUP_ADDR,
+		.send_ttl = BT_MESH_TTL_DEFAULT,
+	};
+
+	int err = bt_mesh_model_send(&vnd_models[0], &ctx, &msg, NULL, NULL);
+
+	if (err) {
+		LOG_WRN("mesh MSG send failed (err %d)", err);
+	} else {
+		LOG_INF(">>> mesh MSG -> 0x%04X (%u bytes)", MHB_GROUP_ADDR, (unsigned int)len);
+	}
+	return err;
 }
 
 static void mhb_thread(void *p1, void *p2, void *p3)
