@@ -51,9 +51,16 @@ PATTERNS = [
      re.compile(r'I: <<< mesh MHB "(.+?)" from 0x([0-9A-Fa-f]{1,4}) \(ttl (\d+), rssi (-?\d+)\)'),
      lambda m: {"id": m[1], "addr": int(m[2], 16), "ttl": int(m[3]), "rssi": int(m[4])}),
     ("mesh_msg_rx",
-     re.compile(r"I: <<< mesh MSG from 0x([0-9A-Fa-f]{1,4}) \(ttl (\d+), rssi (-?\d+)\): (.*)"),
-     lambda m: {"addr": int(m[1], 16), "ttl": int(m[2]), "rssi": int(m[3]),
-                "text": m[4].strip()}),
+     re.compile(r"I: <<< mesh MSG #(\d+) from 0x([0-9A-Fa-f]{1,4}) "
+                r"\(ttl (\d+), rssi (-?\d+)\): (.*)"),
+     lambda m: {"id": int(m[1]), "addr": int(m[2], 16), "ttl": int(m[3]),
+                "rssi": int(m[4]), "text": m[5].strip()}),
+    ("mesh_msg_tx",
+     re.compile(r"I: >>> mesh MSG #(\d+) -> 0x([0-9A-Fa-f]{1,4})"),
+     lambda m: {"id": int(m[1]), "group": int(m[2], 16)}),
+    ("mesh_ack",
+     re.compile(r"I: <<< mesh ACK #(\d+) from 0x([0-9A-Fa-f]{1,4})"),
+     lambda m: {"id": int(m[1]), "addr": int(m[2], 16)}),
     ("mesh_tx",
      re.compile(r'I: >>> mesh MHB "(.+?)" -> 0x([0-9A-Fa-f]{1,4})'),
      lambda m: {"id": m[1], "group": int(m[2], 16)}),
@@ -153,9 +160,14 @@ class State:
 
     def add_mesh_message(self, direction, text, addr=None, sender=None, rssi=None):
         with self._lock:
-            self.mesh_messages.append({"dir": direction, "text": text,
-                                       "addr": addr, "from": sender,
-                                       "rssi": rssi, "ts": time.time()})
+            msg = {"dir": direction, "text": text, "addr": addr, "from": sender,
+                   "rssi": rssi, "ts": time.time()}
+            if direction == "tx":
+                # id arrives via the board's ">>> mesh MSG #n" line moments
+                # later; acks fill in as receipts come back.
+                msg["id"] = None
+                msg["acks"] = []
+            self.mesh_messages.append(msg)
             del self.mesh_messages[:-50]
 
     def apply(self, ev):
@@ -212,6 +224,20 @@ class State:
                                                "addr": key, "from": sender,
                                                "rssi": ev.get("rssi"), "ts": now})
                     del self.mesh_messages[:-50]
+            elif t == "mesh_msg_tx":
+                # The board assigned this id to the tx we queued moments ago.
+                for m in reversed(self.mesh_messages):
+                    if m["dir"] == "tx" and m.get("id") is None:
+                        m["id"] = ev["id"]
+                        break
+            elif t == "mesh_ack":
+                key = "0x%04X" % ev["addr"]
+                who = self.mesh_peers.get(key, {}).get("id") or key
+                for m in reversed(self.mesh_messages):
+                    if m["dir"] == "tx" and m.get("id") == ev["id"]:
+                        if who not in m["acks"]:
+                            m["acks"].append(who)
+                        break
 
     def snapshot(self):
         with self._lock:
@@ -504,7 +530,7 @@ if(m.dir==='sys')
 return `<div style="align-self:center;color:var(--dim);font-size:11px;`+
 `padding:2px 0">${esc(m.text)} · ${age(m.ts)}</div>`;
 const tx=m.dir==='tx';
-const meta=tx?'송신':metaFn(m);
+const meta=tx?((m.acks&&m.acks.length)?'✓ '+m.acks.join(', '):'송신'):metaFn(m);
 return `<div style="align-self:${tx?'flex-end':'flex-start'};max-width:80%;`+
 `background:${tx?'#1f3a5f':'#21262d'};border:1px solid var(--line);`+
 `border-radius:10px;padding:5px 10px;font-size:13px">${esc(m.text)}`+

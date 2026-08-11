@@ -35,14 +35,19 @@ LOG_MODULE_REGISTER(mesh_stub, CONFIG_APP_LOG_LEVEL);
 
 #define OP_MHB BT_MESH_MODEL_OP_3(0x0A, CID_BENCH)
 #define OP_MSG BT_MESH_MODEL_OP_3(0x0B, CID_BENCH)
+#define OP_ACK BT_MESH_MODEL_OP_3(0x0C, CID_BENCH)
 
-/* Broadcast chat text, group-addressed like the heartbeat. Group-addressed
- * segmented messages are unacked, so delivery is best-effort — same contract
- * as the LoRa chat. 8 segments × 12 B − 3 B opcode − 4 B TransMIC = 89 B of
- * UTF-8 per message; the edge daemon splits longer text (as it already does
- * for LoRa) instead of this layer growing a fragmentation protocol.
+/* Broadcast chat text, group-addressed like the heartbeat. The transport
+ * gives group messages no acknowledgement, so OP_MSG carries a 16-bit
+ * message id and every receiver unicasts OP_ACK(id) back to the sender —
+ * app-level delivery receipts ("did any mask node hear me, and which").
+ * 8 segments × 12 B − 3 B opcode − 4 B TransMIC = 89 B of payload; minus
+ * the id that leaves 87 B of UTF-8 per message. The edge daemon splits
+ * longer text (as it already does for LoRa).
  */
-#define MSG_MAX_BYTES 89
+#define MSG_PAYLOAD_MAX 89
+#define MSG_ID_BYTES 2
+#define MSG_MAX_BYTES (MSG_PAYLOAD_MAX - MSG_ID_BYTES)
 
 static const uint8_t net_key[16] = "me25-bench-netk";
 static const uint8_t app_key[16] = "me25-bench-appk";
@@ -71,24 +76,73 @@ static int mhb_recv(const struct bt_mesh_model *model, struct bt_mesh_msg_ctx *c
 	return 0;
 }
 
+/* Delivery receipts. Model op handlers run on the mesh RX path and must not
+ * block, but an ACK send can hit the same TX starvation as everything else
+ * and needs retries — so receipts are queued here and the heartbeat thread
+ * drains the queue (it may sleep freely).
+ */
+struct msg_ack {
+	uint16_t id;
+	uint16_t dst;
+	uint8_t tries;
+};
+K_MSGQ_DEFINE(ack_q, sizeof(struct msg_ack), 8, 4);
+
+static K_SEM_DEFINE(mhb_kick_sem, 0, 1);
+
 static int msg_recv(const struct bt_mesh_model *model, struct bt_mesh_msg_ctx *ctx,
 		    struct net_buf_simple *buf)
 {
 	ARG_UNUSED(model);
+
+	if (buf->len < MSG_ID_BYTES) {
+		return 0;
+	}
+
+	uint16_t id = net_buf_simple_pull_le16(buf);
 
 	char text[MSG_MAX_BYTES + 1];
 	size_t n = MIN(buf->len, sizeof(text) - 1);
 
 	memcpy(text, buf->data, n);
 	text[n] = '\0';
-	LOG_INF("<<< mesh MSG from 0x%04X (ttl %u, rssi %d): %s", ctx->addr, ctx->recv_ttl,
-		ctx->recv_rssi, text);
+	LOG_INF("<<< mesh MSG #%u from 0x%04X (ttl %u, rssi %d): %s", id, ctx->addr,
+		ctx->recv_ttl, ctx->recv_rssi, text);
+
+	if (ctx->addr != own_addr()) { /* no receipts for our own loopback */
+		struct msg_ack ack = { .id = id, .dst = ctx->addr, .tries = 0 };
+
+		/* Deliberately NO kick here: a message usually arrives while a
+		 * CS link is up — our TX is starved and the anchor is deaf. The
+		 * receipt waits for the natural post-disconnect kick, the same
+		 * window that gets the heartbeat through at 100%.
+		 */
+		if (k_msgq_put(&ack_q, &ack, K_NO_WAIT) != 0) {
+			LOG_WRN("ack queue full, receipt for #%u dropped", id);
+		}
+	}
+	return 0;
+}
+
+static int ack_recv(const struct bt_mesh_model *model, struct bt_mesh_msg_ctx *ctx,
+		    struct net_buf_simple *buf)
+{
+	ARG_UNUSED(model);
+
+	if (buf->len < MSG_ID_BYTES) {
+		return 0;
+	}
+
+	uint16_t id = net_buf_simple_pull_le16(buf);
+
+	LOG_INF("<<< mesh ACK #%u from 0x%04X (rssi %d)", id, ctx->addr, ctx->recv_rssi);
 	return 0;
 }
 
 static const struct bt_mesh_model_op mhb_ops[] = {
 	{ OP_MHB, BT_MESH_LEN_MIN(1), mhb_recv },
-	{ OP_MSG, BT_MESH_LEN_MIN(1), msg_recv },
+	{ OP_MSG, BT_MESH_LEN_MIN(MSG_ID_BYTES + 1), msg_recv },
+	{ OP_ACK, BT_MESH_LEN_MIN(MSG_ID_BYTES), ack_recv },
 	BT_MESH_MODEL_OP_END,
 };
 
@@ -155,8 +209,6 @@ static int self_configure(uint16_t addr)
 	return 0;
 }
 
-static K_SEM_DEFINE(mhb_kick_sem, 0, 1);
-
 /* Ask for an immediate heartbeat. Called by the CS layer the moment a link
  * drops: with this SDC the reflector's mesh advertising only gets through
  * while neither the connectable adv nor the CS link is active, and that
@@ -171,16 +223,33 @@ void mesh_stub_kick(void)
 
 static void mesh_adv_recover(int streak);
 
-static int msg_send_once(const char *text, size_t len)
+static int msg_send_once(uint16_t id, const char *text, size_t len)
 {
-	BT_MESH_MODEL_BUF_DEFINE(msg, OP_MSG, MSG_MAX_BYTES);
+	BT_MESH_MODEL_BUF_DEFINE(msg, OP_MSG, MSG_PAYLOAD_MAX);
 	bt_mesh_model_msg_init(&msg, OP_MSG);
+	net_buf_simple_add_le16(&msg, id);
 	net_buf_simple_add_mem(&msg, text, len);
 
 	struct bt_mesh_msg_ctx ctx = {
 		.net_idx = 0,
 		.app_idx = 0,
 		.addr = MHB_GROUP_ADDR,
+		.send_ttl = BT_MESH_TTL_DEFAULT,
+	};
+
+	return bt_mesh_model_send(&vnd_models[0], &ctx, &msg, NULL, NULL);
+}
+
+static int ack_send_once(const struct msg_ack *ack)
+{
+	BT_MESH_MODEL_BUF_DEFINE(msg, OP_ACK, MSG_ID_BYTES);
+	bt_mesh_model_msg_init(&msg, OP_ACK);
+	net_buf_simple_add_le16(&msg, ack->id);
+
+	struct bt_mesh_msg_ctx ctx = {
+		.net_idx = 0,
+		.app_idx = 0,
+		.addr = ack->dst,
 		.send_ttl = BT_MESH_TTL_DEFAULT,
 	};
 
@@ -212,24 +281,31 @@ int mesh_stub_send_text(const char *text)
 		return -ENOTCONN;
 	}
 
+	static uint16_t msg_id_counter;
+	uint16_t id = ++msg_id_counter;
 	int err = 0;
 
-	for (int attempt = 0; attempt < 4; attempt++) {
-		if (attempt == 2) {
-			mesh_adv_recover(attempt);
-		}
-		err = msg_send_once(text, len);
+	/* Retry through starvation, but do NOT run adv recovery from here: the
+	 * heartbeat watchdog is the single recovery agent. Two threads racing
+	 * bt_mesh_suspend/resume left the advertiser half-enabled on hardware
+	 * (2026-08-11, "Mesh advertiser not enabled" storm). Five tries over
+	 * ~15 s spans one watchdog period, so a recovery it performs is
+	 * inherited by the later tries.
+	 */
+	for (int attempt = 0; attempt < 5; attempt++) {
+		err = msg_send_once(id, text, len);
 		if (err != -ENOBUFS && err != -ENOMEM) {
 			break; /* sent, or an error retrying will not fix */
 		}
 		LOG_WRN("mesh MSG send starved (attempt %d), retrying", attempt + 1);
-		k_sleep(K_SECONDS(2));
+		k_sleep(K_SECONDS(3));
 	}
 
 	if (err) {
 		LOG_WRN("mesh MSG send failed (err %d)", err);
 	} else {
-		LOG_INF(">>> mesh MSG -> 0x%04X (%u bytes)", MHB_GROUP_ADDR, (unsigned int)len);
+		LOG_INF(">>> mesh MSG #%u -> 0x%04X (%u bytes)", id, MHB_GROUP_ADDR,
+			(unsigned int)len);
 	}
 	return err;
 }
@@ -276,6 +352,32 @@ static void mhb_thread(void *p1, void *p2, void *p3)
 
 		if (!bt_mesh_is_provisioned()) {
 			continue;
+		}
+
+		/* Delivery receipts first — the sender's dashboard is waiting on
+		 * these, and this thread wakes inside the post-disconnect kick
+		 * window where both our TX and the anchor's scanner are live.
+		 * A receipt that still cannot go out is requeued for the next
+		 * window instead of being dropped.
+		 */
+		struct msg_ack ack;
+
+		while (k_msgq_get(&ack_q, &ack, K_NO_WAIT) == 0) {
+			int aerr = ack_send_once(&ack);
+
+			if (aerr == -ENOBUFS || aerr == -ENOMEM) {
+				if (++ack.tries < 5) {
+					(void)k_msgq_put(&ack_q, &ack, K_NO_WAIT);
+					break; /* starved — wait for the next window */
+				}
+				LOG_WRN("mesh ACK #%u -> 0x%04X gave up (5 windows)",
+					ack.id, ack.dst);
+			} else if (aerr) {
+				LOG_WRN("mesh ACK #%u -> 0x%04X failed (err %d)",
+					ack.id, ack.dst, aerr);
+			} else {
+				LOG_INF(">>> mesh ACK #%u -> 0x%04X", ack.id, ack.dst);
+			}
 		}
 
 		const char *id = node_cfg_node_id();

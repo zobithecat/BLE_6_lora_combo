@@ -79,7 +79,7 @@ static int mesh_send_report(const struct shell *sh, const char *text)
 	int err = mesh_stub_send_text(text);
 
 	if (err == -EMSGSIZE) {
-		shell_error(sh, "message exceeds 89 bytes");
+		shell_error(sh, "message exceeds 87 bytes");
 	} else if (err == -ENOTCONN) {
 		shell_error(sh, "mesh not provisioned yet");
 	} else if (err) {
