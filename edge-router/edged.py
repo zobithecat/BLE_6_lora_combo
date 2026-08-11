@@ -161,6 +161,7 @@ class State:
         self.gopher_lock = threading.Lock()
         self.gq_serving = set()   # art_ids with an active/queued !GD stream
         self.gl_ts = 0.0          # last !GL answered — 30 s coalesce window
+        self.baro = None          # {"hpa","temp_c","alt_m","ts"} from BMP390
         self.lora_messages = []        # ring of {"dir","text","rssi","snr","ts"}
         self.mesh_messages = []        # ring of {"dir","text","from","addr","rssi","ts"}
         self.counters = {}
@@ -278,6 +279,7 @@ class State:
                 "mesh_peers": self.mesh_peers,
                 "mesh_cs": self.mesh_cs,
                 "gopher": self.gopher,
+                "baro": self.baro,
                 "lora_messages": self.lora_messages,
                 "mesh_messages": self.mesh_messages,
                 "event_counts": self.counters,
@@ -427,6 +429,95 @@ def split_utf8(text, max_bytes=SEND_PIECE_BYTES):
 
 def shell_quote(text):
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+# ── BMP390 barometer (CJMCU-390 on the Pi's I2C) ────────────────────────────
+#
+# The edge router doubles as the pressure reference station: masks carrying
+# the same sensor can later derive relative altitude ("which floor") against
+# this. Pure-smbus2 driver, float compensation per Bosch datasheet §8.
+
+class BMP390:
+    def __init__(self, bus=1, addr=0x77):
+        from smbus2 import SMBus
+        self.bus = SMBus(bus)
+        self.addr = addr
+        chip = self.bus.read_byte_data(addr, 0x00)
+        if chip not in (0x60, 0x50):  # BMP390 / BMP388
+            raise IOError(f"unexpected chip id 0x{chip:02X}")
+        self.chip = chip
+        self._load_calib()
+        # osr: pressure x8, temp x1; ODR 25 Hz (the reset default of 200 Hz
+        # cannot fit the x8 conversion time -> conf_err and the chip never
+        # leaves sleep, data regs stuck at 0x800000 — measured 2026-08-11);
+        # IIR coef 3; then normal mode with both measurements enabled.
+        self.bus.write_byte_data(addr, 0x1C, 0b000_011)
+        self.bus.write_byte_data(addr, 0x1D, 0x03)
+        self.bus.write_byte_data(addr, 0x1F, 0b010 << 1)
+        self.bus.write_byte_data(addr, 0x1B, 0x33)
+
+    def _load_calib(self):
+        import struct
+        raw = bytes(self.bus.read_i2c_block_data(self.addr, 0x31, 21))
+        t1, t2, t3, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11 = \
+            struct.unpack("<HHbhhbbHHbbhbb", raw)
+        self.t1 = t1 * 2.0**8
+        self.t2 = t2 / 2.0**30
+        self.t3 = t3 / 2.0**48
+        self.p1 = (p1 - 2.0**14) / 2.0**20
+        self.p2 = (p2 - 2.0**14) / 2.0**29
+        self.p3 = p3 / 2.0**32
+        self.p4 = p4 / 2.0**37
+        self.p5 = p5 * 2.0**3
+        self.p6 = p6 / 2.0**6
+        self.p7 = p7 / 2.0**8
+        self.p8 = p8 / 2.0**15
+        self.p9 = p9 / 2.0**48
+        self.p10 = p10 / 2.0**48
+        self.p11 = p11 / 2.0**65
+
+    def read(self):
+        """-> (pressure_Pa, temp_C)"""
+        d = self.bus.read_i2c_block_data(self.addr, 0x04, 6)
+        up = d[0] | d[1] << 8 | d[2] << 16
+        ut = d[3] | d[4] << 8 | d[5] << 16
+        pd1 = ut - self.t1
+        pd2 = pd1 * self.t2
+        t_lin = pd2 + pd1 * pd1 * self.t3
+        po1 = self.p5 + self.p6 * t_lin + self.p7 * t_lin**2 + self.p8 * t_lin**3
+        po2 = up * (self.p1 + self.p2 * t_lin + self.p3 * t_lin**2
+                    + self.p4 * t_lin**3)
+        pd4 = up * up * (self.p9 + self.p10 * t_lin) + up**3 * self.p11
+        return po1 + po2 + pd4, t_lin
+
+
+def baro_thread(state, cfg):
+    period = int(cfg.get("baro_period_s", "10"))
+    sea_hpa = float(cfg.get("baro_sea_level_hpa", "1013.25"))
+    sensor = None
+    while True:
+        try:
+            if sensor is None:
+                for addr in (0x77, 0x76):
+                    try:
+                        sensor = BMP390(int(cfg.get("baro_i2c_bus", "1")), addr)
+                        print(f"baro: BMP390 up at 0x{addr:02X} "
+                              f"(chip 0x{sensor.chip:02X})", flush=True)
+                        break
+                    except Exception:
+                        sensor = None
+                if sensor is None:
+                    time.sleep(30)
+                    continue
+            p_pa, t_c = sensor.read()
+            hpa = p_pa / 100.0
+            alt = 44330.0 * (1.0 - (hpa / sea_hpa) ** (1.0 / 5.255))
+            state.baro = {"hpa": round(hpa, 2), "temp_c": round(t_c, 2),
+                          "alt_m": round(alt, 2), "ts": time.time()}
+        except Exception as e:
+            print(f"baro: read failed ({e}), reprobing", flush=True)
+            sensor = None
+        time.sleep(period)
 
 
 # ── Gopher news broadcast ────────────────────────────────────────────────────
@@ -608,6 +699,9 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
  <div class=card><h2>LoRa 이웃</h2><table id=lora><tr><th>ID</th><th>RSSI</th><th>마지막 수신</th></tr></table></div>
  <div class=card><h2>Mesh 피어</h2><table id=mesh><tr><th>주소</th><th>ID</th><th>RSSI</th><th>마지막 MHB</th></tr></table></div>
  <div class=card><h2>CS 수집 (mesh 업링크)</h2><table id=meshcs><tr><th>측정 노드</th><th>ifft</th><th>ps</th><th>rtt</th><th>수신</th></tr></table></div>
+ <div class=card><h2>🌡️ 기압 기준국 (BMP390)</h2>
+  <div class=big id=baro_hpa>—<small> hPa</small></div>
+  <div class=sub id=baro_detail>센서 대기 중</div></div>
  <div class=card style="grid-column:1/-1"><h2>📰 뉴스 (Gopher → LoRa 방송)</h2>
   <div class=sub id=newsmeta>아직 방송 없음</div>
   <ol id=newslist style="margin:8px 0 0 20px;font-size:13px;line-height:1.9"></ol></div>
@@ -743,6 +837,11 @@ const ct=document.getElementById('meshcs');ct.innerHTML='<tr><th>측정 노드</
 const cm2m=v=>v<0?'—':(v/100).toFixed(2)+' m';
 for(const[a,c]of Object.entries(d.mesh_cs||{}))
 ct.innerHTML+=`<tr><td>${a}</td><td>${cm2m(c.ifft_cm)}</td><td>${cm2m(c.ps_cm)}</td><td>${cm2m(c.rtt_cm)}</td><td>${age(c.ts)}</td></tr>`;
+if(d.baro){
+document.getElementById('baro_hpa').innerHTML=d.baro.hpa.toFixed(1)+'<small> hPa</small>';
+document.getElementById('baro_detail').textContent=
+`고도(해면기준) ${d.baro.alt_m.toFixed(1)} m · ${d.baro.temp_c.toFixed(1)} °C · ${age(d.baro.ts)}`;
+}
 const g=d.gopher||{};
 if(g.rev){
 document.getElementById('newsmeta').textContent=
@@ -991,6 +1090,9 @@ def load_config(path):
         "gopher_selector": "/news/now",
         "gopher_chat_digest": "0",
         "gopher_article_max_bytes": "1600",
+        "baro_i2c_bus": "1",
+        "baro_period_s": "10",
+        "baro_sea_level_hpa": "1013.25",
     }
     if path and os.path.exists(path):
         cfg.read(path)
@@ -1058,6 +1160,8 @@ def main():
 
     link = SerialLink(port, on_event, state)
     link.start()
+
+    threading.Thread(target=baro_thread, args=(state, cfg), daemon=True).start()
 
     if mqtt:
         def status_loop():
