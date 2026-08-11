@@ -156,7 +156,8 @@ class State:
         self.lora_neighbours = {}      # id -> {"rssi":..,"last_seen":..}
         self.mesh_peers = {}           # "0x0011" -> {"id":..,"rssi":..,"last_seen":..}
         self.mesh_cs = {}              # "0x0010" -> {"peer","ifft_cm","ps_cm","rtt_cm","ts"}
-        self.gopher = {"rev": None, "count": 0, "ts": None, "busy": False}
+        self.gopher = {"rev": None, "count": 0, "ts": None, "busy": False,
+                       "items": []}
         self.gopher_lock = threading.Lock()
         self.lora_messages = []        # ring of {"dir","text","rssi","snr","ts"}
         self.mesh_messages = []        # ring of {"dir","text","from","addr","rssi","ts"}
@@ -536,6 +537,9 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
  <div class=card><h2>LoRa 이웃</h2><table id=lora><tr><th>ID</th><th>RSSI</th><th>마지막 수신</th></tr></table></div>
  <div class=card><h2>Mesh 피어</h2><table id=mesh><tr><th>주소</th><th>ID</th><th>RSSI</th><th>마지막 MHB</th></tr></table></div>
  <div class=card><h2>CS 수집 (mesh 업링크)</h2><table id=meshcs><tr><th>측정 노드</th><th>ifft</th><th>ps</th><th>rtt</th><th>수신</th></tr></table></div>
+ <div class=card style="grid-column:1/-1"><h2>📰 뉴스 (Gopher → LoRa 방송)</h2>
+  <div class=sub id=newsmeta>아직 방송 없음</div>
+  <ol id=newslist style="margin:8px 0 0 20px;font-size:13px;line-height:1.9"></ol></div>
  <div class=card style="grid-column:1/-1"><h2>LoRa 메시지</h2>
   <div id=msgs style="max-height:220px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;margin-bottom:10px"></div>
   <form id=sendform style="display:flex;gap:8px">
@@ -668,6 +672,13 @@ const ct=document.getElementById('meshcs');ct.innerHTML='<tr><th>측정 노드</
 const cm2m=v=>v<0?'—':(v/100).toFixed(2)+' m';
 for(const[a,c]of Object.entries(d.mesh_cs||{}))
 ct.innerHTML+=`<tr><td>${a}</td><td>${cm2m(c.ifft_cm)}</td><td>${cm2m(c.ps_cm)}</td><td>${cm2m(c.rtt_cm)}</td><td>${age(c.ts)}</td></tr>`;
+const g=d.gopher||{};
+if(g.rev){
+document.getElementById('newsmeta').textContent=
+`rev ${g.rev} · ${g.count}건 · 마지막 방송 ${age(g.ts)}${g.busy?' · 방송 중…':''}`;
+document.getElementById('newslist').innerHTML=(g.items||[]).map(it=>
+`<li>${esc(it.title)} <span style="color:var(--dim);font-size:10px">#${it.id}</span></li>`).join('');
+}
 renderChat(document.getElementById('msgs'),d.lora_messages||[],m=>`${m.rssi??'?'} dBm`);
 renderChat(document.getElementById('mmsgs'),d.mesh_messages||[],
 m=>`${m.from??m.addr??'?'} · ${m.rssi??'?'} dBm`);
@@ -717,7 +728,10 @@ def gopher_broadcast(state, link, cfg, force=False):
             link.slow_send("pager sysb64 " + b64)
             if i < len(lines) - 1:
                 time.sleep(GOPHER_FRAME_GAP_S)
-        state.gopher.update(rev=rev, count=len(lines) - 1, ts=time.time())
+        items = [{"id": b36(zlib.crc32(s.encode()), 6), "title": t}
+                 for t, s in gopher_menu_items(raw)]
+        state.gopher.update(rev=rev, count=len(lines) - 1, ts=time.time(),
+                            items=items)
         state.add_message("sys", f"📰 뉴스 방송 — rev {rev}, 헤드라인 {len(lines)-1}건")
 
         # Transitional fallback, default OFF: the endpoints speak protocol
