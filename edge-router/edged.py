@@ -470,6 +470,17 @@ ASCII_FOLD = {
     "—": "-",     # — em dash
     "―": "-",     # ― horizontal bar
     "–": "-",     # – en dash
+    "·": ",", "ㆍ": ",",    # list middots ("삼전·하닉")
+    "↑": "+", "↓": "-",     # stock arrows ("0.35%↑")
+    "▲": "+", "△": "+",     # finance up-triangles
+    "▼": "-", "▽": "-",     # finance down-triangles
+    "→": "->", "←": "<-",
+    "℃": "C", "℉": "F",
+    "㎡": "m2", "㎢": "km2", "㎞": "km",
+    "㎏": "kg", "㎜": "mm", "㎝": "cm",
+    "※": "*",
+    "「": "'", "」": "'", "『": "'", "』": "'",
+    "〈": "<", "〉": ">", "《": "<", "》": ">",
     "‘": "'", "’": "'",     # ' ' curly single quotes
     "“": '"', "”": '"',     # " " curly double quotes
     " ": " ",     # no-break space
