@@ -462,6 +462,27 @@ def utf8_trunc(text, max_bytes):
     return text.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
 
 
+# Typographic punctuation the device fonts don't carry (U+2026 rendered as
+# tofu on the T-Deck, 2026-08-11). Korean wire copy is full of these; fold
+# them to ASCII at the edge instead of growing every endpoint's font.
+ASCII_FOLD = {
+    "…": "...",   # … horizontal ellipsis
+    "—": "-",     # — em dash
+    "―": "-",     # ― horizontal bar
+    "–": "-",     # – en dash
+    "‘": "'", "’": "'",     # ' ' curly single quotes
+    "“": '"', "”": '"',     # " " curly double quotes
+    " ": " ",     # no-break space
+    "​": "",      # zero-width space
+}
+
+
+def ascii_fold(text):
+    for k, v in ASCII_FOLD.items():
+        text = text.replace(k, v)
+    return text
+
+
 def gopher_fetch(host, port, selector):
     """Fetch one gopher selector; returns the raw response bytes."""
     with socket.create_connection((host, int(port)), timeout=GOPHER_TIMEOUT_S) as s:
@@ -504,7 +525,8 @@ def gopher_frames(raw):
     for title, selector in items:
         art = b36(zlib.crc32(selector.encode()), 6)
         head = f"!GH\t{rev}\t{art}\t"
-        lines.append(head + utf8_trunc(title, LINE_BUDGET - len(head.encode())))
+        lines.append(head + utf8_trunc(ascii_fold(title),
+                                       LINE_BUDGET - len(head.encode())))
     return rev, lines
 
 
@@ -512,7 +534,7 @@ def gopher_body_text(raw):
     """Gopher type-0 document bytes -> body text (terminator dot dropped,
     newlines encoded [NL] — the L2 chat convention — because the unframed
     line sender rejects literal newlines)."""
-    text = raw.decode("utf-8", errors="replace").replace("\r", "")
+    text = ascii_fold(raw.decode("utf-8", errors="replace").replace("\r", ""))
     lines = text.split("\n")
     if lines and lines[-1] == "":
         lines.pop()
