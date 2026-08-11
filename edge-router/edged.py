@@ -699,6 +699,7 @@ def gopher_broadcast(state, link, cfg, force=False):
     """Fetch the news menu and broadcast GA/GH over LoRa. Runs on its own
     thread; one broadcast at a time, deduped by revision."""
     if not state.gopher_lock.acquire(blocking=False):
+        print("gopher_update: busy, dropped", flush=True)
         return {"ok": False, "busy": True}
     try:
         state.gopher["busy"] = True
@@ -706,7 +707,11 @@ def gopher_broadcast(state, link, cfg, force=False):
                            cfg["gopher_selector"])
         rev, lines = gopher_frames(raw)
         if rev == state.gopher["rev"] and not force:
+            print(f"gopher_update: rev {rev} unchanged, skipped", flush=True)
             return {"ok": True, "rev": rev, "skipped": "unchanged"}
+        print(f"gopher_update: broadcasting rev {rev} "
+              f"({len(lines)-1} headlines, force={force}, "
+              f"prev={state.gopher['rev']})", flush=True)
         for i, line in enumerate(lines):
             b64 = base64.b64encode(line.encode("utf-8")).decode()
             link.slow_send("pager sysb64 " + b64)
@@ -714,8 +719,24 @@ def gopher_broadcast(state, link, cfg, force=False):
                 time.sleep(GOPHER_FRAME_GAP_S)
         state.gopher.update(rev=rev, count=len(lines) - 1, ts=time.time())
         state.add_message("sys", f"📰 뉴스 방송 — rev {rev}, 헤드라인 {len(lines)-1}건")
+
+        # Transitional fallback, default OFF: the endpoints speak protocol
+        # v1.3 (L1 '!' lines) since 2026-08-11, so they consume !GA/!GH
+        # directly. Set gopher_chat_digest=1 only if a legacy device that
+        # renders chat-only needs a human-readable copy.
+        if cfg.get("gopher_chat_digest", "0") == "1":
+            titles = [t for t, _ in gopher_menu_items(raw)]
+            digest = "[뉴스] " + " · ".join(utf8_trunc(t, 60) for t in titles)
+            pieces = split_utf8(digest)
+            for i, piece in enumerate(pieces, 1):
+                tag = f"({i}/{len(pieces)}) " if len(pieces) > 1 else ""
+                b64 = base64.b64encode((tag + piece).encode("utf-8")).decode()
+                link.slow_send("pager sendb64 " + b64)
+                if i < len(pieces):
+                    time.sleep(SEND_PIECE_GAP_S)
         return {"ok": True, "rev": rev, "headlines": len(lines) - 1}
     except Exception as e:
+        print(f"gopher_update: failed: {e}", flush=True)
         state.add_message("sys", f"📰 뉴스 방송 실패: {e}")
         return {"ok": False, "error": str(e)}
     finally:
@@ -820,6 +841,7 @@ def load_config(path):
         "gopher_host": "mac-macbook-pro-5.tail1112bc.ts.net",
         "gopher_port": "7070",
         "gopher_selector": "/news/now",
+        "gopher_chat_digest": "0",
     }
     if path and os.path.exists(path):
         cfg.read(path)
