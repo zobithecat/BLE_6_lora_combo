@@ -136,6 +136,44 @@ static int cmd_msendb64(const struct shell *sh, size_t argc, char **argv)
 #endif
 }
 
+/* Broadcast one L1 system line (t-deck-os PROTOCOL.md v1.3: '!'-prefixed,
+ * e.g. "!GA\t...") as a single unframed LoRa packet — no [SOF]/[EOF] chat
+ * framing. base64 for the same reason as sendb64: the shell eats raw bytes
+ * >= 0x80 and tabs are painful to quote. Used by the edge daemon for the
+ * Gopher news broadcast (GA/GH frames).
+ */
+static int cmd_sysb64(const struct shell *sh, size_t argc, char **argv)
+{
+#if defined(CONFIG_BASE64)
+	ARG_UNUSED(argc);
+
+	static char buf[LORA_MSG_MAX_BYTES];
+	size_t out_len;
+	int err = base64_decode((uint8_t *)buf, sizeof(buf) - 1, &out_len,
+				(const uint8_t *)argv[1], strlen(argv[1]));
+
+	if (err) {
+		shell_error(sh, "not valid base64 (err %d)", err);
+		return err;
+	}
+	buf[out_len] = '\0';
+
+	err = lora_link_send_line(buf);
+	if (err) {
+		shell_error(sh, "send failed (err %d)", err);
+		return err;
+	}
+
+	shell_print(sh, "sent (%zu bytes, unframed)", out_len);
+	return 0;
+#else
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+	shell_error(sh, "not built into this role (CONFIG_BASE64=n)");
+	return -ENOTSUP;
+#endif
+}
+
 static int cmd_send(const struct shell *sh, size_t argc, char **argv)
 {
 	static char buf[LORA_MSG_MAX_BYTES];
@@ -403,6 +441,9 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_pager,
 	SHELL_COND_CMD_ARG(CONFIG_BASE64, sendb64, NULL,
 			   "Send base64-encoded UTF-8 over LoRa "
 			   "(the shell drops raw non-ASCII)", cmd_sendb64, 2, 0),
+	SHELL_COND_CMD_ARG(CONFIG_BASE64, sysb64, NULL,
+			   "Broadcast one base64-encoded L1 system line over LoRa "
+			   "(unframed, no [SOF]/[EOF])", cmd_sysb64, 2, 0),
 	SHELL_COND_CMD_ARG(CONFIG_APP_MESH_STUB, msend, NULL,
 			   "Broadcast a message to the BLE mesh group", cmd_msend, 2, 32),
 	SHELL_COND_CMD_ARG(CONFIG_BASE64, msendb64, NULL,

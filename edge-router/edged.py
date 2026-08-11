@@ -20,9 +20,11 @@ import io
 import json
 import os
 import re
+import socket
 import sys
 import threading
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ── Parsing ──────────────────────────────────────────────────────────────────
@@ -154,6 +156,8 @@ class State:
         self.lora_neighbours = {}      # id -> {"rssi":..,"last_seen":..}
         self.mesh_peers = {}           # "0x0011" -> {"id":..,"rssi":..,"last_seen":..}
         self.mesh_cs = {}              # "0x0010" -> {"peer","ifft_cm","ps_cm","rtt_cm","ts"}
+        self.gopher = {"rev": None, "count": 0, "ts": None, "busy": False}
+        self.gopher_lock = threading.Lock()
         self.lora_messages = []        # ring of {"dir","text","rssi","snr","ts"}
         self.mesh_messages = []        # ring of {"dir","text","from","addr","rssi","ts"}
         self.counters = {}
@@ -266,6 +270,7 @@ class State:
                 "lora_neighbours": self.lora_neighbours,
                 "mesh_peers": self.mesh_peers,
                 "mesh_cs": self.mesh_cs,
+                "gopher": self.gopher,
                 "lora_messages": self.lora_messages,
                 "mesh_messages": self.mesh_messages,
                 "event_counts": self.counters,
@@ -415,6 +420,86 @@ def split_utf8(text, max_bytes=SEND_PIECE_BYTES):
 
 def shell_quote(text):
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+# ── Gopher news broadcast ────────────────────────────────────────────────────
+#
+# The gopher server (on the tailnet) POSTs /gopher_update whenever the news
+# menu changes; we fetch the menu and broadcast headline frames over LoRa as
+# L1 system lines (t-deck-os PROTOCOL.md v1.3):
+#
+#   !GA\t<rev>\t<count>\t<digest>          announce: revision + item count
+#   !GH\t<rev>\t<art_id>\t<title>          one headline per item
+#
+# Frames go out through `pager sysb64` — a single unframed LoRa packet each,
+# no [SOF]/[EOF] chat framing. Every line is kept <= 60 UTF-8 bytes
+# (LORA_MAX_LINE_BYTES); titles are truncated UTF-8-safe. art_id is derived
+# from the gopher selector, so it stays stable across revisions.
+
+LINE_BUDGET = 60
+GOPHER_TIMEOUT_S = 10
+GOPHER_FRAME_GAP_S = 1.5   # ~3x ToA of a short line: relays need forwarding room
+
+BASE36 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+def b36(n, width=0):
+    s = ""
+    n = int(n)
+    while n:
+        s = BASE36[n % 36] + s
+        n //= 36
+    return (s or "0").rjust(width, "0")
+
+
+def utf8_trunc(text, max_bytes):
+    return text.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def gopher_fetch(host, port, selector):
+    """Fetch one gopher selector; returns the raw response bytes."""
+    with socket.create_connection((host, int(port)), timeout=GOPHER_TIMEOUT_S) as s:
+        s.sendall(selector.encode("utf-8") + b"\r\n")
+        chunks = []
+        while True:
+            data = s.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+    return b"".join(chunks)
+
+
+def gopher_menu_items(raw):
+    """Parse a gopher menu into [(title, selector)] — item types 0/1 only
+    (documents and submenus); 'i' info lines and the '.' terminator are
+    skipped."""
+    items = []
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if not line or line == ".":
+            continue
+        typ, rest = line[0], line[1:]
+        if typ not in "01":
+            continue
+        parts = rest.split("\t")
+        if len(parts) < 2:
+            continue
+        title, selector = parts[0].strip(), parts[1].strip()
+        if title:
+            items.append((title, selector))
+    return items
+
+
+def gopher_frames(raw):
+    """Menu bytes -> (rev, [wire lines]) ready for sysb64."""
+    items = gopher_menu_items(raw)
+    rev = b36(zlib.crc32(raw), 6)
+    digest = b36(zlib.crc32("\n".join(s for _, s in items).encode()), 6)
+    lines = [f"!GA\t{rev}\t{b36(len(items))}\t{digest}"]
+    for title, selector in items:
+        art = b36(zlib.crc32(selector.encode()), 6)
+        head = f"!GH\t{rev}\t{art}\t"
+        lines.append(head + utf8_trunc(title, LINE_BUDGET - len(head.encode())))
+    return rev, lines
 
 
 # ── HTTP ─────────────────────────────────────────────────────────────────────
@@ -610,7 +695,35 @@ tick();setInterval(tick,2000);
 </script></body></html>"""
 
 
-def make_handler(state, link):
+def gopher_broadcast(state, link, cfg, force=False):
+    """Fetch the news menu and broadcast GA/GH over LoRa. Runs on its own
+    thread; one broadcast at a time, deduped by revision."""
+    if not state.gopher_lock.acquire(blocking=False):
+        return {"ok": False, "busy": True}
+    try:
+        state.gopher["busy"] = True
+        raw = gopher_fetch(cfg["gopher_host"], cfg["gopher_port"],
+                           cfg["gopher_selector"])
+        rev, lines = gopher_frames(raw)
+        if rev == state.gopher["rev"] and not force:
+            return {"ok": True, "rev": rev, "skipped": "unchanged"}
+        for i, line in enumerate(lines):
+            b64 = base64.b64encode(line.encode("utf-8")).decode()
+            link.slow_send("pager sysb64 " + b64)
+            if i < len(lines) - 1:
+                time.sleep(GOPHER_FRAME_GAP_S)
+        state.gopher.update(rev=rev, count=len(lines) - 1, ts=time.time())
+        state.add_message("sys", f"📰 뉴스 방송 — rev {rev}, 헤드라인 {len(lines)-1}건")
+        return {"ok": True, "rev": rev, "headlines": len(lines) - 1}
+    except Exception as e:
+        state.add_message("sys", f"📰 뉴스 방송 실패: {e}")
+        return {"ok": False, "error": str(e)}
+    finally:
+        state.gopher["busy"] = False
+        state.gopher_lock.release()
+
+
+def make_handler(state, link, cfg):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):  # quiet
             pass
@@ -637,6 +750,15 @@ def make_handler(state, link):
                 self._json(404, {"error": "not found"})
 
         def do_POST(self):
+            # Webhook from the gopher server: news menu changed -> fetch and
+            # broadcast GA/GH headline frames over LoRa. Tailnet-only, so no
+            # auth; ?force=1 rebroadcasts an unchanged revision.
+            if self.path.split("?")[0] == "/gopher_update":
+                force = "force=1" in (self.path.split("?", 1)[1:] or [""])[0]
+                threading.Thread(target=gopher_broadcast,
+                                 args=(state, link, cfg, force),
+                                 daemon=True).start()
+                return self._json(202, {"ok": True, "started": True})
             # Same chat protocol on two radios: /send -> LoRa (`pager
             # sendb64`), /mesh_send -> BLE mesh (`pager msendb64`). Both
             # base64 the text past the board's shell (raw bytes >= 0x80 are
@@ -695,6 +817,9 @@ def load_config(path):
         "events_log": "/var/log/edge-router/events.jsonl",
         "mqtt_broker": "",
         "mqtt_port": "1883",
+        "gopher_host": "mac-macbook-pro-5.tail1112bc.ts.net",
+        "gopher_port": "7070",
+        "gopher_selector": "/news/now",
     }
     if path and os.path.exists(path):
         cfg.read(path)
@@ -748,7 +873,7 @@ def main():
         threading.Thread(target=status_loop, daemon=True).start()
 
     httpd = ThreadingHTTPServer(("0.0.0.0", int(cfg["http_port"])),
-                                make_handler(state, link))
+                                make_handler(state, link, cfg))
     print(f"edge-router up: anchor={cfg['anchor_id']} port={port} "
           f"http=:{cfg['http_port']}", flush=True)
     httpd.serve_forever()
