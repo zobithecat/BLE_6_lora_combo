@@ -61,6 +61,12 @@ PATTERNS = [
     ("mesh_ack",
      re.compile(r"I: <<< mesh ACK #(\d+) from 0x([0-9A-Fa-f]{1,4})"),
      lambda m: {"id": int(m[1]), "addr": int(m[2], 16)}),
+    ("mesh_csr",
+     re.compile(r"I: <<< mesh CSR from 0x([0-9A-Fa-f]{1,4}) \(ttl (\d+), rssi (-?\d+)\): "
+                r"peer 0x([0-9A-Fa-f]{1,4}) ifft (-?\d+) ps (-?\d+) rtt (-?\d+)"),
+     lambda m: {"addr": int(m[1], 16), "ttl": int(m[2]), "rssi": int(m[3]),
+                "peer": int(m[4], 16),
+                "ifft_cm": int(m[5]), "ps_cm": int(m[6]), "rtt_cm": int(m[7])}),
     ("mesh_tx",
      re.compile(r'I: >>> mesh MHB "(.+?)" -> 0x([0-9A-Fa-f]{1,4})'),
      lambda m: {"id": m[1], "group": int(m[2], 16)}),
@@ -147,6 +153,7 @@ class State:
         self.last_distance = None      # {"ifft":..,"ts":..}
         self.lora_neighbours = {}      # id -> {"rssi":..,"last_seen":..}
         self.mesh_peers = {}           # "0x0011" -> {"id":..,"rssi":..,"last_seen":..}
+        self.mesh_cs = {}              # "0x0010" -> {"peer","ifft_cm","ps_cm","rtt_cm","ts"}
         self.lora_messages = []        # ring of {"dir","text","rssi","snr","ts"}
         self.mesh_messages = []        # ring of {"dir","text","from","addr","rssi","ts"}
         self.counters = {}
@@ -238,6 +245,15 @@ class State:
                         if who not in m["acks"]:
                             m["acks"].append(who)
                         break
+            elif t == "mesh_csr":
+                # CS uplink over the mesh — the anchor's own report arrives as
+                # group loopback, remote measurers arrive over the air. Keep
+                # them all: this is the collection plane.
+                key = "0x%04X" % ev["addr"]
+                self.mesh_cs[key] = {"peer": "0x%04X" % ev["peer"],
+                                     "ifft_cm": ev["ifft_cm"],
+                                     "ps_cm": ev["ps_cm"],
+                                     "rtt_cm": ev["rtt_cm"], "ts": now}
 
     def snapshot(self):
         with self._lock:
@@ -249,6 +265,7 @@ class State:
                 "cs": {"connected": self.cs_connected, "last": self.last_distance},
                 "lora_neighbours": self.lora_neighbours,
                 "mesh_peers": self.mesh_peers,
+                "mesh_cs": self.mesh_cs,
                 "lora_messages": self.lora_messages,
                 "mesh_messages": self.mesh_messages,
                 "event_counts": self.counters,
@@ -433,6 +450,7 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
   <div class=sub id=csdetail></div><canvas id=spark width=600 height=96></canvas></div>
  <div class=card><h2>LoRa 이웃</h2><table id=lora><tr><th>ID</th><th>RSSI</th><th>마지막 수신</th></tr></table></div>
  <div class=card><h2>Mesh 피어</h2><table id=mesh><tr><th>주소</th><th>ID</th><th>RSSI</th><th>마지막 MHB</th></tr></table></div>
+ <div class=card><h2>CS 수집 (mesh 업링크)</h2><table id=meshcs><tr><th>측정 노드</th><th>ifft</th><th>ps</th><th>rtt</th><th>수신</th></tr></table></div>
  <div class=card style="grid-column:1/-1"><h2>LoRa 메시지</h2>
   <div id=msgs style="max-height:220px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;margin-bottom:10px"></div>
   <form id=sendform style="display:flex;gap:8px">
@@ -561,6 +579,10 @@ lt.innerHTML+=`<tr><td>${id}</td><td>${n.rssi??'—'} dBm</td><td>${age(n.last_s
 const mt=document.getElementById('mesh');mt.innerHTML='<tr><th>주소</th><th>ID</th><th>RSSI</th><th>마지막 MHB</th></tr>';
 for(const[a,m]of Object.entries(d.mesh_peers))
 mt.innerHTML+=`<tr><td>${a}</td><td>${m.id}</td><td>${m.rssi} dBm</td><td>${age(m.last_seen)}</td></tr>`;
+const ct=document.getElementById('meshcs');ct.innerHTML='<tr><th>측정 노드</th><th>ifft</th><th>ps</th><th>rtt</th><th>수신</th></tr>';
+const cm2m=v=>v<0?'—':(v/100).toFixed(2)+' m';
+for(const[a,c]of Object.entries(d.mesh_cs||{}))
+ct.innerHTML+=`<tr><td>${a}</td><td>${cm2m(c.ifft_cm)}</td><td>${cm2m(c.ps_cm)}</td><td>${cm2m(c.rtt_cm)}</td><td>${age(c.ts)}</td></tr>`;
 renderChat(document.getElementById('msgs'),d.lora_messages||[],m=>`${m.rssi??'?'} dBm`);
 renderChat(document.getElementById('mmsgs'),d.mesh_messages||[],
 m=>`${m.from??m.addr??'?'} · ${m.rssi??'?'} dBm`);

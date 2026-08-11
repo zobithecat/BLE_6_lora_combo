@@ -1,0 +1,151 @@
+# BMN Protocol — BLE Mesh Network, current-state spec
+
+**Canonical, living spec for the BLE mesh side of the combo node.** Update this
+file whenever the vendor-model message set, timing, or persistence rules
+change. Source of truth in code: **`app/src/mesh_stub.c`** (model, opcodes,
+timing) and **`app/mesh-test.conf`** (stack config). The LoRa side has its own
+spec (`t-deck-os/PROTOCOL.md`, v1.3+); the two meet at the edge router.
+
+**Protocol version: v1.0** — _2026-08-11 (MHB, chat+receipts, CS uplink,
+persistence)._ Versioning: **major** = incompatible opcode/payload change
+(all nodes reflashed together), **minor** = backward-compatible addition
+(unknown opcodes are ignored by the access layer for free).
+
+---
+
+## 1. Purpose & topology
+
+The BLE mesh is the **collection plane** of the disaster-mask system, the
+mirror image of the LoRa channel (broadcast-out): mask nodes and anchors
+uplink measurements/status toward the **edge router**, whose anchor board
+feeds the daemon over USB serial. Managed flooding (relay) is what carries a
+report from a mask the edge router cannot hear directly.
+
+| node | role | mesh part |
+|------|------|-----------|
+| `P10` (0x0010) | CS initiator anchor, on the edge router (RPi) | collects: everything it hears goes to the daemon via console |
+| `P11` (0x0011) | CS reflector (mask stand-in) | relay + endpoint |
+| future masks | reflector + **relay** | extend the flood |
+
+## 2. Stack & identity
+
+- NCS v3.4 / Zephyr Bluetooth Mesh, **self-provisioning** at boot with fixed
+  bench keys (`mesh_stub.c` — bench only; production gets a real provisioner).
+- **Unicast address = node-id**: `"P10"` → `0x0010` (`strtol(id+1, 16)`,
+  fallback `0x00FE`). Node-id lives in the settings storage
+  (`pager cfg node-id`). On boot, a stored provisioning whose address does not
+  match the node-id triggers an automatic `bt_mesh_reset()` + re-provision.
+- Everyone subscribes to group **`0xC000`** ("all-bench"). A node's own group
+  broadcasts loop back locally (rssi 0) — consumers must expect self-echo.
+- Composition: Config Server/Client + Health Server + one **vendor model**
+  (CID `0x05F1`, model id `0x0001`) carrying every application opcode.
+
+## 3. Opcode registry  (vendor model, `BT_MESH_MODEL_OP_3(op, 0x05F1)`)
+
+| op | name | dst | payload | class |
+|----|------|-----|---------|-------|
+| `0x0A` | **MHB** heartbeat | group | node-id string (≤23 B) | periodic, unsegmented |
+| `0x0B` | **MSG** chat | group | `id:u16le` + UTF-8 text ≤87 B | on-demand, segmented allowed |
+| `0x0C` | **ACK** delivery receipt | **unicast** to MSG origin | `id:u16le` | reactive, unsegmented |
+| `0x0D` | **CSR** CS measurement uplink | group | 8 B: `peer:u16le` `ifft:u16le` `ps:u16le` `rtt:u16le` (cm; `0xFFFF`=no data, peer `0x0000`=unknown) | periodic, unsegmented |
+
+Unknown opcodes are dropped by the mesh access layer — adding a new opcode is
+a **minor** version bump.
+
+**Transport classes matter more than opcodes here:**
+- **Unsegmented (≤ 11 B access payload, ≤ 8 B after a 3 B opcode)** = one
+  network PDU = the only class that reliably rides the duty-cycled radio.
+  MHB/ACK/CSR are all sized to fit it deliberately.
+- **Segmented (≤ 89 B via 8 segments)** = best-effort. All segments must land
+  inside one listening window; chat accepts this (LoRa-chat contract).
+
+## 4. Timing — the duty cycle owns everything
+
+The SDC gives the mesh no airtime while a CS link or the connectable adv is
+active (see `journaling.md` days 2–5). Everything converges on the
+**post-disconnect kick window**: when a CS link drops, the anchor opens its
+mesh-listening gap and the reflector gets ~3 s of free radio — `mesh_stub_kick()`
+fires the MHB thread exactly then.
+
+| traffic | when it transmits |
+|---------|-------------------|
+| MHB | every **15 s** period *and* on kick |
+| CSR | piggybacked right after a successful MHB (same window); only nodes where `cs_ranging_distance()` has data — reflectors stay silent automatically |
+| ACK | queued on MSG receipt, **drained at the next kick/period wake** (never sent immediately — the moment a MSG arrives is usually mid-CS, when our TX starves and the anchor is deaf); starved receipts are requeued (≤ 5 windows) |
+| MSG (chat) | sent inline by the shell caller with starvation retries (5 × 3 s — spans one watchdog period) |
+
+**TX-starvation watchdog** (MHB thread, the *only* recovery agent — two
+threads racing suspend/resume half-kills the advertiser): 3 consecutive MHB
+failures → `bt_mesh_suspend()/resume()`; 9 → reboot.
+
+Measured delivery on the bench (anchor sweep 10 s CS / 8 s gap): MHB ≈ 100 %,
+group-segmented chat anchor→mask ≈ 100 % / mask→anchor probabilistic,
+unicast ACK ≈ ⅓ (single shot vs the anchor's ~44 % listening duty).
+
+## 5. Persistence  (ZMS settings — v1.0 baseline)
+
+`CONFIG_BT_SETTINGS` + **ZMS** backend on `storage_partition` (16 KB RRAM @
+0x179000; ZMS because nRF54L trusted storage refuses NVS-backed settings and
+RRAM prefers ZMS anyway). Persisted: keys, unicast addr, IV index, **SEQ**
+(stored every 128 msgs, resumes at the next multiple — never runs backwards),
+**RPL**. Consequences:
+
+- Reboots/reflashes **do not** rewind SEQ → the peer's replay list keeps
+  accepting → no more synchronized-reboot ritual (killed replay bugs of
+  journal days 4–5).
+- RPL survives reboot too, so a *genuinely* rewound peer (storage wiped) is
+  rejected **persistently**. Escape hatch: **`pager cfg mesh-reset`** — wipes
+  only mesh state (node-id survives), reboots into a fresh self-provision.
+  If one node factory-resets its mesh state, the *other* side must mesh-reset
+  too (its stored RPL still remembers the old sequence).
+
+## 6. Edge daemon parse contract  (console log lines = the collection wire)
+
+The anchor's console is the daemon's input. These lines are **parse-stable**;
+changing them means updating `edge-router/edged.py` PATTERNS in the same
+commit:
+
+```
+I: <<< mesh MHB "P11" from 0x0011 (ttl 7, rssi -36)
+I: <<< mesh MSG #12 from 0x0011 (ttl 7, rssi -35): <text>
+I: >>> mesh MSG #12 -> 0xC000 (21 bytes)
+I: <<< mesh ACK #12 from 0x0011 (rssi -40)
+I: <<< mesh CSR from 0x0010 (ttl 7, rssi 0): peer 0x0000 ifft 91 ps 88 rtt 1043
+W: Replay: src 0x0010 dst 0xc000 seq 0x00001c      ← NOT parsed by the daemon —
+                                                      check the raw console when
+                                                      "mesh silently dead"
+```
+
+Daemon routing: chat bubbles exclude the anchor's own loopback (`from ==
+self_addr`); **CSR keeps self-reports** (the anchor collects itself through
+the same path as remote measurers).
+
+## 7. Shell commands
+
+```
+pager msend <text…>          ASCII chat broadcast
+pager msendb64 <b64>         UTF-8 chat via base64 (the shell drops raw ≥0x80)
+pager cfg node-id [id]       mesh identity (address derives from it)
+pager cfg mesh-reset         wipe persisted mesh state (SEQ/RPL/keys) + reboot
+```
+
+## 8. Known limitations / roadmap
+
+- **CSR `peer` is always 0x0000** — the BLE link identity (who the anchor is
+  measuring) is not yet mapped to a mesh address. Plan: reflector advertises
+  its mesh addr (adv data or a GATT char on the CS connection).
+- **ACK delivery ≈ ⅓** — single-shot receipt vs anchor listening duty. Next
+  knob: repeat each receipt in 2–3 consecutive windows, or app-level ARQ.
+- **Segment-overtake replay**: a newer unsegmented PDU from the same src can
+  advance the peer's RPL past in-flight chat segments → the late segments die
+  as replay. Rare now that SEQ persists, but structurally present.
+- Bench keys / no real provisioner; group 0xC000 flat — production needs real
+  key management and per-zone groups.
+
+## 9. Changelog
+
+- **v1.0 · 2026-08-11** — Baseline spec: MHB + chat(MSG/ACK, `!`-free — this
+  plane has opcodes, not line prefixes) + **CSR CS-uplink** (8 B unsegmented,
+  piggybacked on MHB cadence), TX-starvation watchdog, ZMS persistence
+  (SEQ/RPL), `mesh-reset` escape hatch. Collects on the edge dashboard
+  ("CS 수집" card).

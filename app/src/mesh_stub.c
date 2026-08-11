@@ -15,8 +15,10 @@
  * Enabled by CONFIG_APP_MESH_STUB (see mesh-test.conf).
  */
 
+#include "cs_ranging.h"
 #include "node_cfg.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -36,6 +38,30 @@ LOG_MODULE_REGISTER(mesh_stub, CONFIG_APP_LOG_LEVEL);
 #define OP_MHB BT_MESH_MODEL_OP_3(0x0A, CID_BENCH)
 #define OP_MSG BT_MESH_MODEL_OP_3(0x0B, CID_BENCH)
 #define OP_ACK BT_MESH_MODEL_OP_3(0x0C, CID_BENCH)
+#define OP_CSR BT_MESH_MODEL_OP_3(0x0D, CID_BENCH)
+
+/* CS measurement uplink. The BLE mesh is the COLLECTION plane: any node that
+ * holds fresh ranging data (today: the anchor; later: peer anchors and masks
+ * measuring each other) publishes it periodically so the edge router hears
+ * every measurement over one uniform path — including its own, via the group
+ * loopback. Exactly 8 B of payload keeps it in a single unsegmented PDU, the
+ * only transport class that rides the duty-cycled radio reliably (like MHB).
+ *
+ * payload: peer_addr u16 LE (0x0000 = unknown — BLE link identity is not yet
+ * mapped to a mesh address), then ifft/phase_slope/rtt as u16 LE centimetres,
+ * 0xFFFF = that estimator had no data.
+ */
+#define CSR_CM_NONE 0xFFFF
+
+static uint16_t csr_cm(float m)
+{
+	if (isnan(m) || m < 0.0f) {
+		return CSR_CM_NONE;
+	}
+	float cm = m * 100.0f;
+
+	return (cm >= (float)CSR_CM_NONE) ? (CSR_CM_NONE - 1) : (uint16_t)cm;
+}
 
 /* Broadcast chat text, group-addressed like the heartbeat. The transport
  * gives group messages no acknowledgement, so OP_MSG carries a 16-bit
@@ -139,10 +165,34 @@ static int ack_recv(const struct bt_mesh_model *model, struct bt_mesh_msg_ctx *c
 	return 0;
 }
 
+static int csr_recv(const struct bt_mesh_model *model, struct bt_mesh_msg_ctx *ctx,
+		    struct net_buf_simple *buf)
+{
+	ARG_UNUSED(model);
+
+	if (buf->len < 8) {
+		return 0;
+	}
+
+	uint16_t peer = net_buf_simple_pull_le16(buf);
+	uint16_t ifft = net_buf_simple_pull_le16(buf);
+	uint16_t ps = net_buf_simple_pull_le16(buf);
+	uint16_t rtt = net_buf_simple_pull_le16(buf);
+
+	LOG_INF("<<< mesh CSR from 0x%04X (ttl %u, rssi %d): peer 0x%04X "
+		"ifft %d ps %d rtt %d",
+		ctx->addr, ctx->recv_ttl, ctx->recv_rssi, peer,
+		ifft == CSR_CM_NONE ? -1 : (int)ifft,
+		ps == CSR_CM_NONE ? -1 : (int)ps,
+		rtt == CSR_CM_NONE ? -1 : (int)rtt);
+	return 0;
+}
+
 static const struct bt_mesh_model_op mhb_ops[] = {
 	{ OP_MHB, BT_MESH_LEN_MIN(1), mhb_recv },
 	{ OP_MSG, BT_MESH_LEN_MIN(MSG_ID_BYTES + 1), msg_recv },
 	{ OP_ACK, BT_MESH_LEN_MIN(MSG_ID_BYTES), ack_recv },
+	{ OP_CSR, BT_MESH_LEN_EXACT(8), csr_recv },
 	BT_MESH_MODEL_OP_END,
 };
 
@@ -425,6 +475,38 @@ static void mhb_thread(void *p1, void *p2, void *p3)
 		} else {
 			fail_streak = 0;
 			LOG_INF(">>> mesh MHB \"%s\" -> 0x%04X", id, MHB_GROUP_ADDR);
+		}
+
+		/* CS measurement uplink, piggybacked on the same cadence and
+		 * window. cs_ranging_distance() only returns data on a node
+		 * that measures (an initiator with a recent session), so
+		 * reflector builds stay silent with no role check here.
+		 */
+		struct cs_distance d;
+
+		if (!err && cs_ranging_distance(&d)) {
+			BT_MESH_MODEL_BUF_DEFINE(csr, OP_CSR, 8);
+			bt_mesh_model_msg_init(&csr, OP_CSR);
+			net_buf_simple_add_le16(&csr, 0x0000); /* peer: unknown yet */
+			net_buf_simple_add_le16(&csr, csr_cm(d.ifft));
+			net_buf_simple_add_le16(&csr, csr_cm(d.phase_slope));
+			net_buf_simple_add_le16(&csr, csr_cm(d.rtt));
+
+			struct bt_mesh_msg_ctx cctx = {
+				.net_idx = 0,
+				.app_idx = 0,
+				.addr = MHB_GROUP_ADDR,
+				.send_ttl = BT_MESH_TTL_DEFAULT,
+			};
+
+			int cerr = bt_mesh_model_send(&vnd_models[0], &cctx, &csr,
+						      NULL, NULL);
+
+			if (cerr) {
+				LOG_WRN("mesh CSR send failed (err %d)", cerr);
+			} else {
+				LOG_INF(">>> mesh CSR -> 0x%04X", MHB_GROUP_ADDR);
+			}
 		}
 	}
 }
