@@ -24,6 +24,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/settings/settings.h>
+#include <zephyr/sys/reboot.h>
 
 LOG_MODULE_REGISTER(mesh_stub, CONFIG_APP_LOG_LEVEL);
 
@@ -168,9 +169,34 @@ void mesh_stub_kick(void)
 	k_sem_give(&mhb_kick_sem);
 }
 
+static void mesh_adv_recover(int streak);
+
+static int msg_send_once(const char *text, size_t len)
+{
+	BT_MESH_MODEL_BUF_DEFINE(msg, OP_MSG, MSG_MAX_BYTES);
+	bt_mesh_model_msg_init(&msg, OP_MSG);
+	net_buf_simple_add_mem(&msg, text, len);
+
+	struct bt_mesh_msg_ctx ctx = {
+		.net_idx = 0,
+		.app_idx = 0,
+		.addr = MHB_GROUP_ADDR,
+		.send_ttl = BT_MESH_TTL_DEFAULT,
+	};
+
+	return bt_mesh_model_send(&vnd_models[0], &ctx, &msg, NULL, NULL);
+}
+
 /* Chat broadcast to the bench group. Called from the shell (`pager msend` /
- * `pager msendb64`); returns the bt_mesh_model_send error so the caller can
- * report -EMSGSIZE / -ENOBUFS distinctly.
+ * `pager msendb64`); returns the last bt_mesh_model_send error so the caller
+ * can report -EMSGSIZE / -ENOBUFS distinctly.
+ *
+ * The reflector's advertiser oscillates between starved and recovered (see
+ * the watchdog below), and the heartbeat gets retried every period while a
+ * chat message used to get exactly one roll of the dice. So: retry through
+ * the starvation, and if two tries hit -ENOBUFS, run the same recovery the
+ * watchdog uses before the remaining tries. Blocks the caller a few seconds
+ * at worst — fine for a shell/daemon command.
  */
 int mesh_stub_send_text(const char *text)
 {
@@ -186,18 +212,19 @@ int mesh_stub_send_text(const char *text)
 		return -ENOTCONN;
 	}
 
-	BT_MESH_MODEL_BUF_DEFINE(msg, OP_MSG, MSG_MAX_BYTES);
-	bt_mesh_model_msg_init(&msg, OP_MSG);
-	net_buf_simple_add_mem(&msg, text, len);
+	int err = 0;
 
-	struct bt_mesh_msg_ctx ctx = {
-		.net_idx = 0,
-		.app_idx = 0,
-		.addr = MHB_GROUP_ADDR,
-		.send_ttl = BT_MESH_TTL_DEFAULT,
-	};
-
-	int err = bt_mesh_model_send(&vnd_models[0], &ctx, &msg, NULL, NULL);
+	for (int attempt = 0; attempt < 4; attempt++) {
+		if (attempt == 2) {
+			mesh_adv_recover(attempt);
+		}
+		err = msg_send_once(text, len);
+		if (err != -ENOBUFS && err != -ENOMEM) {
+			break; /* sent, or an error retrying will not fix */
+		}
+		LOG_WRN("mesh MSG send starved (attempt %d), retrying", attempt + 1);
+		k_sleep(K_SECONDS(2));
+	}
 
 	if (err) {
 		LOG_WRN("mesh MSG send failed (err %d)", err);
@@ -207,11 +234,42 @@ int mesh_stub_send_text(const char *text)
 	return err;
 }
 
+/* TX-starvation watchdog. The SDC can eat an advertising-completion event
+ * (same disease as the connectable-adv zombie in cs_reflector.c); the mesh
+ * adv_ext sender then waits forever, the buffer pool never drains, and every
+ * send — heartbeat, beacon, chat — dies with -ENOBUFS until reboot. Measured
+ * 2026-08-10: 0/8 heartbeats through a 30-second EMPTY air gap (SYS CSRATE
+ * 5 30), so this is not an airtime problem and does not heal itself.
+ * Escalation: MHB_FAIL_RECOVER consecutive failures -> suspend/resume the
+ * mesh (stops and restarts its adv instances); still failing at
+ * MHB_FAIL_REBOOT -> reboot, which is proven to restore everything.
+ */
+#define MHB_FAIL_RECOVER 3
+#define MHB_FAIL_REBOOT 9
+
+static void mesh_adv_recover(int streak)
+{
+	LOG_WRN("mesh TX starved (%d consecutive fails) — cycling mesh adv", streak);
+
+	int err = bt_mesh_suspend();
+
+	if (err && err != -EALREADY) {
+		LOG_WRN("mesh suspend failed (err %d)", err);
+	}
+	k_sleep(K_MSEC(200));
+	err = bt_mesh_resume();
+	if (err && err != -EALREADY) {
+		LOG_WRN("mesh resume failed (err %d)", err);
+	}
+}
+
 static void mhb_thread(void *p1, void *p2, void *p3)
 {
 	ARG_UNUSED(p1);
 	ARG_UNUSED(p2);
 	ARG_UNUSED(p3);
+
+	int fail_streak = 0;
 
 	while (true) {
 		(void)k_sem_take(&mhb_kick_sem, MHB_PERIOD);
@@ -237,7 +295,19 @@ static void mhb_thread(void *p1, void *p2, void *p3)
 
 		if (err) {
 			LOG_WRN("mesh MHB send failed (err %d)", err);
+			fail_streak++;
+			if (fail_streak >= MHB_FAIL_REBOOT) {
+				LOG_ERR("mesh TX dead despite recovery — rebooting");
+				k_sleep(K_MSEC(100)); /* let the log drain */
+				sys_reboot(SYS_REBOOT_COLD);
+			}
+			if (fail_streak % MHB_FAIL_RECOVER == 0) {
+				mesh_adv_recover(fail_streak);
+				/* retry into the same radio window, not 15 s later */
+				k_sem_give(&mhb_kick_sem);
+			}
 		} else {
+			fail_streak = 0;
 			LOG_INF(">>> mesh MHB \"%s\" -> 0x%04X", id, MHB_GROUP_ADDR);
 		}
 	}
