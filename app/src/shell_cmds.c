@@ -372,9 +372,30 @@ static int cmd_channel(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+static int cmd_cfg_mesh_reset(const struct shell *sh, size_t argc, char **argv)
+{
+#if defined(CONFIG_APP_MESH_STUB)
+	extern void mesh_stub_factory_reset(void);
+
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+	shell_print(sh, "wiping persisted mesh state (SEQ, RPL, keys) and rebooting...");
+	mesh_stub_factory_reset();
+	return 0; /* not reached */
+#else
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+	shell_error(sh, "not built into this role (CONFIG_APP_MESH_STUB=n)");
+	return -ENOTSUP;
+#endif
+}
+
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_cfg,
 	SHELL_CMD_ARG(node-id, NULL, "Show or set the mesh node id", cmd_cfg_node_id, 1, 1),
 	SHELL_CMD_ARG(sender-id, NULL, "Show or set the display name", cmd_cfg_sender_id, 1, 1),
+	SHELL_COND_CMD_ARG(CONFIG_APP_MESH_STUB, mesh-reset, NULL,
+			   "Wipe persisted mesh state (SEQ/RPL/keys) and reboot",
+			   cmd_cfg_mesh_reset, 1, 0),
 	SHELL_SUBCMD_SET_END);
 
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_pager,

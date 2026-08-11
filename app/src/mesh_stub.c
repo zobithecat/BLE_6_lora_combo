@@ -209,6 +209,20 @@ static int self_configure(uint16_t addr)
 	return 0;
 }
 
+/* Wipe ONLY the persisted mesh state (keys, addr, SEQ, RPL) and reboot into
+ * a fresh self-provision. node_cfg settings (node-id etc.) survive. This is
+ * the escape hatch for replay-list surgery now that RPL persists: a node
+ * whose stored RPL outlives a peer's sequence reset would otherwise discard
+ * that peer forever.
+ */
+void mesh_stub_factory_reset(void)
+{
+	LOG_WRN("mesh factory reset — wiping persisted mesh state and rebooting");
+	bt_mesh_reset();
+	k_sleep(K_MSEC(500)); /* let the settings deletes hit storage */
+	sys_reboot(SYS_REBOOT_COLD);
+}
+
 /* Ask for an immediate heartbeat. Called by the CS layer the moment a link
  * drops: with this SDC the reflector's mesh advertising only gets through
  * while neither the connectable adv nor the CS link is active, and that
