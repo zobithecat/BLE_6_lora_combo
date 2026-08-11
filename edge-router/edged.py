@@ -159,6 +159,7 @@ class State:
         self.gopher = {"rev": None, "count": 0, "ts": None, "busy": False,
                        "items": []}
         self.gopher_lock = threading.Lock()
+        self.gq_serving = set()   # art_ids with an active/queued !GD stream
         self.lora_messages = []        # ring of {"dir","text","rssi","snr","ts"}
         self.mesh_messages = []        # ring of {"dir","text","from","addr","rssi","ts"}
         self.counters = {}
@@ -206,7 +207,11 @@ class State:
             elif t == "lora_message":
                 # [SOF]/[EOF] are chunking frame markers, not content — they
                 # still land in the JSONL event log, just not in the chat.
-                if ev["text"] not in ("[SOF]", "[EOF]"):
+                # L1 system lines ('!'-prefixed, protocol v1.3) never enter
+                # the chat either; the dashboard is an endpoint too.
+                if ev["text"].startswith("!"):
+                    pass
+                elif ev["text"] not in ("[SOF]", "[EOF]"):
                     self.lora_messages.append({"dir": "rx", "text": ev["text"],
                                                "rssi": ev.get("rssi"),
                                                "snr": ev.get("snr"), "ts": now})
@@ -503,6 +508,38 @@ def gopher_frames(raw):
     return rev, lines
 
 
+def gopher_body_text(raw):
+    """Gopher type-0 document bytes -> body text (terminator dot dropped,
+    newlines encoded [NL] — the L2 chat convention — because the unframed
+    line sender rejects literal newlines)."""
+    text = raw.decode("utf-8", errors="replace").replace("\r", "")
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    if lines and lines[-1] == ".":
+        lines.pop()
+    return "\n".join(lines).replace("\n", "[NL]")
+
+
+def gd_frames(art_id, body):
+    """Article body -> ['!GD\\t<art>\\t<i>\\t<n>\\t<chunk>' ...], every line
+    <= 60 B, chunks split on UTF-8 boundaries so plain index-ordered join
+    restores the body byte-exactly."""
+    head_max = len(f"!GD\t{art_id}\t".encode()) + 2 + 1 + 2 + 1  # i..2, tab, n..2, tab
+    budget = LINE_BUDGET - head_max
+    data = body.encode("utf-8")
+    chunks = []
+    pos = 0
+    while pos < len(data):
+        piece = data[pos:pos + budget].decode("utf-8", errors="ignore")
+        if not piece:
+            break
+        chunks.append(piece)
+        pos += len(piece.encode("utf-8"))
+    n = len(chunks)
+    return [f"!GD\t{art_id}\t{b36(i)}\t{b36(n)}\t{c}" for i, c in enumerate(chunks)]
+
+
 # ── HTTP ─────────────────────────────────────────────────────────────────────
 
 DASHBOARD_HTML = """<!doctype html><html lang="ko"><head><meta charset="utf-8">
@@ -728,7 +765,7 @@ def gopher_broadcast(state, link, cfg, force=False):
             link.slow_send("pager sysb64 " + b64)
             if i < len(lines) - 1:
                 time.sleep(GOPHER_FRAME_GAP_S)
-        items = [{"id": b36(zlib.crc32(s.encode()), 6), "title": t}
+        items = [{"id": b36(zlib.crc32(s.encode()), 6), "title": t, "selector": s}
                  for t, s in gopher_menu_items(raw)]
         state.gopher.update(rev=rev, count=len(lines) - 1, ts=time.time(),
                             items=items)
@@ -756,6 +793,48 @@ def gopher_broadcast(state, link, cfg, force=False):
     finally:
         state.gopher["busy"] = False
         state.gopher_lock.release()
+
+
+def gopher_article_broadcast(state, link, cfg, art_id):
+    """Answer !GQ: map art_id back to its selector, fetch the type-0 body,
+    stream it as !GD chunks (PROTOCOL.md v1.5). Serialized with the headline
+    broadcast via gopher_lock; repeats while a stream for the same art_id is
+    active are coalesced by the caller."""
+    with state.gopher_lock:
+        try:
+            state.gopher["busy"] = True
+            selector = next((it["selector"] for it in state.gopher["items"]
+                             if it["id"] == art_id), None)
+            if selector is None:
+                # daemon restarted since the last headline broadcast — rebuild
+                # the map from a fresh menu fetch (no re-broadcast)
+                raw = gopher_fetch(cfg["gopher_host"], cfg["gopher_port"],
+                                   cfg["gopher_selector"])
+                selector = next((s for _, s in gopher_menu_items(raw)
+                                 if b36(zlib.crc32(s.encode()), 6) == art_id), None)
+            if selector is None:
+                print(f"gq: unknown art_id {art_id}, ignored", flush=True)
+                return
+            body = gopher_body_text(gopher_fetch(cfg["gopher_host"],
+                                                 cfg["gopher_port"], selector))
+            cap = int(cfg.get("gopher_article_max_bytes", "1600"))
+            if len(body.encode("utf-8")) > cap:
+                body = utf8_trunc(body, cap) + "[NL][이하 생략]"
+            frames = gd_frames(art_id, body)
+            print(f"gq: streaming #{art_id} ({selector}) — {len(frames)} chunks",
+                  flush=True)
+            state.add_message("sys", f"📄 기사 방송 — #{art_id}, {len(frames)}청크")
+            for i, line in enumerate(frames):
+                b64 = base64.b64encode(line.encode("utf-8")).decode()
+                link.slow_send("pager sysb64 " + b64)
+                if i < len(frames) - 1:
+                    time.sleep(GOPHER_FRAME_GAP_S)
+        except Exception as e:
+            print(f"gq: failed for {art_id}: {e}", flush=True)
+            state.add_message("sys", f"📄 기사 방송 실패 (#{art_id}): {e}")
+        finally:
+            state.gopher["busy"] = False
+            state.gq_serving.discard(art_id)
 
 
 def make_handler(state, link, cfg):
@@ -856,6 +935,7 @@ def load_config(path):
         "gopher_port": "7070",
         "gopher_selector": "/news/now",
         "gopher_chat_digest": "0",
+        "gopher_article_max_bytes": "1600",
     }
     if path and os.path.exists(path):
         cfg.read(path)
@@ -897,6 +977,16 @@ def main():
         jsonl.write(ev)
         if mqtt:
             mqtt.write(ev)
+        # !GQ over LoRa: an endpoint asked for an article body (v1.5).
+        # Coalesce repeats for the same art_id while its stream is queued or
+        # on the air; the stream itself runs on its own thread.
+        if ev["type"] == "lora_message" and ev["text"].startswith("!GQ\t"):
+            art_id = ev["text"].split("\t")[1].strip() if "\t" in ev["text"] else ""
+            if art_id and art_id not in state.gq_serving:
+                state.gq_serving.add(art_id)
+                threading.Thread(target=gopher_article_broadcast,
+                                 args=(state, link, cfg, art_id),
+                                 daemon=True).start()
 
     link = SerialLink(port, on_event, state)
     link.start()
