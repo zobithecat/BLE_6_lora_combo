@@ -160,6 +160,7 @@ class State:
                        "items": []}
         self.gopher_lock = threading.Lock()
         self.gq_serving = set()   # art_ids with an active/queued !GD stream
+        self.gl_ts = 0.0          # last !GL answered — 30 s coalesce window
         self.lora_messages = []        # ring of {"dir","text","rssi","snr","ts"}
         self.mesh_messages = []        # ring of {"dir","text","from","addr","rssi","ts"}
         self.counters = {}
@@ -828,6 +829,27 @@ def gopher_broadcast(state, link, cfg, force=False):
         state.gopher_lock.release()
 
 
+def gopher_menu_reply(state, link, cfg, have_rev):
+    """Answer !GL (v1.6): endpoint asks for the menu, stating the rev it
+    holds ('-' = none). Same rev -> a lone !GA confirms it's current; stale
+    or none -> full !GA+!GH rebroadcast (fresh fetch, may even pick up a
+    newer rev). The caller enforces the 30 s coalesce window."""
+    cur = state.gopher["rev"]
+    if cur is not None and have_rev == cur:
+        with state.gopher_lock:
+            items = state.gopher["items"]
+            digest = b36(zlib.crc32(
+                "\n".join(it["selector"] for it in items).encode()), 6)
+            line = f"!GA\t{cur}\t{b36(len(items))}\t{digest}"
+            link.slow_send("pager sysb64 "
+                           + base64.b64encode(line.encode()).decode())
+        print(f"gl: have_rev {have_rev} is current — GA only", flush=True)
+    else:
+        print(f"gl: have={have_rev} cur={cur} — full menu rebroadcast",
+              flush=True)
+        gopher_broadcast(state, link, cfg, force=True)
+
+
 def gopher_article_broadcast(state, link, cfg, art_id):
     """Answer !GQ: map art_id back to its selector, fetch the type-0 body,
     stream it as !GD chunks (PROTOCOL.md v1.5). Serialized with the headline
@@ -1019,6 +1041,19 @@ def main():
                 state.gq_serving.add(art_id)
                 threading.Thread(target=gopher_article_broadcast,
                                  args=(state, link, cfg, art_id),
+                                 daemon=True).start()
+        # !GL (v1.6): menu pull. The reply is a broadcast, so one answer
+        # serves everyone — coalesce for 30 s to survive simultaneous
+        # wake-ups without a menu storm.
+        if ev["type"] == "lora_message" and ev["text"].startswith("!GL"):
+            have = (ev["text"].split("\t")[1].strip()
+                    if "\t" in ev["text"] else "-") or "-"
+            if time.time() - state.gl_ts < 30:
+                print(f"gl: coalesced (have={have}, within 30 s)", flush=True)
+            else:
+                state.gl_ts = time.time()
+                threading.Thread(target=gopher_menu_reply,
+                                 args=(state, link, cfg, have),
                                  daemon=True).start()
 
     link = SerialLink(port, on_event, state)
