@@ -594,6 +594,8 @@ def radar_thread(state, cfg):
     occ = {"count": 0, "since": None, "entries": 0, "exits": 0}
     pend_n, pend_ts = 0, 0.0
     kf = {}   # slot -> {"x": _KF1D, "y": _KF1D, "ts": last update}
+    sse_period = float(cfg.get("radar_sse_period_s", "1.0"))
+    last_pub = 0.0
     while True:
         try:
             s = pyserial.Serial(port, baud, timeout=0.5)
@@ -663,11 +665,17 @@ def radar_thread(state, cfg):
                         pend_n = n
                     state.radar = {"targets": targets, "ts": now,
                                    "occ": dict(occ)}
-                    for q_ in list(state.radar_subs):
-                        try:
-                            q_.put_nowait(state.radar)
-                        except queue.Full:
-                            pass  # slow client: drop frames, never block
+                    # SSE at 1 Hz, not per-frame: each event carries the
+                    # Kalman state (pos + velocity vector), and the browser
+                    # dead-reckons a ~30 fps animation from it between
+                    # events (entity extrapolation).
+                    if now - last_pub >= sse_period:
+                        last_pub = now
+                        for q_ in list(state.radar_subs):
+                            try:
+                                q_.put_nowait(state.radar)
+                            except queue.Full:
+                                pass  # slow client: drop, never block
         except Exception as e:
             print(f"radar: {e} — reopening in 10 s", flush=True)
             time.sleep(10)
@@ -1020,12 +1028,33 @@ document.getElementById('radarmeta').textContent=
 `재실 ${oc.count??rd.targets.length}명${dwell?` (${dwell}째)`:''} · 입장 ${oc.entries??0} · 퇴장 ${oc.exits??0}${window.radarLive?' · ⚡ live':' · '+age(rd.ts)}`;
 }
 window.radarLive=false;
+let radarEv=null,radarRxAt=0;      // 마지막 SSE 이벤트(1Hz) + 수신 시각
+const radarRender={};              // slot -> 이징된 렌더 좌표
 try{
 const es=new EventSource('/radar_stream');
 es.onopen=()=>{window.radarLive=true};
 es.onerror=()=>{window.radarLive=false};
-es.onmessage=e=>{try{drawRadarCard(JSON.parse(e.data))}catch(_){}}
+es.onmessage=e=>{try{radarEv=JSON.parse(e.data);radarRxAt=performance.now()}catch(_){}}
 }catch(_){}
+// 30fps 애니메이션: 칼만 상태(pos+vel)를 dead-reckoning으로 사영,
+// 새 이벤트 도착 시 점프 대신 프레임당 20% 이징 수렴.
+function radarAnim(){
+if(window.radarLive&&radarEv){
+const ext=Math.min((performance.now()-radarRxAt)/1000,2); // 외삽 상한 2s
+const live=new Set();
+const targets=radarEv.targets.map(t=>{
+if(t.fx_mm===undefined)return t;
+live.add(t.slot);
+const px=t.fx_mm+t.fvx_mms*ext,py=t.fy_mm+t.fvy_mms*ext;
+const r=radarRender[t.slot]||(radarRender[t.slot]={x:px,y:py});
+r.x+=(px-r.x)*0.2;r.y+=(py-r.y)*0.2;
+return Object.assign({},t,{fx_mm:r.x,fy_mm:r.y});});
+for(const s in radarRender)if(!live.has(+s))delete radarRender[s];
+drawRadarCard(Object.assign({},radarEv,{targets}));
+}
+setTimeout(()=>requestAnimationFrame(radarAnim),33);
+}
+radarAnim();
 function draw(){const c=document.getElementById('spark'),x=c.getContext('2d');
 x.clearRect(0,0,c.width,c.height);if(hist.length<2)return;
 const min=Math.min(...hist),max=Math.max(...hist),pad=(max-min)||1;
