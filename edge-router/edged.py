@@ -162,6 +162,9 @@ class State:
         self.gq_serving = set()   # art_ids with an active/queued !GD stream
         self.gl_ts = 0.0          # last !GL answered — 30 s coalesce window
         self.baro = None          # {"hpa","temp_c","alt_m","ts"} from BMP390
+        self.fans = {}            # "F00" -> {"duty","rpm","ts"} from !FS
+        self.repeat = {"text": None, "interval_s": 0, "enabled": False,
+                       "sent": 0, "last_ts": None}
         self.lora_messages = []        # ring of {"dir","text","rssi","snr","ts"}
         self.mesh_messages = []        # ring of {"dir","text","from","addr","rssi","ts"}
         self.counters = {}
@@ -212,7 +215,16 @@ class State:
                 # L1 system lines ('!'-prefixed, protocol v1.3) never enter
                 # the chat either; the dashboard is an endpoint too.
                 if ev["text"].startswith("!"):
-                    pass
+                    # !FS\t<id>\t<duty>\t<rpm> — fan status broadcast
+                    if ev["text"].startswith("!FS\t"):
+                        p = ev["text"].split("\t")
+                        if len(p) >= 4:
+                            try:
+                                self.fans[p[1].strip()] = {
+                                    "duty": int(p[2]), "rpm": int(p[3]),
+                                    "ts": now}
+                            except ValueError:
+                                pass
                 elif ev["text"] not in ("[SOF]", "[EOF]"):
                     self.lora_messages.append({"dir": "rx", "text": ev["text"],
                                                "rssi": ev.get("rssi"),
@@ -280,6 +292,8 @@ class State:
                 "mesh_cs": self.mesh_cs,
                 "gopher": self.gopher,
                 "baro": self.baro,
+                "fans": self.fans,
+                "repeat": self.repeat,
                 "lora_messages": self.lora_messages,
                 "mesh_messages": self.mesh_messages,
                 "event_counts": self.counters,
@@ -702,6 +716,26 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
  <div class=card><h2>🌡️ 기압 기준국 (BMP390)</h2>
   <div class=big id=baro_hpa>—<small> hPa</small></div>
   <div class=sub id=baro_detail>센서 대기 중</div></div>
+ <div class=card><h2>🌀 팬 제어 (LoRa)</h2>
+  <table id=fantab><tr><th>팬</th><th>duty</th><th>RPM</th><th>수신</th></tr></table>
+  <form id=fanform style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap">
+   <input id=fantarget value="*" size=4 title="대상 (*=전체)"
+    style="width:52px;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 8px;font:inherit;text-align:center">
+   <input id=fanduty type=number min=0 max=100 value=50 title="duty %"
+    style="width:64px;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 8px;font:inherit">
+   <button style="background:var(--accent);border:0;border-radius:8px;color:#0d1117;font-weight:600;padding:6px 14px;cursor:pointer">설정</button>
+   <button type=button id=fanget style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 14px;cursor:pointer">상태 요청</button>
+  </form></div>
+ <div class=card><h2>🔁 반복 송신 (LoRa)</h2>
+  <div class=sub id=repstat>꺼짐</div>
+  <form id=repform style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap">
+   <input id=reptext placeholder="반복할 메시지" autocomplete=off
+    style="flex:1;min-width:120px;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 10px;font:inherit">
+   <input id=repint type=number min=15 value=60 title="간격(초, 최소 15)"
+    style="width:70px;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 8px;font:inherit">
+   <button style="background:var(--accent);border:0;border-radius:8px;color:#0d1117;font-weight:600;padding:6px 14px;cursor:pointer">시작</button>
+   <button type=button id=repstop style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 14px;cursor:pointer">중지</button>
+  </form></div>
  <div class=card style="grid-column:1/-1"><h2>📰 뉴스 (Gopher → LoRa 방송)</h2>
   <div class=sub id=newsmeta>아직 방송 없음</div>
   <ol id=newslist style="margin:8px 0 0 20px;font-size:13px;line-height:1.9"></ol></div>
@@ -842,6 +876,14 @@ document.getElementById('baro_hpa').innerHTML=d.baro.hpa.toFixed(1)+'<small> hPa
 document.getElementById('baro_detail').textContent=
 `고도(해면기준) ${d.baro.alt_m.toFixed(1)} m · ${d.baro.temp_c.toFixed(1)} °C · ${age(d.baro.ts)}`;
 }
+const rp=d.repeat||{};
+document.getElementById('repstat').textContent=rp.enabled?
+`켜짐 — "${rp.text.length>24?rp.text.slice(0,24)+'…':rp.text}" · ${rp.interval_s}s 간격 · ${rp.sent}회 송신${rp.last_ts?' · 마지막 '+age(rp.last_ts):''}`:'꺼짐';
+const ft=document.getElementById('fantab');ft.innerHTML='<tr><th>팬</th><th>duty</th><th>RPM</th><th>수신</th></tr>';
+const fans=Object.entries(d.fans||{});
+if(!fans.length)ft.innerHTML+='<tr><td colspan=4 style="color:var(--dim)">응답한 팬 없음</td></tr>';
+for(const[id,f]of fans)
+ft.innerHTML+=`<tr><td>${esc(id)}</td><td>${f.duty}%</td><td>${f.rpm}</td><td>${age(f.ts)}</td></tr>`;
 const g=d.gopher||{};
 if(g.rev){
 document.getElementById('newsmeta').textContent=
@@ -872,6 +914,25 @@ inp.disabled=false;inp.focus();
 });}
 wireSend('sendform','msgin','/send');
 wireSend('msendform','mmsgin','/mesh_send');
+async function fanPost(body){
+try{await fetch('/fan',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify(body)});setTimeout(tick,3000)}
+catch(e){alert('팬 명령 실패: '+e)}}
+document.getElementById('fanform').addEventListener('submit',ev=>{
+ev.preventDefault();
+fanPost({target:document.getElementById('fantarget').value.trim()||'*',
+duty:parseInt(document.getElementById('fanduty').value,10)});});
+document.getElementById('fanget').addEventListener('click',()=>{
+fanPost({target:document.getElementById('fantarget').value.trim()||'*'});});
+async function repPost(body){
+try{await fetch('/repeat',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify(body)});tick()}catch(e){alert('반복 송신 실패: '+e)}}
+document.getElementById('repform').addEventListener('submit',ev=>{
+ev.preventDefault();
+const t=document.getElementById('reptext').value.trim();
+if(!t)return;
+repPost({text:t,interval_s:parseInt(document.getElementById('repint').value,10)||60});});
+document.getElementById('repstop').addEventListener('click',()=>repPost({enabled:false}));
 tick();setInterval(tick,2000);
 </script></body></html>"""
 
@@ -926,6 +987,35 @@ def gopher_broadcast(state, link, cfg, force=False):
     finally:
         state.gopher["busy"] = False
         state.gopher_lock.release()
+
+
+REPEAT_MIN_INTERVAL_S = 15   # each chat send costs ~4-5 s of air ([SOF]+chunks+[EOF])
+
+
+def repeat_thread(state, link):
+    """Repeating LoRa chat broadcast: one slot, configured via POST /repeat.
+    Volatile — a daemon restart clears it."""
+    while True:
+        time.sleep(1)
+        r = state.repeat
+        if not r["enabled"] or not r["text"]:
+            continue
+        now = time.time()
+        if r["last_ts"] and now - r["last_ts"] < r["interval_s"]:
+            continue
+        r["last_ts"] = now  # stamp first so a slow send doesn't double-fire
+        try:
+            pieces = split_utf8(r["text"])
+            for i, piece in enumerate(pieces, 1):
+                tag = f"({i}/{len(pieces)}) " if len(pieces) > 1 else ""
+                b64 = base64.b64encode((tag + piece).encode("utf-8")).decode()
+                link.slow_send("pager sendb64 " + b64)
+                if i < len(pieces):
+                    time.sleep(SEND_PIECE_GAP_S)
+            r["sent"] += 1
+        except Exception as e:
+            print(f"repeat: send failed ({e}) — retrying next interval",
+                  flush=True)
 
 
 def gopher_menu_reply(state, link, cfg, have_rev):
@@ -1027,6 +1117,55 @@ def make_handler(state, link, cfg):
                                  args=(state, link, cfg, force),
                                  daemon=True).start()
                 return self._json(202, {"ok": True, "started": True})
+            # Repeating broadcast: {"text","interval_s"} starts (interval
+            # clamped to >= 15 s — each send costs seconds of shared air),
+            # {"enabled": false} stops. One slot, volatile.
+            if self.path == "/repeat":
+                try:
+                    n = int(self.headers.get("Content-Length", 0))
+                    req = json.loads(self.rfile.read(n)) if n else {}
+                    if req.get("enabled") is False:
+                        state.repeat.update(enabled=False)
+                        state.add_message("sys", "🔁 반복 송신 중지")
+                        return self._json(200, {"ok": True, "enabled": False})
+                    text = str(req.get("text", "")).strip()
+                    if not text:
+                        return self._json(400, {"error": "empty text"})
+                    if len(text.encode("utf-8")) > SEND_MAX_BYTES:
+                        return self._json(400, {"error":
+                                                f"too long (max {SEND_MAX_BYTES} B)"})
+                    interval = max(REPEAT_MIN_INTERVAL_S,
+                                   int(req.get("interval_s", 60)))
+                    state.repeat.update(text=text, interval_s=interval,
+                                        enabled=True, sent=0, last_ts=None)
+                    state.add_message("sys",
+                                      f"🔁 반복 송신 시작 — {interval}s 간격")
+                    return self._json(200, {"ok": True, "interval_s": interval})
+                except Exception as e:
+                    return self._json(500, {"error": str(e)})
+            # Fan control over LoRa: {"target": "*"|"F00", "duty": 0-100}
+            # -> !FAN SET; omit duty -> !FAN GET. The fan answers with a
+            # broadcast !FS a couple of seconds later, which lands in
+            # state.fans via the L1 parse above.
+            if self.path == "/fan":
+                try:
+                    n = int(self.headers.get("Content-Length", 0))
+                    req = json.loads(self.rfile.read(n)) if n else {}
+                    target = str(req.get("target", "*")).strip() or "*"
+                    if "\t" in target or "\n" in target or len(target) > 8:
+                        return self._json(400, {"error": "bad target"})
+                    if "duty" in req:
+                        duty = int(req["duty"])
+                        if not 0 <= duty <= 100:
+                            return self._json(400, {"error": "duty 0-100"})
+                        line = f"!FAN\t{target}\tSET\t{duty}"
+                    else:
+                        line = f"!FAN\t{target}\tGET"
+                    b64 = base64.b64encode(line.encode()).decode()
+                    link.slow_send("pager sysb64 " + b64)
+                    return self._json(200, {"ok": True, "sent": line})
+                except Exception as e:
+                    return self._json(500, {"error": str(e)})
             # Same chat protocol on two radios: /send -> LoRa (`pager
             # sendb64`), /mesh_send -> BLE mesh (`pager msendb64`). Both
             # base64 the text past the board's shell (raw bytes >= 0x80 are
@@ -1162,6 +1301,7 @@ def main():
     link.start()
 
     threading.Thread(target=baro_thread, args=(state, cfg), daemon=True).start()
+    threading.Thread(target=repeat_thread, args=(state, link), daemon=True).start()
 
     if mqtt:
         def status_loop():
