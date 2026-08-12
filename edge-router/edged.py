@@ -943,14 +943,14 @@ const rc=document.getElementById('radarcv'),rx2=rc.getContext('2d');
 rx2.clearRect(0,0,rc.width,rc.height);
 rx2.strokeStyle='#30363d';rx2.fillStyle='#8b949e';rx2.font='9px sans-serif';
 const RCX=rc.width/2,RH=rc.height,RSX=rc.width/8000,RSY=RH/6000;
-for(let r=1;r<=6;r++){rx2.beginPath();rx2.arc(RCX,RH,r*1000*RSY,Math.PI,2*Math.PI);rx2.stroke();
-rx2.fillText(r+'m',RCX+3,RH-r*1000*RSY+10);}
+for(let r=1;r<=6;r++){rx2.beginPath();rx2.arc(RCX,0,r*1000*RSY,0,Math.PI);rx2.stroke();
+rx2.fillText(r+'m',RCX+3,r*1000*RSY-3);}
 rx2.beginPath();rx2.moveTo(RCX,0);rx2.lineTo(RCX,RH);rx2.stroke();
 const rt=document.getElementById('radartab');rt.innerHTML='<tr><th>#</th><th>x</th><th>y</th><th>속도</th></tr>';
 const rd=d.radar;
 if(rd&&rd.targets){
 rd.targets.forEach((t,i)=>{
-const px=RCX+t.x_mm*RSX,py=RH-t.y_mm*RSY;
+const px=RCX+t.x_mm*RSX,py=t.y_mm*RSY;
 rx2.fillStyle='#f85149';rx2.beginPath();rx2.arc(px,py,5,0,7);rx2.fill();
 rx2.fillStyle='#e6edf3';rx2.fillText(String(i+1),px+7,py+3);
 rt.innerHTML+=`<tr><td>${i+1}</td><td>${(t.x_mm/1000).toFixed(2)} m</td><td>${(t.y_mm/1000).toFixed(2)} m</td><td>${t.v_cms} cm/s</td></tr>`;});
