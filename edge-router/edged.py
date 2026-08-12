@@ -165,6 +165,7 @@ class State:
         self.fans = {}            # "F00" -> {"duty","rpm","ts"} from !FS
         self.repeat = {"text": None, "interval_s": 0, "enabled": False,
                        "sent": 0, "last_ts": None}
+        self.radar = None         # {"targets":[{x_mm,y_mm,v_cms,res_mm}],"ts"}
         self.lora_messages = []        # ring of {"dir","text","rssi","snr","ts"}
         self.mesh_messages = []        # ring of {"dir","text","from","addr","rssi","ts"}
         self.counters = {}
@@ -294,6 +295,7 @@ class State:
                 "baro": self.baro,
                 "fans": self.fans,
                 "repeat": self.repeat,
+                "radar": self.radar,
                 "lora_messages": self.lora_messages,
                 "mesh_messages": self.mesh_messages,
                 "event_counts": self.counters,
@@ -534,6 +536,63 @@ def baro_thread(state, cfg):
         time.sleep(period)
 
 
+# ── HLK-LD2450 mmWave radar (UART on the Pi's PL011, pins 8/10) ─────────────
+#
+# Streams up to 3 human targets at ~10 Hz: 30-byte frames
+# AA FF 03 00 | 3 x (x:i16 y:i16 speed:i16 res:u16, LD2450 sign-magnitude
+# encoding) | 55 CC. Wiring per the module's 4-pin connector: 5V, Rx, Tx,
+# GND — note GND is the OUTER pin, not adjacent to 5V (cost us an evening).
+# The serial console was evicted from ttyAMA0 for this; BT lives on the
+# mini-UART (miniuart-bt).
+
+def _ld2450_val(lo, hi):
+    v = lo | hi << 8
+    return v - 0x8000 if v >= 0x8000 else -v
+
+
+def radar_thread(state, cfg):
+    import serial as pyserial
+    port = cfg.get("radar_port", "/dev/ttyAMA0")
+    baud = int(cfg.get("radar_baud", "256000"))
+    while True:
+        try:
+            s = pyserial.Serial(port, baud, timeout=0.5)
+            print(f"radar: LD2450 open on {port} @ {baud}", flush=True)
+            buf = b""
+            while True:
+                data = s.read(512)
+                if not data:
+                    continue
+                buf += data
+                while True:
+                    i = buf.find(b"\xaa\xff\x03\x00")
+                    if i < 0:
+                        buf = buf[-3:]
+                        break
+                    if len(buf) < i + 30:
+                        buf = buf[i:]
+                        break
+                    frame = buf[i:i + 30]
+                    buf = buf[i + 30:]
+                    if frame[28:30] != b"\x55\xcc":
+                        continue
+                    targets = []
+                    for t in range(3):
+                        b8 = frame[4 + t * 8:12 + t * 8]
+                        x = _ld2450_val(b8[0], b8[1])
+                        y = _ld2450_val(b8[2], b8[3])
+                        sp = _ld2450_val(b8[4], b8[5])
+                        res = b8[6] | b8[7] << 8
+                        if x == 0 and y == 0 and sp == 0:
+                            continue
+                        targets.append({"x_mm": x, "y_mm": y,
+                                        "v_cms": sp, "res_mm": res})
+                    state.radar = {"targets": targets, "ts": time.time()}
+        except Exception as e:
+            print(f"radar: {e} — reopening in 10 s", flush=True)
+            time.sleep(10)
+
+
 # ── Gopher news broadcast ────────────────────────────────────────────────────
 #
 # The gopher server (on the tailnet) POSTs /gopher_update whenever the news
@@ -726,6 +785,10 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
    <button style="background:var(--accent);border:0;border-radius:8px;color:#0d1117;font-weight:600;padding:6px 14px;cursor:pointer">설정</button>
    <button type=button id=fanget style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 14px;cursor:pointer">상태 요청</button>
   </form></div>
+ <div class=card><h2>📡 레이더 (LD2450)</h2>
+  <canvas id=radarcv width=280 height=210 style="width:100%;height:auto;background:#0a0e14;border-radius:8px"></canvas>
+  <table id=radartab style="margin-top:8px"><tr><th>#</th><th>x</th><th>y</th><th>속도</th></tr></table>
+  <div class=sub id=radarmeta>대기 중</div></div>
  <div class=card><h2>🔁 반복 송신 (LoRa)</h2>
   <div class=sub id=repstat>꺼짐</div>
   <form id=repform style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap">
@@ -875,6 +938,24 @@ if(d.baro){
 document.getElementById('baro_hpa').innerHTML=d.baro.hpa.toFixed(1)+'<small> hPa</small>';
 document.getElementById('baro_detail').textContent=
 `고도(해면기준) ${d.baro.alt_m.toFixed(1)} m · ${d.baro.temp_c.toFixed(1)} °C · ${age(d.baro.ts)}`;
+}
+const rc=document.getElementById('radarcv'),rx2=rc.getContext('2d');
+rx2.clearRect(0,0,rc.width,rc.height);
+rx2.strokeStyle='#30363d';rx2.fillStyle='#8b949e';rx2.font='9px sans-serif';
+const RCX=rc.width/2,RH=rc.height,RSX=rc.width/8000,RSY=RH/6000;
+for(let r=1;r<=6;r++){rx2.beginPath();rx2.arc(RCX,RH,r*1000*RSY,Math.PI,2*Math.PI);rx2.stroke();
+rx2.fillText(r+'m',RCX+3,RH-r*1000*RSY+10);}
+rx2.beginPath();rx2.moveTo(RCX,0);rx2.lineTo(RCX,RH);rx2.stroke();
+const rt=document.getElementById('radartab');rt.innerHTML='<tr><th>#</th><th>x</th><th>y</th><th>속도</th></tr>';
+const rd=d.radar;
+if(rd&&rd.targets){
+rd.targets.forEach((t,i)=>{
+const px=RCX+t.x_mm*RSX,py=RH-t.y_mm*RSY;
+rx2.fillStyle='#f85149';rx2.beginPath();rx2.arc(px,py,5,0,7);rx2.fill();
+rx2.fillStyle='#e6edf3';rx2.fillText(String(i+1),px+7,py+3);
+rt.innerHTML+=`<tr><td>${i+1}</td><td>${(t.x_mm/1000).toFixed(2)} m</td><td>${(t.y_mm/1000).toFixed(2)} m</td><td>${t.v_cms} cm/s</td></tr>`;});
+if(!rd.targets.length)rt.innerHTML+='<tr><td colspan=4 style="color:var(--dim)">감지된 타깃 없음</td></tr>';
+document.getElementById('radarmeta').textContent=`타깃 ${rd.targets.length}명 · ${age(rd.ts)}`;
 }
 const rp=d.repeat||{};
 document.getElementById('repstat').textContent=rp.enabled?
@@ -1232,6 +1313,8 @@ def load_config(path):
         "baro_i2c_bus": "1",
         "baro_period_s": "10",
         "baro_sea_level_hpa": "1013.25",
+        "radar_port": "/dev/ttyAMA0",
+        "radar_baud": "256000",
     }
     if path and os.path.exists(path):
         cfg.read(path)
@@ -1302,6 +1385,7 @@ def main():
 
     threading.Thread(target=baro_thread, args=(state, cfg), daemon=True).start()
     threading.Thread(target=repeat_thread, args=(state, link), daemon=True).start()
+    threading.Thread(target=radar_thread, args=(state, cfg), daemon=True).start()
 
     if mqtt:
         def status_loop():
