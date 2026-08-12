@@ -554,6 +554,11 @@ def radar_thread(state, cfg):
     import serial as pyserial
     port = cfg.get("radar_port", "/dev/ttyAMA0")
     baud = int(cfg.get("radar_baud", "256000"))
+    # Occupancy derivation: entry/exit events with a 2 s debounce (the
+    # tracker briefly drops targets; raw count flaps). This is the seed of
+    # the disaster-mode "occupants: N" situation report (!SR).
+    occ = {"count": 0, "since": None, "entries": 0, "exits": 0}
+    pend_n, pend_ts = 0, 0.0
     while True:
         try:
             s = pyserial.Serial(port, baud, timeout=0.5)
@@ -587,7 +592,25 @@ def radar_thread(state, cfg):
                             continue
                         targets.append({"x_mm": x, "y_mm": y,
                                         "v_cms": sp, "res_mm": res})
-                    state.radar = {"targets": targets, "ts": time.time()}
+                    now = time.time()
+                    n = len(targets)
+                    if n != occ["count"]:
+                        if n != pend_n:
+                            pend_n, pend_ts = n, now
+                        elif now - pend_ts >= 2.0:
+                            if n > occ["count"]:
+                                occ["entries"] += n - occ["count"]
+                            else:
+                                occ["exits"] += occ["count"] - n
+                            occ["count"] = n
+                            occ["since"] = now
+                            print(f"radar: occupancy {n} "
+                                  f"(in {occ['entries']}/out {occ['exits']})",
+                                  flush=True)
+                    else:
+                        pend_n = n
+                    state.radar = {"targets": targets, "ts": now,
+                                   "occ": dict(occ)}
         except Exception as e:
             print(f"radar: {e} — reopening in 10 s", flush=True)
             time.sleep(10)
@@ -951,11 +974,20 @@ const rd=d.radar;
 if(rd&&rd.targets){
 rd.targets.forEach((t,i)=>{
 const px=RCX+t.x_mm*RSX,py=t.y_mm*RSY;
-rx2.fillStyle='#f85149';rx2.beginPath();rx2.arc(px,py,5,0,7);rx2.fill();
+const col=t.v_cms<0?'#f85149':t.v_cms>0?'#58a6ff':'#8b949e'; // 접근/이탈/정지
+if(t.v_cms!==0){ // 속도 꼬리: 접근=레이더 쪽(위), 이탈=아래, 길이∝속도
+const len=Math.min(Math.abs(t.v_cms),120)*0.35;
+rx2.strokeStyle=col;rx2.lineWidth=2;rx2.beginPath();rx2.moveTo(px,py);
+rx2.lineTo(px,py+(t.v_cms>0?len:-len));rx2.stroke();rx2.lineWidth=1;}
+rx2.fillStyle=col;rx2.beginPath();rx2.arc(px,py,5,0,7);rx2.fill();
 rx2.fillStyle='#e6edf3';rx2.fillText(String(i+1),px+7,py+3);
-rt.innerHTML+=`<tr><td>${i+1}</td><td>${(t.x_mm/1000).toFixed(2)} m</td><td>${(t.y_mm/1000).toFixed(2)} m</td><td>${t.v_cms} cm/s</td></tr>`;});
+const dir=t.v_cms<0?'↑ 접근':t.v_cms>0?'↓ 이탈':'· 정지';
+rt.innerHTML+=`<tr><td>${i+1}</td><td>${(t.x_mm/1000).toFixed(2)} m</td><td>${(t.y_mm/1000).toFixed(2)} m</td><td>${dir} ${Math.abs(t.v_cms)} cm/s</td></tr>`;});
 if(!rd.targets.length)rt.innerHTML+='<tr><td colspan=4 style="color:var(--dim)">감지된 타깃 없음</td></tr>';
-document.getElementById('radarmeta').textContent=`타깃 ${rd.targets.length}명 · ${age(rd.ts)}`;
+const oc=rd.occ||{};
+const dwell=oc.count&&oc.since?age(oc.since).replace(" 전",""):null;
+document.getElementById('radarmeta').textContent=
+`재실 ${oc.count??rd.targets.length}명${dwell?` (${dwell}째)`:''} · 입장 ${oc.entries??0} · 퇴장 ${oc.exits??0} · ${age(rd.ts)}`;
 }
 const rp=d.repeat||{};
 document.getElementById('repstat').textContent=rp.enabled?
