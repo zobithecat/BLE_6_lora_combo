@@ -19,6 +19,7 @@ import configparser
 import io
 import json
 import os
+import queue
 import re
 import socket
 import sys
@@ -166,6 +167,7 @@ class State:
         self.repeat = {"text": None, "interval_s": 0, "enabled": False,
                        "sent": 0, "last_ts": None}
         self.radar = None         # {"targets":[{x_mm,y_mm,v_cms,res_mm}],"ts"}
+        self.radar_subs = []      # SSE subscriber queues (radar_thread pushes)
         self.lora_messages = []        # ring of {"dir","text","rssi","snr","ts"}
         self.mesh_messages = []        # ring of {"dir","text","from","addr","rssi","ts"}
         self.counters = {}
@@ -550,6 +552,38 @@ def _ld2450_val(lo, hi):
     return v - 0x8000 if v >= 0x8000 else -v
 
 
+class _KF1D:
+    """Constant-velocity Kalman filter for one axis (state: [pos mm, vel
+    mm/s], measuring pos). Two of these per target slot give smoothed 2-D
+    tracks plus a full velocity VECTOR — the LD2450 itself only reports the
+    radial component."""
+
+    def __init__(self, pos, r=2500.0, q=5e4):
+        self.x = [float(pos), 0.0]
+        self.P = [[1e4, 0.0], [0.0, 1e6]]
+        self.r = r      # measurement variance, mm^2 (~50 mm std jitter)
+        self.q = q      # process (accel) noise spectral density
+
+    def step(self, z, dt):
+        x, v = self.x
+        x += v * dt
+        P = self.P
+        p00 = P[0][0] + dt * (P[1][0] + P[0][1]) + dt * dt * P[1][1] \
+            + self.q * dt ** 3 / 3
+        p01 = P[0][1] + dt * P[1][1] + self.q * dt * dt / 2
+        p10 = P[1][0] + dt * P[1][1] + self.q * dt * dt / 2
+        p11 = P[1][1] + self.q * dt
+        s = p00 + self.r
+        k0, k1 = p00 / s, p10 / s
+        innov = z - x
+        x += k0 * innov
+        v += k1 * innov
+        self.x = [x, v]
+        self.P = [[(1 - k0) * p00, (1 - k0) * p01],
+                  [p10 - k1 * p00, p11 - k1 * p01]]
+        return x, v
+
+
 def radar_thread(state, cfg):
     import serial as pyserial
     port = cfg.get("radar_port", "/dev/ttyAMA0")
@@ -559,6 +593,7 @@ def radar_thread(state, cfg):
     # the disaster-mode "occupants: N" situation report (!SR).
     occ = {"count": 0, "since": None, "entries": 0, "exits": 0}
     pend_n, pend_ts = 0, 0.0
+    kf = {}   # slot -> {"x": _KF1D, "y": _KF1D, "ts": last update}
     while True:
         try:
             s = pyserial.Serial(port, baud, timeout=0.5)
@@ -581,6 +616,7 @@ def radar_thread(state, cfg):
                     buf = buf[i + 30:]
                     if frame[28:30] != b"\x55\xcc":
                         continue
+                    now = time.time()
                     targets = []
                     for t in range(3):
                         b8 = frame[4 + t * 8:12 + t * 8]
@@ -590,9 +626,25 @@ def radar_thread(state, cfg):
                         res = b8[6] | b8[7] << 8
                         if x == 0 and y == 0 and sp == 0:
                             continue
-                        targets.append({"x_mm": x, "y_mm": y,
-                                        "v_cms": sp, "res_mm": res})
-                    now = time.time()
+                        # 2-D Kalman per slot (the LD2450's internal tracker
+                        # keeps slot indices stable). Reset a track after a
+                        # 0.5 s gap.
+                        k = kf.get(t)
+                        if k is None or now - k["ts"] > 0.5:
+                            k = {"x": _KF1D(x), "y": _KF1D(y), "ts": now}
+                            kf[t] = k
+                        dt = max(1e-3, min(0.5, now - k["ts"]))
+                        fx, fvx = k["x"].step(x, dt)
+                        fy, fvy = k["y"].step(y, dt)
+                        k["ts"] = now
+                        targets.append({"slot": t, "x_mm": x, "y_mm": y,
+                                        "v_cms": sp, "res_mm": res,
+                                        "fx_mm": round(fx), "fy_mm": round(fy),
+                                        "fvx_mms": round(fvx),
+                                        "fvy_mms": round(fvy)})
+                    for slot in [s_ for s_, k_ in kf.items()
+                                 if now - k_["ts"] > 2.0]:
+                        del kf[slot]
                     n = len(targets)
                     if n != occ["count"]:
                         if n != pend_n:
@@ -611,6 +663,11 @@ def radar_thread(state, cfg):
                         pend_n = n
                     state.radar = {"targets": targets, "ts": now,
                                    "occ": dict(occ)}
+                    for q_ in list(state.radar_subs):
+                        try:
+                            q_.put_nowait(state.radar)
+                        except queue.Full:
+                            pass  # slow client: drop frames, never block
         except Exception as e:
             print(f"radar: {e} — reopening in 10 s", flush=True)
             time.sleep(10)
@@ -929,6 +986,46 @@ return `<div style="align-self:${tx?'flex-end':'flex-start'};max-width:80%;`+
 `<span style="color:var(--dim);font-size:10px;margin-left:8px">${meta} · ${age(m.ts)}</span></div>`;
 }).join('');
 if(stick)el.scrollTop=el.scrollHeight;}
+function drawRadarCard(rd){
+const rc=document.getElementById('radarcv'),g=rc.getContext('2d');
+g.clearRect(0,0,rc.width,rc.height);
+g.strokeStyle='#30363d';g.fillStyle='#8b949e';g.font='9px sans-serif';g.lineWidth=1;
+const CX=rc.width/2,H=rc.height,SX=rc.width/8000,SY=H/6000;
+for(let r=1;r<=6;r++){g.beginPath();g.arc(CX,0,r*1000*SY,0,Math.PI);g.stroke();
+g.fillText(r+'m',CX+3,r*1000*SY-3);}
+g.beginPath();g.moveTo(CX,0);g.lineTo(CX,H);g.stroke();
+const rt=document.getElementById('radartab');rt.innerHTML='<tr><th>#</th><th>x</th><th>y</th><th>속도</th></tr>';
+if(!rd)return;
+rd.targets.forEach((t,i)=>{
+const hasF=t.fx_mm!==undefined;
+const px=CX+(hasF?t.fx_mm:t.x_mm)*SX,py=(hasF?t.fy_mm:t.y_mm)*SY;
+const col=t.v_cms<0?'#f85149':t.v_cms>0?'#58a6ff':'#8b949e';
+if(hasF){ // raw 측정치는 흐린 점, 칼만 궤적이 본체
+g.fillStyle='rgba(139,148,158,.35)';g.beginPath();
+g.arc(CX+t.x_mm*SX,t.y_mm*SY,2.5,0,7);g.fill();
+const vx=t.fvx_mms*SX*.6,vy=t.fvy_mms*SY*.6; // 0.6s 리드 벡터
+if(Math.abs(t.fvx_mms)+Math.abs(t.fvy_mms)>60){
+g.strokeStyle=col;g.lineWidth=2;g.beginPath();g.moveTo(px,py);
+g.lineTo(px+vx,py+vy);g.stroke();g.lineWidth=1;
+g.fillStyle=col;g.beginPath();g.arc(px+vx,py+vy,2,0,7);g.fill();}}
+g.fillStyle=col;g.beginPath();g.arc(px,py,5,0,7);g.fill();
+g.fillStyle='#e6edf3';g.fillText(String(i+1),px+7,py+3);
+const dir=t.v_cms<0?'↑ 접근':t.v_cms>0?'↓ 이탈':'· 정지';
+const vv=hasF?Math.round(Math.hypot(t.fvx_mms,t.fvy_mms)/10):Math.abs(t.v_cms);
+rt.innerHTML+=`<tr><td>${i+1}</td><td>${((hasF?t.fx_mm:t.x_mm)/1000).toFixed(2)} m</td><td>${((hasF?t.fy_mm:t.y_mm)/1000).toFixed(2)} m</td><td>${dir} ${vv} cm/s</td></tr>`;});
+if(!rd.targets.length)rt.innerHTML+='<tr><td colspan=4 style="color:var(--dim)">감지된 타깃 없음</td></tr>';
+const oc=rd.occ||{};
+const dwell=oc.count&&oc.since?age(oc.since).replace(" 전",""):null;
+document.getElementById('radarmeta').textContent=
+`재실 ${oc.count??rd.targets.length}명${dwell?` (${dwell}째)`:''} · 입장 ${oc.entries??0} · 퇴장 ${oc.exits??0}${window.radarLive?' · ⚡ live':' · '+age(rd.ts)}`;
+}
+window.radarLive=false;
+try{
+const es=new EventSource('/radar_stream');
+es.onopen=()=>{window.radarLive=true};
+es.onerror=()=>{window.radarLive=false};
+es.onmessage=e=>{try{drawRadarCard(JSON.parse(e.data))}catch(_){}}
+}catch(_){}
 function draw(){const c=document.getElementById('spark'),x=c.getContext('2d');
 x.clearRect(0,0,c.width,c.height);if(hist.length<2)return;
 const min=Math.min(...hist),max=Math.max(...hist),pad=(max-min)||1;
@@ -962,33 +1059,7 @@ document.getElementById('baro_hpa').innerHTML=d.baro.hpa.toFixed(1)+'<small> hPa
 document.getElementById('baro_detail').textContent=
 `고도(해면기준) ${d.baro.alt_m.toFixed(1)} m · ${d.baro.temp_c.toFixed(1)} °C · ${age(d.baro.ts)}`;
 }
-const rc=document.getElementById('radarcv'),rx2=rc.getContext('2d');
-rx2.clearRect(0,0,rc.width,rc.height);
-rx2.strokeStyle='#30363d';rx2.fillStyle='#8b949e';rx2.font='9px sans-serif';
-const RCX=rc.width/2,RH=rc.height,RSX=rc.width/8000,RSY=RH/6000;
-for(let r=1;r<=6;r++){rx2.beginPath();rx2.arc(RCX,0,r*1000*RSY,0,Math.PI);rx2.stroke();
-rx2.fillText(r+'m',RCX+3,r*1000*RSY-3);}
-rx2.beginPath();rx2.moveTo(RCX,0);rx2.lineTo(RCX,RH);rx2.stroke();
-const rt=document.getElementById('radartab');rt.innerHTML='<tr><th>#</th><th>x</th><th>y</th><th>속도</th></tr>';
-const rd=d.radar;
-if(rd&&rd.targets){
-rd.targets.forEach((t,i)=>{
-const px=RCX+t.x_mm*RSX,py=t.y_mm*RSY;
-const col=t.v_cms<0?'#f85149':t.v_cms>0?'#58a6ff':'#8b949e'; // 접근/이탈/정지
-if(t.v_cms!==0){ // 속도 꼬리: 접근=레이더 쪽(위), 이탈=아래, 길이∝속도
-const len=Math.min(Math.abs(t.v_cms),120)*0.35;
-rx2.strokeStyle=col;rx2.lineWidth=2;rx2.beginPath();rx2.moveTo(px,py);
-rx2.lineTo(px,py+(t.v_cms>0?len:-len));rx2.stroke();rx2.lineWidth=1;}
-rx2.fillStyle=col;rx2.beginPath();rx2.arc(px,py,5,0,7);rx2.fill();
-rx2.fillStyle='#e6edf3';rx2.fillText(String(i+1),px+7,py+3);
-const dir=t.v_cms<0?'↑ 접근':t.v_cms>0?'↓ 이탈':'· 정지';
-rt.innerHTML+=`<tr><td>${i+1}</td><td>${(t.x_mm/1000).toFixed(2)} m</td><td>${(t.y_mm/1000).toFixed(2)} m</td><td>${dir} ${Math.abs(t.v_cms)} cm/s</td></tr>`;});
-if(!rd.targets.length)rt.innerHTML+='<tr><td colspan=4 style="color:var(--dim)">감지된 타깃 없음</td></tr>';
-const oc=rd.occ||{};
-const dwell=oc.count&&oc.since?age(oc.since).replace(" 전",""):null;
-document.getElementById('radarmeta').textContent=
-`재실 ${oc.count??rd.targets.length}명${dwell?` (${dwell}째)`:''} · 입장 ${oc.entries??0} · 퇴장 ${oc.exits??0} · ${age(rd.ts)}`;
-}
+if(!window.radarLive)drawRadarCard(d.radar);
 const rp=d.repeat||{};
 document.getElementById('repstat').textContent=rp.enabled?
 `켜짐 — "${rp.text.length>24?rp.text.slice(0,24)+'…':rp.text}" · ${rp.interval_s}s 간격 · ${rp.sent}회 송신${rp.last_ts?' · 마지막 '+age(rp.last_ts):''}`:'꺼짐';
@@ -1208,6 +1279,35 @@ def make_handler(state, link, cfg):
             self.wfile.write(body)
 
         def do_GET(self):
+            if self.path == "/radar_stream":
+                # SSE: one event per radar frame (~10 Hz). Slow clients get
+                # frames dropped at the publisher, never buffered lag.
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
+                self.end_headers()
+                q = queue.Queue(maxsize=3)
+                state.radar_subs.append(q)
+                try:
+                    while True:
+                        try:
+                            item = q.get(timeout=15)
+                            self.wfile.write(
+                                b"data: "
+                                + json.dumps(item, ensure_ascii=False).encode()
+                                + b"\n\n")
+                        except queue.Empty:
+                            self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        state.radar_subs.remove(q)
+                    except ValueError:
+                        pass
+                return
             if self.path == "/status":
                 self._json(200, state.snapshot())
             elif self.path in ("/", "/index.html"):
