@@ -244,7 +244,7 @@ class State:
                 # the anchor's own confirmation that a SYS command took effect
                 self.lora_messages.append({
                     "dir": "sys",
-                    "text": f"⚙️ 앵커 적용됨 — 연결 {ev['connected_s']}s / "
+                    "text": f"[SYS] 앵커 적용됨 - 연결 {ev['connected_s']}s / "
                             f"메시 갭 {ev['gap_s']}s",
                     "rssi": None, "snr": None, "ts": now})
                 del self.lora_messages[:-50]
@@ -808,7 +808,16 @@ ASCII_FOLD = {
 def ascii_fold(text):
     for k, v in ASCII_FOLD.items():
         text = text.replace(k, v)
-    return text
+    return _EMOJI_RE.sub("", text).strip()
+
+
+# Emoji and pictographs: no endpoint font carries them, so they land as tofu
+# on the T-Deck and pager exactly like U+2026 did — and they cost 4 bytes of
+# a 60 B line each. Anything heading for the air gets them removed; the
+# dashboard's own chrome is unaffected (it renders in a browser).
+_EMOJI_RE = re.compile(
+    "[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF"
+    "\U00002190-\U000021FF\U00002B00-\U00002BFF️‍]")
 
 
 def gopher_fetch(host, port, selector):
@@ -1194,7 +1203,7 @@ const als=d.alerts||[];
 if(!als.length)at.innerHTML+='<tr><td colspan=6 style="color:var(--dim)">발령된 경보 없음</td></tr>';
 const cancelled=new Set(als.filter(a=>a.mtype==='C').map(a=>a.ref));
 for(const a of als){
-const kind=a.mtype==='C'?'취소':a.mtype==='U'?'갱신':a.mtype==='T'?'🏳️ 훈련':'🚨 경보';
+const kind=a.mtype==='C'?'취소':a.mtype==='U'?'갱신':a.mtype==='T'?'훈련':'경보';
 const dead=a.ts+a.exp_min*60<Date.now()/1e3;
 const note=cancelled.has(a.id)?' <span style="color:var(--dim)">(해제됨)</span>'
 :dead?' <span style="color:var(--dim)">(만료)</span>':'';
@@ -1352,7 +1361,7 @@ def alert_broadcast(state, link, mtype, sev, area, exp, ref, text):
                             "area": area, "exp_min": exp, "ref": ref,
                             "text": text, "ts": time.time()})
     del state.alerts[8:]
-    state.add_message("sys", f"🚨 경보 방송 #{alert_id} (sev {sev}) — {text}")
+    state.add_message("sys", f"[경보] #{alert_id} sev {sev} - {text}")
     print(f"alert: {line!r} x3", flush=True)
     return {"ok": True, "alert_id": alert_id, "line": line}
 
@@ -1381,7 +1390,7 @@ def gopher_broadcast(state, link, cfg, force=False, req_ttl=None):
                  for t, s in gopher_menu_items(raw)]
         state.gopher.update(rev=rev, count=len(lines) - 1, ts=time.time(),
                             items=items, seq=b36(seq))
-        state.add_message("sys", f"📰 뉴스 방송 — rev {rev}, 헤드라인 {len(lines)-1}건")
+        state.add_message("sys", f"[뉴스] rev {rev}, 헤드라인 {len(lines)-1}건")
 
         # Transitional fallback, default OFF: the endpoints speak protocol
         # v1.3 (L1 '!' lines) since 2026-08-11, so they consume !GA/!GH
@@ -1400,7 +1409,7 @@ def gopher_broadcast(state, link, cfg, force=False, req_ttl=None):
         return {"ok": True, "rev": rev, "headlines": len(lines) - 1}
     except Exception as e:
         print(f"gopher_update: failed: {e}", flush=True)
-        state.add_message("sys", f"📰 뉴스 방송 실패: {e}")
+        state.add_message("sys", f"[뉴스] 방송 실패: {e}")
         return {"ok": False, "error": str(e)}
     finally:
         state.gopher["busy"] = False
@@ -1479,7 +1488,7 @@ def gopher_repair(state, link, art_id, bitmap_b36, req_ttl=None):
         return
     print(f"gn: repairing #{art_id} — {len(missing)}/{len(frames)} chunks",
           flush=True)
-    state.add_message("sys", f"🩹 기사 복구 — #{art_id}, {len(missing)}청크 재송신")
+    state.add_message("sys", f"[복구] #{art_id}, {len(missing)}청크 재송신")
     with state.gopher_lock:
         state.gopher["busy"] = True
         try:
@@ -1525,12 +1534,12 @@ def gopher_article_broadcast(state, link, cfg, art_id, req_ttl=None):
                 del state.gd_last[stale]
             print(f"gq: streaming #{art_id} ({selector}) — {len(frames)} chunks "
                   f"crc {crc}", flush=True)
-            state.add_message("sys", f"📄 기사 방송 — #{art_id}, {len(frames)}청크")
+            state.add_message("sys", f"[기사] #{art_id}, {len(frames)}청크")
             send_l1_stream(state, link, [header] + frames, f"gd:{art_id}",
                            ttl=reply_ttl(req_ttl))
         except Exception as e:
             print(f"gq: failed for {art_id}: {e}", flush=True)
-            state.add_message("sys", f"📄 기사 방송 실패 (#{art_id}): {e}")
+            state.add_message("sys", f"[기사] 방송 실패 (#{art_id}): {e}")
         finally:
             state.gopher["busy"] = False
             state.gq_serving.discard(art_id)
@@ -1648,7 +1657,7 @@ def make_handler(state, link, cfg):
                     req = json.loads(self.rfile.read(n)) if n else {}
                     if req.get("enabled") is False:
                         state.repeat.update(enabled=False)
-                        state.add_message("sys", "🔁 반복 송신 중지")
+                        state.add_message("sys", "[반복] 송신 중지")
                         return self._json(200, {"ok": True, "enabled": False})
                     text = str(req.get("text", "")).strip()
                     if not text:
@@ -1661,7 +1670,7 @@ def make_handler(state, link, cfg):
                     state.repeat.update(text=text, interval_s=interval,
                                         enabled=True, sent=0, last_ts=None)
                     state.add_message("sys",
-                                      f"🔁 반복 송신 시작 — {interval}s 간격")
+                                      f"[반복] 송신 시작 - {interval}s 간격")
                     return self._json(200, {"ok": True, "interval_s": interval})
                 except Exception as e:
                     return self._json(500, {"error": str(e)})
