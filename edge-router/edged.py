@@ -1282,6 +1282,10 @@ def send_l1_stream(state, link, lines, label="", ttl=None):
     """Send a multi-packet L1 stream with airtime-honest pacing (v1.8 §8),
     yielding the channel to !AL whenever an alert preempts (the stream pauses
     and resumes; receivers close the resulting gap with !GN, no restart)."""
+    air = sum(3.0 * toa_ms(len(l.encode()) + ENVELOPE_BYTES) for l in lines)
+    print(f"tx: {label or 'stream'} — {len(lines)} frames at ttl "
+          f"{ttl if ttl is not None else RELAY_TTL_MESH} "
+          f"(~{air / 1000:.1f} s of channel at ttl 3)", flush=True)
     for i, line in enumerate(lines):
         state.alert_idle.wait()          # !AL takes the head of every queue
         send_l1_line(link, line, ttl)
