@@ -962,6 +962,10 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
    <button type=button id=repstop style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 14px;cursor:pointer">중지</button>
   </form></div>
  <div class=card style="grid-column:1/-1"><h2>🚨 재난 경보 (!AL 방송)</h2>
+  <div id=alpresets style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"></div>
+  <label class=sub style="display:block;margin-bottom:8px">
+   <input type=checkbox id=aldrill checked> <b>훈련 모드</b> — 지시문 앞에 [훈련]을 붙여 실제 상황과 구분
+  </label>
   <form id=alform style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
    <input id=altext placeholder="지시문 (예: 3층화재 서쪽계단 대피)" autocomplete=off
     style="flex:1;min-width:150px;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 10px;font:inherit">
@@ -973,7 +977,7 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
     style="width:60px;margin-left:4px;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px;font:inherit"></label>
    <button style="background:var(--bad);border:0;border-radius:8px;color:#fff;font-weight:700;padding:6px 16px;cursor:pointer">경보 발령 (3회 방송)</button>
   </form>
-  <table id=altab style="margin-top:10px"><tr><th>#</th><th>구분</th><th>sev</th><th>지시</th><th>발령</th></tr></table></div>
+  <table id=altab style="margin-top:10px"><tr><th>#</th><th>구분</th><th>sev</th><th>지시</th><th>발령</th><th></th></tr></table></div>
  <div class=card style="grid-column:1/-1"><h2>📰 뉴스 (Gopher → LoRa 방송)</h2>
   <div class=sub id=newsmeta>아직 방송 없음</div>
   <ol id=newslist style="margin:8px 0 0 20px;font-size:13px;line-height:1.9"></ol></div>
@@ -1185,13 +1189,22 @@ if(!fans.length)ft.innerHTML+='<tr><td colspan=4 style="color:var(--dim)">응답
 for(const[id,f]of fans)
 ft.innerHTML+=`<tr><td>${esc(id)}</td><td>${f.duty}%</td><td>${f.rpm}</td><td>${age(f.ts)}</td></tr>`;
 const at=document.getElementById('altab');
-at.innerHTML='<tr><th>#</th><th>구분</th><th>sev</th><th>지시</th><th>발령</th></tr>';
+at.innerHTML='<tr><th>#</th><th>구분</th><th>sev</th><th>지시</th><th>발령</th><th></th></tr>';
 const als=d.alerts||[];
-if(!als.length)at.innerHTML+='<tr><td colspan=5 style="color:var(--dim)">발령된 경보 없음</td></tr>';
+if(!als.length)at.innerHTML+='<tr><td colspan=6 style="color:var(--dim)">발령된 경보 없음</td></tr>';
+const cancelled=new Set(als.filter(a=>a.mtype==='C').map(a=>a.ref));
 for(const a of als){
 const kind=a.mtype==='C'?'취소':a.mtype==='U'?'갱신':'경보';
-const exp=a.ts+a.exp_min*60<Date.now()/1e3?' <span style="color:var(--dim)">(만료)</span>':'';
-at.innerHTML+=`<tr><td>${a.id}</td><td>${kind}</td><td>${a.sev}</td><td>${esc(a.text)}${exp}</td><td>${age(a.ts)}</td></tr>`;}
+const dead=a.ts+a.exp_min*60<Date.now()/1e3;
+const note=cancelled.has(a.id)?' <span style="color:var(--dim)">(해제됨)</span>'
+:dead?' <span style="color:var(--dim)">(만료)</span>':'';
+const act=(a.mtype!=='C'&&!cancelled.has(a.id)&&!dead)
+?`<button data-cancel="${a.id}" style="background:var(--card);border:1px solid var(--line);border-radius:6px;color:var(--fg);padding:2px 8px;font-size:11px;cursor:pointer">해제</button>`:'';
+at.innerHTML+=`<tr><td>${a.id}</td><td>${kind}</td><td>${a.sev}</td><td>${esc(a.text)}${note}</td><td>${age(a.ts)}</td><td>${act}</td></tr>`;}
+at.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=()=>{
+const id=b.getAttribute('data-cancel');
+if(confirm(`경보 #${id}를 해제(취소) 방송합니다. 진행할까요?`))
+alPost({mtype:'C',ref:id,sev:0,text:'상황 해제'});});
 const g=d.gopher||{};
 if(g.rev){
 document.getElementById('newsmeta').textContent=
@@ -1241,17 +1254,42 @@ const t=document.getElementById('reptext').value.trim();
 if(!t)return;
 repPost({text:t,interval_s:parseInt(document.getElementById('repint').value,10)||60});});
 document.getElementById('repstop').addEventListener('click',()=>repPost({enabled:false}));
+// 훈련 시나리오 프리셋: 한 번 누르면 폼이 채워지고, 발령은 여전히 명시적으로.
+const AL_PRESETS=[
+{k:'🔥 화재',t:'3층화재 서쪽계단 대피',sev:8,area:'3',exp:30},
+{k:'🏚️ 지진',t:'지진 발생 책상밑 대피',sev:9,area:'0',exp:15},
+{k:'🌊 침수',t:'지하 침수 상층으로 이동',sev:7,area:'B1',exp:60},
+{k:'🧪 가스',t:'가스누출 창문열고 대피',sev:8,area:'0',exp:30},
+{k:'📢 대피완료',t:'대피 완료 현장 대기',sev:3,area:'0',exp:60}];
+const alp=document.getElementById('alpresets');
+AL_PRESETS.forEach(p=>{
+const b=document.createElement('button');
+b.type='button';b.textContent=p.k;
+b.style.cssText='background:var(--card);border:1px solid var(--line);border-radius:99px;color:var(--fg);padding:5px 12px;font:inherit;font-size:12px;cursor:pointer';
+b.onclick=()=>{document.getElementById('altext').value=p.t;
+document.getElementById('alsev').value=p.sev;
+document.getElementById('alarea').value=p.area;
+document.getElementById('alexp').value=p.exp;
+document.getElementById('altext').focus()};
+alp.appendChild(b)});
+async function alPost(body){
+try{const r=await fetch('/alert',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify(body)});
+const j=await r.json();
+if(!j.ok)alert('경보 실패: '+(j.error||'?'));
+tick();return j}catch(e){alert('경보 실패: '+e)}}
 document.getElementById('alform').addEventListener('submit',async ev=>{
 ev.preventDefault();
-const t=document.getElementById('altext').value.trim();
-if(!t||!confirm('경보를 3회 방송합니다. 진행할까요?\\n\\n"'+t+'"'))return;
-try{const r=await fetch('/alert',{method:'POST',headers:{'Content-Type':'application/json'},
-body:JSON.stringify({text:t,sev:parseInt(document.getElementById('alsev').value,10),
+let t=document.getElementById('altext').value.trim();
+if(!t)return;
+const drill=document.getElementById('aldrill').checked;
+if(drill&&!t.startsWith('[훈련]'))t='[훈련] '+t;
+const sev=parseInt(document.getElementById('alsev').value,10);
+if(!confirm((drill?'훈련 경보':'⚠️ 실제 경보')+'를 3회 방송합니다.\\n\\n"'+t+'"\\n심각도 '+sev+' · 진행할까요?'))return;
+const j=await alPost({text:t,sev:sev,
 area:document.getElementById('alarea').value.trim()||'0',
-exp_min:parseInt(document.getElementById('alexp').value,10)||60})});
-const j=await r.json();
-if(!j.ok)alert('경보 실패: '+(j.error||'?'));else document.getElementById('altext').value='';
-tick()}catch(e){alert('경보 실패: '+e)}});
+exp_min:parseInt(document.getElementById('alexp').value,10)||60});
+if(j&&j.ok)document.getElementById('altext').value='';});
 tick();setInterval(tick,2000);
 </script></body></html>"""
 
