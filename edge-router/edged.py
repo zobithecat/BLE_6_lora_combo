@@ -38,8 +38,11 @@ PATTERNS = [
      re.compile(r"I: distance: ifft ([\d.]+) m, phase_slope ([\d.]+) m, rtt ([\d.]+) m"),
      lambda m: {"ifft": float(m[1]), "phase_slope": float(m[2]), "rtt": float(m[3])}),
     ("lora_message",
-     re.compile(r"I: message \[(-?\d+) dBm / (-?\d+) dB\]: (.*)"),
-     lambda m: {"rssi": int(m[1]), "snr": int(m[2]), "text": m[3].strip()}),
+     # ttl is optional: firmware before 2026-08-14 omits it, and the reply
+     # sizing falls back to mesh-wide when it is absent.
+     re.compile(r"I: message \[(-?\d+) dBm / (-?\d+) dB(?: / ttl (\d+))?\]: (.*)"),
+     lambda m: {"rssi": int(m[1]), "snr": int(m[2]),
+                "ttl": int(m[3]) if m[3] else None, "text": m[4].strip()}),
     ("lora_neighbour",
      re.compile(r'I: new neighbour "(.+?)"(?: \(reported rssi (-?\d+) dBm\))?'),
      lambda m: {"id": m[1], "rssi": int(m[2]) if m[2] else None}),
@@ -1253,19 +1256,35 @@ tick();setInterval(tick,2000);
 </script></body></html>"""
 
 
-def send_l1_line(link, line):
+RELAY_TTL_MESH = 3
+
+
+def reply_ttl(arrived_ttl):
+    """Hop-adaptive reply ttl (v1.8 §8): hops = MESH - ttl_arrived, reply =
+    hops + 1. A directly reachable requester is served at ttl=1, a third of
+    the airtime; a 2-hop requester still gets 3. Unknown arrival ttl (older
+    firmware that does not log it) falls back to mesh-wide."""
+    if not arrived_ttl:
+        return RELAY_TTL_MESH
+    hops = RELAY_TTL_MESH - int(arrived_ttl)
+    return max(1, min(RELAY_TTL_MESH, hops + 1))
+
+
+def send_l1_line(link, line, ttl=None):
     """One L1 system line as a single unframed LoRa packet."""
-    link.slow_send("pager sysb64 "
-                   + base64.b64encode(line.encode("utf-8")).decode())
+    cmd = "pager sysb64 " + base64.b64encode(line.encode("utf-8")).decode()
+    if ttl is not None:
+        cmd += f" {int(ttl)}"
+    link.slow_send(cmd)
 
 
-def send_l1_stream(state, link, lines, label=""):
+def send_l1_stream(state, link, lines, label="", ttl=None):
     """Send a multi-packet L1 stream with airtime-honest pacing (v1.8 §8),
     yielding the channel to !AL whenever an alert preempts (the stream pauses
     and resumes; receivers close the resulting gap with !GN, no restart)."""
     for i, line in enumerate(lines):
         state.alert_idle.wait()          # !AL takes the head of every queue
-        send_l1_line(link, line)
+        send_l1_line(link, line, ttl)
         if i < len(lines) - 1:
             time.sleep(frame_gap_s(line))
 
@@ -1281,7 +1300,9 @@ def alert_broadcast(state, link, mtype, sev, area, exp, ref, text):
     state.alert_idle.clear()             # pause any running !GD/menu stream
     try:
         for r in range(3):               # 3x repeat, fresh pktid each
-            send_l1_line(link, line)
+            # Always mesh-wide: an alert is unsolicited, so there is no
+            # requester to derive hops from — everyone must hear it.
+            send_l1_line(link, line, RELAY_TTL_MESH)
             if r < 2:
                 time.sleep(frame_gap_s(line))
     finally:
@@ -1295,7 +1316,7 @@ def alert_broadcast(state, link, mtype, sev, area, exp, ref, text):
     return {"ok": True, "alert_id": alert_id, "line": line}
 
 
-def gopher_broadcast(state, link, cfg, force=False):
+def gopher_broadcast(state, link, cfg, force=False, req_ttl=None):
     """Fetch the news menu and broadcast GA/GH over LoRa. Runs on its own
     thread; one broadcast at a time, deduped by revision."""
     if not state.gopher_lock.acquire(blocking=False):
@@ -1314,7 +1335,7 @@ def gopher_broadcast(state, link, cfg, force=False):
         print(f"gopher_update: broadcasting rev {rev} seq {b36(seq)} "
               f"({len(lines)-1} headlines, force={force}, "
               f"prev={state.gopher['rev']})", flush=True)
-        send_l1_stream(state, link, lines, "menu")
+        send_l1_stream(state, link, lines, "menu", ttl=reply_ttl(req_ttl))
         items = [{"id": b36(zlib.crc32(s.encode()), 6), "title": t, "selector": s}
                  for t, s in gopher_menu_items(raw)]
         state.gopher.update(rev=rev, count=len(lines) - 1, ts=time.time(),
@@ -1374,7 +1395,7 @@ def repeat_thread(state, link):
                   flush=True)
 
 
-def gopher_menu_reply(state, link, cfg, have_rev):
+def gopher_menu_reply(state, link, cfg, have_rev, req_ttl=None):
     """Answer !GL (v1.6): endpoint asks for the menu, stating the rev it
     holds ('-' = none). Same rev -> a lone !GA confirms it's current; stale
     or none -> full !GA+!GH rebroadcast (fresh fetch, may even pick up a
@@ -1387,15 +1408,15 @@ def gopher_menu_reply(state, link, cfg, have_rev):
                 "\n".join(it["selector"] for it in items).encode()), 6)
             line = (f"!GA\t{cur}\t{b36(len(items))}\t{digest}"
                     f"\t{state.gopher.get('seq') or b36(state.seq_ctr.n)}")
-            send_l1_line(link, line)
+            send_l1_line(link, line, reply_ttl(req_ttl))
         print(f"gl: have_rev {have_rev} is current — GA only", flush=True)
     else:
         print(f"gl: have={have_rev} cur={cur} — full menu rebroadcast",
               flush=True)
-        gopher_broadcast(state, link, cfg, force=True)
+        gopher_broadcast(state, link, cfg, force=True, req_ttl=req_ttl)
 
 
-def gopher_repair(state, link, art_id, bitmap_b36):
+def gopher_repair(state, link, art_id, bitmap_b36, req_ttl=None):
     """!GN (v1.8): the receiver sends the bit set of chunks it HAS (LSB =
     chunk 0); re-send only the clear bits. Ends the old 'one lost chunk ->
     full re-request' loop."""
@@ -1419,12 +1440,12 @@ def gopher_repair(state, link, art_id, bitmap_b36):
     with state.gopher_lock:
         state.gopher["busy"] = True
         try:
-            send_l1_stream(state, link, missing, f"gn:{art_id}")
+            send_l1_stream(state, link, missing, f"gn:{art_id}", ttl=reply_ttl(req_ttl))
         finally:
             state.gopher["busy"] = False
 
 
-def gopher_article_broadcast(state, link, cfg, art_id):
+def gopher_article_broadcast(state, link, cfg, art_id, req_ttl=None):
     """Answer !GQ: map art_id back to its selector, fetch the type-0 body,
     stream it as !GD chunks (PROTOCOL.md v1.5). Serialized with the headline
     broadcast via gopher_lock; repeats while a stream for the same art_id is
@@ -1462,7 +1483,8 @@ def gopher_article_broadcast(state, link, cfg, art_id):
             print(f"gq: streaming #{art_id} ({selector}) — {len(frames)} chunks "
                   f"crc {crc}", flush=True)
             state.add_message("sys", f"📄 기사 방송 — #{art_id}, {len(frames)}청크")
-            send_l1_stream(state, link, [header] + frames, f"gd:{art_id}")
+            send_l1_stream(state, link, [header] + frames, f"gd:{art_id}",
+                           ttl=reply_ttl(req_ttl))
         except Exception as e:
             print(f"gq: failed for {art_id}: {e}", flush=True)
             state.add_message("sys", f"📄 기사 방송 실패 (#{art_id}): {e}")
@@ -1733,14 +1755,16 @@ def main():
             if art_id and art_id not in state.gq_serving:
                 state.gq_serving.add(art_id)
                 threading.Thread(target=gopher_article_broadcast,
-                                 args=(state, link, cfg, art_id),
+                                 args=(state, link, cfg, art_id,
+                                       ev.get("ttl")),
                                  daemon=True).start()
         # !GN (v1.8): selective chunk repair for the last streamed article.
         if ev["type"] == "lora_message" and ev["text"].startswith("!GN\t"):
             p = ev["text"].split("\t")
             if len(p) >= 3:
                 threading.Thread(target=gopher_repair,
-                                 args=(state, link, p[1].strip(), p[2].strip()),
+                                 args=(state, link, p[1].strip(),
+                                       p[2].strip(), ev.get("ttl")),
                                  daemon=True).start()
         # !GL (v1.6): menu pull. The reply is a broadcast, so one answer
         # serves everyone — coalesce for 30 s to survive simultaneous
@@ -1753,7 +1777,7 @@ def main():
             else:
                 state.gl_ts = time.time()
                 threading.Thread(target=gopher_menu_reply,
-                                 args=(state, link, cfg, have),
+                                 args=(state, link, cfg, have, ev.get("ttl")),
                                  daemon=True).start()
 
     link = SerialLink(port, on_event, state)

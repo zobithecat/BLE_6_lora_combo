@@ -62,6 +62,20 @@ int lora_link_send(const char *text);
  */
 int lora_link_send_line(const char *line);
 
+/* Same, but with an explicit ttl (1..RELAY_TTL_MESH). The edge router sizes
+ * a reply from the requester's distance — hops = RELAY_TTL_MESH −
+ * lora_link_last_ttl(), reply ttl = hops + 1 — so a directly reachable
+ * requester costs the mesh one transmission instead of three
+ * (PROTOCOL.md v1.8 §8, hop-adaptive reply ttl). Returns -EINVAL on a ttl
+ * outside the range.
+ */
+int lora_link_send_line_ttl(const char *line, uint8_t ttl);
+
+/* ttl the most recently accepted packet arrived with — the hop estimate for
+ * sizing replies. 0 until something has been received.
+ */
+uint8_t lora_link_last_ttl(void);
+
 /* True while beacons from at least one peer are arriving. */
 bool lora_link_connected(void);
 

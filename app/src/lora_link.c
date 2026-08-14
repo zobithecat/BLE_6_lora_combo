@@ -120,6 +120,7 @@ static int64_t pong_due_ms;
 static int32_t range_last_seq;
 
 static struct relay_seen relay_seen_state;
+static uint8_t last_rx_ttl;   /* ttl of the most recent accepted packet */
 
 /* Neighbours */
 struct neighbor {
@@ -500,11 +501,24 @@ int lora_link_send(const char *text)
 
 int lora_link_send_line(const char *line)
 {
+	return lora_link_send_line_ttl(line, RELAY_TTL_MESH);
+}
+
+int lora_link_send_line_ttl(const char *line, uint8_t ttl)
+{
 	if (strlen(line) > LORA_MAX_LINE_BYTES || strchr(line, '\n') != NULL) {
 		return -EMSGSIZE;
 	}
+	if (ttl < 1 || ttl > RELAY_TTL_MESH) {
+		return -EINVAL;
+	}
 
-	return emit_line(line, RELAY_TTL_MESH, false);
+	return emit_line(line, ttl, false);
+}
+
+uint8_t lora_link_last_ttl(void)
+{
+	return last_rx_ttl;
 }
 
 /* ── Neighbour table ────────────────────────────────────────────────────── */
@@ -820,6 +834,12 @@ static void rx_dispatch(const char *line)
 	if (relay_seen_check(&relay_seen_state, hdr.src, hdr.pktid)) {
 		return; /* already handled, direct or via a relay */
 	}
+
+	/* Remember the arrival ttl alongside rssi/snr: hops = RELAY_TTL_MESH −
+	 * ttl, which is how the edge router sizes a reply's ttl instead of
+	 * flooding every answer at 3 (PROTOCOL.md v1.8 §8).
+	 */
+	last_rx_ttl = hdr.ttl;
 
 	process_rx_line(hdr.orig);
 }

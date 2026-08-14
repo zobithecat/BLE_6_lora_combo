@@ -32,7 +32,13 @@ static void on_lora_message(const char *text)
 	int8_t snr;
 
 	if (lora_link_last_signal(&rssi, &snr)) {
-		LOG_INF("message [%d dBm / %d dB]: %s", rssi, snr, text);
+		/* ttl is logged so the edge daemon can size its reply from the
+		 * requester's hop distance (PROTOCOL.md v1.8 §8). Appended
+		 * inside the bracket — the daemon's pattern takes it as
+		 * optional, so an older board still parses.
+		 */
+		LOG_INF("message [%d dBm / %d dB / ttl %u]: %s", rssi, snr,
+			lora_link_last_ttl(), text);
 	} else {
 		LOG_INF("message: %s", text);
 	}

@@ -13,6 +13,7 @@
 #include "lora_link.h"
 #include "lora_rf.h"
 #include "node_cfg.h"
+#include "relay.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -145,8 +146,6 @@ static int cmd_msendb64(const struct shell *sh, size_t argc, char **argv)
 static int cmd_sysb64(const struct shell *sh, size_t argc, char **argv)
 {
 #if defined(CONFIG_BASE64)
-	ARG_UNUSED(argc);
-
 	static char buf[LORA_MSG_MAX_BYTES];
 	size_t out_len;
 	int err = base64_decode((uint8_t *)buf, sizeof(buf) - 1, &out_len,
@@ -158,13 +157,23 @@ static int cmd_sysb64(const struct shell *sh, size_t argc, char **argv)
 	}
 	buf[out_len] = '\0';
 
-	err = lora_link_send_line(buf);
+	/* Optional 2nd arg = ttl. The edge daemon sizes replies from the
+	 * requester's hop distance (v1.8 §8) instead of flooding every answer
+	 * at RELAY_TTL_MESH; omitted means mesh-wide as before.
+	 */
+	uint8_t ttl = RELAY_TTL_MESH;
+
+	if (argc > 2) {
+		ttl = (uint8_t)strtoul(argv[2], NULL, 10);
+	}
+
+	err = lora_link_send_line_ttl(buf, ttl);
 	if (err) {
 		shell_error(sh, "send failed (err %d)", err);
 		return err;
 	}
 
-	shell_print(sh, "sent (%zu bytes, unframed)", out_len);
+	shell_print(sh, "sent (%zu bytes, unframed, ttl %u)", out_len, ttl);
 	return 0;
 #else
 	ARG_UNUSED(argc);
@@ -443,7 +452,8 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_pager,
 			   "(the shell drops raw non-ASCII)", cmd_sendb64, 2, 0),
 	SHELL_COND_CMD_ARG(CONFIG_BASE64, sysb64, NULL,
 			   "Broadcast one base64-encoded L1 system line over LoRa "
-			   "(unframed, no [SOF]/[EOF])", cmd_sysb64, 2, 0),
+			   "(unframed, no [SOF]/[EOF]; optional ttl 1-3)",
+			   cmd_sysb64, 2, 1),
 	SHELL_COND_CMD_ARG(CONFIG_APP_MESH_STUB, msend, NULL,
 			   "Broadcast a message to the BLE mesh group", cmd_msend, 2, 32),
 	SHELL_COND_CMD_ARG(CONFIG_BASE64, msendb64, NULL,
