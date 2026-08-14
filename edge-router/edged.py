@@ -162,6 +162,10 @@ class State:
         self.gopher_lock = threading.Lock()
         self.gq_serving = set()   # art_ids with an active/queued !GD stream
         self.gl_ts = 0.0          # last !GL answered — 30 s coalesce window
+        self.gd_last = {}         # art_id -> [!GD lines] for !GN repair (v1.8)
+        self.alerts = []          # recent !AL broadcasts (newest first)
+        self.alert_idle = threading.Event()
+        self.alert_idle.set()     # clear = an alert is preempting the channel
         self.baro = None          # {"hpa","temp_c","alt_m","ts"} from BMP390
         self.fans = {}            # "F00" -> {"duty","rpm","ts"} from !FS
         self.repeat = {"text": None, "interval_s": 0, "enabled": False,
@@ -294,6 +298,7 @@ class State:
                 "mesh_peers": self.mesh_peers,
                 "mesh_cs": self.mesh_cs,
                 "gopher": self.gopher,
+                "alerts": self.alerts,
                 "baro": self.baro,
                 "fans": self.fans,
                 "repeat": self.repeat,
@@ -697,7 +702,63 @@ def radar_thread(state, cfg):
 
 LINE_BUDGET = 60
 GOPHER_TIMEOUT_S = 10
-GOPHER_FRAME_GAP_S = 1.5   # ~3x ToA of a short line: relays need forwarding room
+
+# ── Airtime-honest pacing (PROTOCOL.md v1.8 §8) ─────────────────────────────
+#
+# The old flat 1.5 s gap was computed from the 60 B payload and ignored the
+# ~19 B envelope: a real 79 B frame is 525 ms at SF9, so ttl=3 costs 1576 ms —
+# the stream was asking for 105 % of the channel. Pace from the frame that
+# actually goes on air, with 30 % headroom reserved for !AL and L0 traffic.
+ENVELOPE_BYTES = 19          # "R|P10|4294967295|3|" worst case
+RF_SF, RF_BW, RF_CR_DENOM, RF_PREAMBLE = 9, 125_000, 6, 8
+
+
+def toa_ms(payload_bytes, sf=RF_SF, bw=RF_BW, cr_denom=RF_CR_DENOM,
+           crc=False, preamble=RF_PREAMBLE):
+    """Semtech AN1200.13 time on air, milliseconds."""
+    import math
+    de = 1 if (sf >= 11 and bw == 125_000) else 0
+    cr = cr_denom - 4
+    t_sym = (2 ** sf) / bw * 1000.0
+    t_preamble = (preamble + 4.25) * t_sym
+    num = 8 * payload_bytes - 4 * sf + 28 + (16 if crc else 0)
+    den = 4 * (sf - 2 * de)
+    n_payload = 8 + max(math.ceil(num / den) * (cr + 4), 0)
+    return t_preamble + n_payload * t_sym
+
+
+def frame_gap_s(line):
+    """Inter-packet gap for a multi-packet stream: 3 x ToA(real frame) x 1.3."""
+    return 3.0 * toa_ms(len(line.encode("utf-8")) + ENVELOPE_BYTES) * 1.3 / 1000.0
+
+
+class Counter:
+    """Monotonic base36 counter persisted across daemon restarts — !GA seq and
+    !AL alert_id both need issue order to survive a reboot (v1.8: a receiver
+    replaces its revision only on a GREATER seq, so a counter that restarts at
+    zero would freeze every inbox until it caught up)."""
+
+    def __init__(self, path):
+        self.path = path
+        self._lock = threading.Lock()
+        try:
+            with open(path) as fh:
+                self.n = int(fh.read().strip() or 0)
+        except Exception:
+            self.n = 0
+
+    def next(self):
+        with self._lock:
+            self.n += 1
+            try:
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                tmp = self.path + ".tmp"
+                with open(tmp, "w") as fh:
+                    fh.write(str(self.n))
+                os.replace(tmp, self.path)
+            except Exception as e:
+                print(f"counter: persist failed ({e})", flush=True)
+            return self.n
 
 BASE36 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
@@ -780,12 +841,22 @@ def gopher_menu_items(raw):
     return items
 
 
-def gopher_frames(raw):
-    """Menu bytes -> (rev, [wire lines]) ready for sysb64."""
+def gopher_frames(raw, seq=None):
+    """Menu bytes -> (rev, [wire lines]) ready for sysb64.
+
+    v1.8: !GA carries a 4th field, a monotonic base36 `seq`. `rev` is a crc32
+    and carries no order, so without this a late !GH from a superseded
+    revision could wipe a receiver's inbox. Receivers replace a revision only
+    on a greater seq. Deliberately not added to !GH, whose trailing `title`
+    may itself contain tabs.
+    """
     items = gopher_menu_items(raw)
     rev = b36(zlib.crc32(raw), 6)
     digest = b36(zlib.crc32("\n".join(s for _, s in items).encode()), 6)
-    lines = [f"!GA\t{rev}\t{b36(len(items))}\t{digest}"]
+    ga = f"!GA\t{rev}\t{b36(len(items))}\t{digest}"
+    if seq is not None:
+        ga += f"\t{b36(seq)}"
+    lines = [ga]
     for title, selector in items:
         art = b36(zlib.crc32(selector.encode()), 6)
         head = f"!GH\t{rev}\t{art}\t"
@@ -887,6 +958,19 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
    <button style="background:var(--accent);border:0;border-radius:8px;color:#0d1117;font-weight:600;padding:6px 14px;cursor:pointer">시작</button>
    <button type=button id=repstop style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 14px;cursor:pointer">중지</button>
   </form></div>
+ <div class=card style="grid-column:1/-1"><h2>🚨 재난 경보 (!AL 방송)</h2>
+  <form id=alform style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+   <input id=altext placeholder="지시문 (예: 3층화재 서쪽계단 대피)" autocomplete=off
+    style="flex:1;min-width:150px;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 10px;font:inherit">
+   <label class=sub>심각도<input id=alsev type=number min=0 max=9 value=5
+    style="width:52px;margin-left:4px;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px;font:inherit"></label>
+   <label class=sub>구역<input id=alarea value="0" size=3
+    style="width:52px;margin-left:4px;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px;font:inherit;text-align:center"></label>
+   <label class=sub>만료(분)<input id=alexp type=number min=1 value=60
+    style="width:60px;margin-left:4px;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px;font:inherit"></label>
+   <button style="background:var(--bad);border:0;border-radius:8px;color:#fff;font-weight:700;padding:6px 16px;cursor:pointer">경보 발령 (3회 방송)</button>
+  </form>
+  <table id=altab style="margin-top:10px"><tr><th>#</th><th>구분</th><th>sev</th><th>지시</th><th>발령</th></tr></table></div>
  <div class=card style="grid-column:1/-1"><h2>📰 뉴스 (Gopher → LoRa 방송)</h2>
   <div class=sub id=newsmeta>아직 방송 없음</div>
   <ol id=newslist style="margin:8px 0 0 20px;font-size:13px;line-height:1.9"></ol></div>
@@ -1097,10 +1181,18 @@ const fans=Object.entries(d.fans||{});
 if(!fans.length)ft.innerHTML+='<tr><td colspan=4 style="color:var(--dim)">응답한 팬 없음</td></tr>';
 for(const[id,f]of fans)
 ft.innerHTML+=`<tr><td>${esc(id)}</td><td>${f.duty}%</td><td>${f.rpm}</td><td>${age(f.ts)}</td></tr>`;
+const at=document.getElementById('altab');
+at.innerHTML='<tr><th>#</th><th>구분</th><th>sev</th><th>지시</th><th>발령</th></tr>';
+const als=d.alerts||[];
+if(!als.length)at.innerHTML+='<tr><td colspan=5 style="color:var(--dim)">발령된 경보 없음</td></tr>';
+for(const a of als){
+const kind=a.mtype==='C'?'취소':a.mtype==='U'?'갱신':'경보';
+const exp=a.ts+a.exp_min*60<Date.now()/1e3?' <span style="color:var(--dim)">(만료)</span>':'';
+at.innerHTML+=`<tr><td>${a.id}</td><td>${kind}</td><td>${a.sev}</td><td>${esc(a.text)}${exp}</td><td>${age(a.ts)}</td></tr>`;}
 const g=d.gopher||{};
 if(g.rev){
 document.getElementById('newsmeta').textContent=
-`rev ${g.rev} · ${g.count}건 · 마지막 방송 ${age(g.ts)}${g.busy?' · 방송 중…':''}`;
+`rev ${g.rev}${g.seq?' seq '+g.seq:''} · ${g.count}건 · 마지막 방송 ${age(g.ts)}${g.busy?' · 방송 중…':''}`;
 document.getElementById('newslist').innerHTML=(g.items||[]).map(it=>
 `<li>${esc(it.title)} <span style="color:var(--dim);font-size:10px">#${it.id}</span></li>`).join('');
 }
@@ -1146,8 +1238,61 @@ const t=document.getElementById('reptext').value.trim();
 if(!t)return;
 repPost({text:t,interval_s:parseInt(document.getElementById('repint').value,10)||60});});
 document.getElementById('repstop').addEventListener('click',()=>repPost({enabled:false}));
+document.getElementById('alform').addEventListener('submit',async ev=>{
+ev.preventDefault();
+const t=document.getElementById('altext').value.trim();
+if(!t||!confirm('경보를 3회 방송합니다. 진행할까요?\\n\\n"'+t+'"'))return;
+try{const r=await fetch('/alert',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({text:t,sev:parseInt(document.getElementById('alsev').value,10),
+area:document.getElementById('alarea').value.trim()||'0',
+exp_min:parseInt(document.getElementById('alexp').value,10)||60})});
+const j=await r.json();
+if(!j.ok)alert('경보 실패: '+(j.error||'?'));else document.getElementById('altext').value='';
+tick()}catch(e){alert('경보 실패: '+e)}});
 tick();setInterval(tick,2000);
 </script></body></html>"""
+
+
+def send_l1_line(link, line):
+    """One L1 system line as a single unframed LoRa packet."""
+    link.slow_send("pager sysb64 "
+                   + base64.b64encode(line.encode("utf-8")).decode())
+
+
+def send_l1_stream(state, link, lines, label=""):
+    """Send a multi-packet L1 stream with airtime-honest pacing (v1.8 §8),
+    yielding the channel to !AL whenever an alert preempts (the stream pauses
+    and resumes; receivers close the resulting gap with !GN, no restart)."""
+    for i, line in enumerate(lines):
+        state.alert_idle.wait()          # !AL takes the head of every queue
+        send_l1_line(link, line)
+        if i < len(lines) - 1:
+            time.sleep(frame_gap_s(line))
+
+
+def alert_broadcast(state, link, mtype, sev, area, exp, ref, text):
+    """!AL — unsolicited, repeated 3x, preempts document streams (v1.8)."""
+    alert_id = b36(state.alert_ctr.next())
+    line = (f"!AL\t{alert_id}\t{mtype}\t{sev}\t{area}\t{exp}\t{ref}\t-\t{text}")
+    over = len(line.encode("utf-8")) - LINE_BUDGET
+    if over > 0:  # trim the trailing instruction, never the header fields
+        text = utf8_trunc(text, max(0, len(text.encode("utf-8")) - over))
+        line = f"!AL\t{alert_id}\t{mtype}\t{sev}\t{area}\t{exp}\t{ref}\t-\t{text}"
+    state.alert_idle.clear()             # pause any running !GD/menu stream
+    try:
+        for r in range(3):               # 3x repeat, fresh pktid each
+            send_l1_line(link, line)
+            if r < 2:
+                time.sleep(frame_gap_s(line))
+    finally:
+        state.alert_idle.set()
+    state.alerts.insert(0, {"id": alert_id, "mtype": mtype, "sev": sev,
+                            "area": area, "exp_min": exp, "ref": ref,
+                            "text": text, "ts": time.time()})
+    del state.alerts[8:]
+    state.add_message("sys", f"🚨 경보 방송 #{alert_id} (sev {sev}) — {text}")
+    print(f"alert: {line!r} x3", flush=True)
+    return {"ok": True, "alert_id": alert_id, "line": line}
 
 
 def gopher_broadcast(state, link, cfg, force=False):
@@ -1160,22 +1305,20 @@ def gopher_broadcast(state, link, cfg, force=False):
         state.gopher["busy"] = True
         raw = gopher_fetch(cfg["gopher_host"], cfg["gopher_port"],
                            cfg["gopher_selector"])
-        rev, lines = gopher_frames(raw)
+        rev, _ = gopher_frames(raw)
         if rev == state.gopher["rev"] and not force:
             print(f"gopher_update: rev {rev} unchanged, skipped", flush=True)
             return {"ok": True, "rev": rev, "skipped": "unchanged"}
-        print(f"gopher_update: broadcasting rev {rev} "
+        seq = state.seq_ctr.next()
+        rev, lines = gopher_frames(raw, seq)
+        print(f"gopher_update: broadcasting rev {rev} seq {b36(seq)} "
               f"({len(lines)-1} headlines, force={force}, "
               f"prev={state.gopher['rev']})", flush=True)
-        for i, line in enumerate(lines):
-            b64 = base64.b64encode(line.encode("utf-8")).decode()
-            link.slow_send("pager sysb64 " + b64)
-            if i < len(lines) - 1:
-                time.sleep(GOPHER_FRAME_GAP_S)
+        send_l1_stream(state, link, lines, "menu")
         items = [{"id": b36(zlib.crc32(s.encode()), 6), "title": t, "selector": s}
                  for t, s in gopher_menu_items(raw)]
         state.gopher.update(rev=rev, count=len(lines) - 1, ts=time.time(),
-                            items=items)
+                            items=items, seq=b36(seq))
         state.add_message("sys", f"📰 뉴스 방송 — rev {rev}, 헤드라인 {len(lines)-1}건")
 
         # Transitional fallback, default OFF: the endpoints speak protocol
@@ -1242,14 +1385,43 @@ def gopher_menu_reply(state, link, cfg, have_rev):
             items = state.gopher["items"]
             digest = b36(zlib.crc32(
                 "\n".join(it["selector"] for it in items).encode()), 6)
-            line = f"!GA\t{cur}\t{b36(len(items))}\t{digest}"
-            link.slow_send("pager sysb64 "
-                           + base64.b64encode(line.encode()).decode())
+            line = (f"!GA\t{cur}\t{b36(len(items))}\t{digest}"
+                    f"\t{state.gopher.get('seq') or b36(state.seq_ctr.n)}")
+            send_l1_line(link, line)
         print(f"gl: have_rev {have_rev} is current — GA only", flush=True)
     else:
         print(f"gl: have={have_rev} cur={cur} — full menu rebroadcast",
               flush=True)
         gopher_broadcast(state, link, cfg, force=True)
+
+
+def gopher_repair(state, link, art_id, bitmap_b36):
+    """!GN (v1.8): the receiver sends the bit set of chunks it HAS (LSB =
+    chunk 0); re-send only the clear bits. Ends the old 'one lost chunk ->
+    full re-request' loop."""
+    frames = state.gd_last.get(art_id)
+    if not frames:
+        print(f"gn: #{art_id} not in the last-stream cache — ignoring "
+              f"(receiver should re-request with !GQ)", flush=True)
+        return
+    try:
+        have = int(bitmap_b36, 36)
+    except ValueError:
+        print(f"gn: bad bitmap {bitmap_b36!r}", flush=True)
+        return
+    missing = [f for i, f in enumerate(frames) if not have >> i & 1]
+    if not missing:
+        print(f"gn: #{art_id} reports complete — nothing to repair", flush=True)
+        return
+    print(f"gn: repairing #{art_id} — {len(missing)}/{len(frames)} chunks",
+          flush=True)
+    state.add_message("sys", f"🩹 기사 복구 — #{art_id}, {len(missing)}청크 재송신")
+    with state.gopher_lock:
+        state.gopher["busy"] = True
+        try:
+            send_l1_stream(state, link, missing, f"gn:{art_id}")
+        finally:
+            state.gopher["busy"] = False
 
 
 def gopher_article_broadcast(state, link, cfg, art_id):
@@ -1278,14 +1450,19 @@ def gopher_article_broadcast(state, link, cfg, art_id):
             if len(body.encode("utf-8")) > cap:
                 body = utf8_trunc(body, cap) + "[NL][이하 생략]"
             frames = gd_frames(art_id, body)
-            print(f"gq: streaming #{art_id} ({selector}) — {len(frames)} chunks",
-                  flush=True)
+            # v1.8: a !GR header precedes the chunks so a receiver can tell a
+            # finished document from a truncated one, and verify the whole
+            # body end-to-end (crc mismatch = wrong bytes -> restart with
+            # !GQ; missing chunks -> !GN bitmap repair).
+            crc = b36(zlib.crc32(body.encode("utf-8")), 6)
+            header = f"!GR\t{art_id}\t{b36(len(frames))}\t{crc}"
+            state.gd_last[art_id] = frames
+            for stale in list(state.gd_last)[:-4]:
+                del state.gd_last[stale]
+            print(f"gq: streaming #{art_id} ({selector}) — {len(frames)} chunks "
+                  f"crc {crc}", flush=True)
             state.add_message("sys", f"📄 기사 방송 — #{art_id}, {len(frames)}청크")
-            for i, line in enumerate(frames):
-                b64 = base64.b64encode(line.encode("utf-8")).decode()
-                link.slow_send("pager sysb64 " + b64)
-                if i < len(frames) - 1:
-                    time.sleep(GOPHER_FRAME_GAP_S)
+            send_l1_stream(state, link, [header] + frames, f"gd:{art_id}")
         except Exception as e:
             print(f"gq: failed for {art_id}: {e}", flush=True)
             state.add_message("sys", f"📄 기사 방송 실패 (#{art_id}): {e}")
@@ -1359,6 +1536,30 @@ def make_handler(state, link, cfg):
                                  args=(state, link, cfg, force),
                                  daemon=True).start()
                 return self._json(202, {"ok": True, "started": True})
+            # !AL disaster alert (v1.8): {"text", "sev"?, "mtype"?, "area"?,
+            # "exp_min"?, "ref"?}. Repeated 3x, preempts document streams.
+            if self.path == "/alert":
+                try:
+                    n = int(self.headers.get("Content-Length", 0))
+                    req = json.loads(self.rfile.read(n)) if n else {}
+                    text = str(req.get("text", "")).strip()
+                    mtype = str(req.get("mtype", "A")).upper()[:1] or "A"
+                    if mtype not in ("A", "U", "C"):
+                        return self._json(400, {"error": "mtype must be A/U/C"})
+                    if not text and mtype != "C":
+                        return self._json(400, {"error": "empty text"})
+                    sev = max(0, min(9, int(req.get("sev", 5))))
+                    area = str(req.get("area", "0")).strip() or "0"
+                    exp = str(req.get("exp_min", "60")).strip() or "60"
+                    ref = str(req.get("ref", "-")).strip() or "-"
+                    for f in (area, exp, ref, mtype):
+                        if "\t" in f or "\n" in f:
+                            return self._json(400, {"error": "tab in field"})
+                    res = alert_broadcast(state, link, mtype, sev, area, exp,
+                                          ref, ascii_fold(text))
+                    return self._json(200, res)
+                except Exception as e:
+                    return self._json(500, {"error": str(e)})
             # Repeating broadcast: {"text","interval_s"} starts (interval
             # clamped to >= 15 s — each send costs seconds of shared air),
             # {"enabled": false} stops. One slot, volatile.
@@ -1476,6 +1677,8 @@ def load_config(path):
         "baro_sea_level_hpa": "1013.25",
         "radar_port": "/dev/ttyAMA0",
         "radar_baud": "256000",
+        "radar_sse_period_s": "1.0",
+        "state_dir": "/var/lib/edge-router",
     }
     if path and os.path.exists(path):
         cfg.read(path)
@@ -1506,6 +1709,11 @@ def main():
     cfg = load_config(args.config)
     port = args.port or cfg["port"]
     state = State(cfg["anchor_id"])
+    # v1.8 monotonic issue counters — must survive daemon restarts (see the
+    # Counter docstring: a seq that rewinds freezes every receiver's inbox).
+    var = cfg.get("state_dir", "/var/lib/edge-router")
+    state.seq_ctr = Counter(os.path.join(var, "gopher_seq"))
+    state.alert_ctr = Counter(os.path.join(var, "alert_id"))
     jsonl = JsonlSink(cfg["events_log"])
     mqtt = None
     if cfg["mqtt_broker"]:
@@ -1526,6 +1734,13 @@ def main():
                 state.gq_serving.add(art_id)
                 threading.Thread(target=gopher_article_broadcast,
                                  args=(state, link, cfg, art_id),
+                                 daemon=True).start()
+        # !GN (v1.8): selective chunk repair for the last streamed article.
+        if ev["type"] == "lora_message" and ev["text"].startswith("!GN\t"):
+            p = ev["text"].split("\t")
+            if len(p) >= 3:
+                threading.Thread(target=gopher_repair,
+                                 args=(state, link, p[1].strip(), p[2].strip()),
                                  daemon=True).start()
         # !GL (v1.6): menu pull. The reply is a broadcast, so one answer
         # serves everyone — coalesce for 30 s to survive simultaneous
