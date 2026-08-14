@@ -964,7 +964,7 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
  <div class=card style="grid-column:1/-1"><h2>🚨 재난 경보 (!AL 방송)</h2>
   <div id=alpresets style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"></div>
   <label class=sub style="display:block;margin-bottom:8px">
-   <input type=checkbox id=aldrill checked> <b>훈련 모드</b> — 지시문 앞에 [훈련]을 붙여 실제 상황과 구분
+   <input type=checkbox id=aldrill checked> <b>훈련 모드</b> — <code>mtype=T</code>로 발령 (전환기에는 지시문 [훈련] 표기도 함께)
   </label>
   <form id=alform style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
    <input id=altext placeholder="지시문 (예: 3층화재 서쪽계단 대피)" autocomplete=off
@@ -1194,7 +1194,7 @@ const als=d.alerts||[];
 if(!als.length)at.innerHTML+='<tr><td colspan=6 style="color:var(--dim)">발령된 경보 없음</td></tr>';
 const cancelled=new Set(als.filter(a=>a.mtype==='C').map(a=>a.ref));
 for(const a of als){
-const kind=a.mtype==='C'?'취소':a.mtype==='U'?'갱신':'경보';
+const kind=a.mtype==='C'?'취소':a.mtype==='U'?'갱신':a.mtype==='T'?'🏳️ 훈련':'🚨 경보';
 const dead=a.ts+a.exp_min*60<Date.now()/1e3;
 const note=cancelled.has(a.id)?' <span style="color:var(--dim)">(해제됨)</span>'
 :dead?' <span style="color:var(--dim)">(만료)</span>':'';
@@ -1280,13 +1280,12 @@ if(!j.ok)alert('경보 실패: '+(j.error||'?'));
 tick();return j}catch(e){alert('경보 실패: '+e)}}
 document.getElementById('alform').addEventListener('submit',async ev=>{
 ev.preventDefault();
-let t=document.getElementById('altext').value.trim();
+const t=document.getElementById('altext').value.trim();
 if(!t)return;
 const drill=document.getElementById('aldrill').checked;
-if(drill&&!t.startsWith('[훈련]'))t='[훈련] '+t;
 const sev=parseInt(document.getElementById('alsev').value,10);
-if(!confirm((drill?'훈련 경보':'⚠️ 실제 경보')+'를 3회 방송합니다.\\n\\n"'+t+'"\\n심각도 '+sev+' · 진행할까요?'))return;
-const j=await alPost({text:t,sev:sev,
+if(!confirm((drill?'훈련 경보(mtype=T)':'⚠️ 실제 경보(mtype=A)')+'를 3회 방송합니다.\\n\\n"'+t+'"\\n심각도 '+sev+' · 진행할까요?'))return;
+const j=await alPost({text:t,sev:sev,mtype:drill?'T':'A',
 area:document.getElementById('alarea').value.trim()||'0',
 exp_min:parseInt(document.getElementById('alexp').value,10)||60});
 if(j&&j.ok)document.getElementById('altext').value='';});
@@ -1609,9 +1608,14 @@ def make_handler(state, link, cfg):
                     n = int(self.headers.get("Content-Length", 0))
                     req = json.loads(self.rfile.read(n)) if n else {}
                     text = str(req.get("text", "")).strip()
+                    # mtype T = drill (proposed protocol extension, requested
+                    # by the T-Deck side 2026-08-14). Drill-vs-real belongs in
+                    # a field, not in the instruction text: string sniffing
+                    # for a marker breaks on spacing and any other language,
+                    # and the marker costs 8 B of a 60 B line.
                     mtype = str(req.get("mtype", "A")).upper()[:1] or "A"
-                    if mtype not in ("A", "U", "C"):
-                        return self._json(400, {"error": "mtype must be A/U/C"})
+                    if mtype not in ("A", "U", "C", "T"):
+                        return self._json(400, {"error": "mtype must be A/U/C/T"})
                     if not text and mtype != "C":
                         return self._json(400, {"error": "empty text"})
                     sev = max(0, min(9, int(req.get("sev", 5))))
@@ -1621,6 +1625,15 @@ def make_handler(state, link, cfg):
                     for f in (area, exp, ref, mtype):
                         if "\t" in f or "\n" in f:
                             return self._json(400, {"error": "tab in field"})
+                    # Transitional belt-and-braces: until every receiver
+                    # consumes mtype=T, a drill still carries the human
+                    # marker so a T-unaware node cannot render it as real.
+                    # Drop alert_drill_marker once the fleet speaks T — that
+                    # also gives the instruction back its 8 bytes.
+                    if (mtype == "T"
+                            and cfg.get("alert_drill_marker", "1") == "1"
+                            and "훈련" not in text):
+                        text = "[훈련] " + text
                     res = alert_broadcast(state, link, mtype, sev, area, exp,
                                           ref, ascii_fold(text))
                     return self._json(200, res)
@@ -1745,6 +1758,7 @@ def load_config(path):
         "radar_baud": "256000",
         "radar_sse_period_s": "1.0",
         "state_dir": "/var/lib/edge-router",
+        "alert_drill_marker": "1",
     }
     if path and os.path.exists(path):
         cfg.read(path)
