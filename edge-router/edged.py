@@ -1413,7 +1413,9 @@ def gopher_menu_reply(state, link, cfg, have_rev, req_ttl=None):
             line = (f"!GA\t{cur}\t{b36(len(items))}\t{digest}"
                     f"\t{state.gopher.get('seq') or b36(state.seq_ctr.n)}")
             send_l1_line(link, line, reply_ttl(req_ttl))
-        print(f"gl: have_rev {have_rev} is current — GA only", flush=True)
+        print(f"gl: have_rev {have_rev} is current — GA only at ttl "
+              f"{reply_ttl(req_ttl)} (requester arrived ttl {req_ttl})",
+              flush=True)
     else:
         print(f"gl: have={have_rev} cur={cur} — full menu rebroadcast",
               flush=True)
