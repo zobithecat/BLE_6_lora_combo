@@ -166,6 +166,11 @@ class State:
         self.gq_serving = set()   # art_ids with an active/queued !GD stream
         self.gl_ts = 0.0          # last !GL answered — 30 s coalesce window
         self.gd_last = {}         # art_id -> [!GD lines] for !GN repair (v1.8)
+        self.books = {"rev": None, "seq": None, "count": 0, "ts": None,
+                      "items": []}
+        self.bd_last = {}         # (book_id, page) -> [!BD lines] for !BN
+        self.bq_serving = set()   # (book_id, page) streams in flight
+        self.bl_ts = 0.0          # last !BL answered — 30 s coalesce
         self.alerts = []          # recent !AL broadcasts (newest first)
         self.alert_idle = threading.Event()
         self.alert_idle.set()     # clear = an alert is preempting the channel
@@ -301,6 +306,7 @@ class State:
                 "mesh_peers": self.mesh_peers,
                 "mesh_cs": self.mesh_cs,
                 "gopher": self.gopher,
+                "books": self.books,
                 "alerts": self.alerts,
                 "baro": self.baro,
                 "fans": self.fans,
@@ -987,6 +993,10 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
    <button style="background:var(--bad);border:0;border-radius:8px;color:#fff;font-weight:700;padding:6px 16px;cursor:pointer">경보 발령 (3회 방송)</button>
   </form>
   <table id=altab style="margin-top:10px"><tr><th>#</th><th>구분</th><th>sev</th><th>지시</th><th>발령</th><th></th></tr></table></div>
+ <div class=card style="grid-column:1/-1"><h2>📚 서가 (책 방송, v1.10)</h2>
+  <div class=sub id=booksmeta>카탈로그 미방송 — 단말의 !BL 요청 또는 아래 버튼으로</div>
+  <table id=bookstab style="margin-top:8px"><tr><th>id</th><th>제목</th><th>cid</th></tr></table>
+  <button type=button id=bookscast style="margin-top:8px;background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 14px;cursor:pointer;font:inherit">카탈로그 방송</button></div>
  <div class=card style="grid-column:1/-1"><h2>📰 뉴스 (Gopher → LoRa 방송)</h2>
   <div class=sub id=newsmeta>아직 방송 없음</div>
   <ol id=newslist style="margin:8px 0 0 20px;font-size:13px;line-height:1.9"></ol></div>
@@ -1214,6 +1224,15 @@ at.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=()=>{
 const id=b.getAttribute('data-cancel');
 if(confirm(`경보 #${id}를 해제(취소) 방송합니다. 진행할까요?`))
 alPost({mtype:'C',ref:id,sev:0,text:'상황 해제'});});
+const bt2=document.getElementById('bookstab');
+bt2.innerHTML='<tr><th>id</th><th>제목</th><th>cid</th></tr>';
+const bks=d.books||{};
+if(bks.rev){
+document.getElementById('booksmeta').textContent=
+`rev ${bks.rev} seq ${bks.seq} · ${bks.count}권 · 마지막 방송 ${age(bks.ts)}`;
+for(const b of bks.items||[])
+bt2.innerHTML+=`<tr><td>${b.id}</td><td>${esc(b.title)}</td><td>${b.cid}</td></tr>`;
+}else bt2.innerHTML+='<tr><td colspan=3 style="color:var(--dim)">아직 없음</td></tr>';
 const g=d.gopher||{};
 if(g.rev){
 document.getElementById('newsmeta').textContent=
@@ -1263,6 +1282,9 @@ const t=document.getElementById('reptext').value.trim();
 if(!t)return;
 repPost({text:t,interval_s:parseInt(document.getElementById('repint').value,10)||60});});
 document.getElementById('repstop').addEventListener('click',()=>repPost({enabled:false}));
+document.getElementById('bookscast').addEventListener('click',async()=>{
+try{await fetch('/books_announce',{method:'POST'});setTimeout(tick,3000)}
+catch(e){alert('서가 방송 실패: '+e)}});
 // 훈련 시나리오 프리셋: 한 번 누르면 폼이 채워지고, 발령은 여전히 명시적으로.
 const AL_PRESETS=[
 {k:'🔥 화재',t:'3층화재 서쪽계단 대피',sev:8,area:'3',exp:30},
@@ -1364,6 +1386,250 @@ def alert_broadcast(state, link, mtype, sev, area, exp, ref, text):
     state.add_message("sys", f"[경보] #{alert_id} sev {sev} - {text}")
     print(f"alert: {line!r} x3", flush=True)
     return {"ok": True, "alert_id": alert_id, "line": line}
+
+
+# ── Book plane — !B* (protocol v1.10) ───────────────────────────────────────
+#
+# Long documents move a page at a time, pulled by the reader; the router
+# never pushes a book. Identity is upstream-derived (book_id from the
+# selector, cid from the body) so any router on the same shelf advertises
+# byte-identical frames. Wire contract: gopher-over-lora lora/PROTOCOL.md §5,
+# upstream contract: rpi3-lora-edge-router docs/BOOK_UPSTREAM.md.
+
+BOOK_ID_CHARS = 4
+# Reserved header widths so every !BD line fits 60 B without knowing the
+# page count in advance: "!BD" tab id:4 tab page:<=4 tab i:<=2 tab
+_BOOK_HEAD_RESERVE = 3 + 1 + BOOK_ID_CHARS + 1 + 4 + 1 + 2 + 1
+BOOK_CHUNK_BUDGET = LINE_BUDGET - _BOOK_HEAD_RESERVE   # 43 B of UTF-8
+
+
+def crc_id(data):
+    """6-char zero-padded base36 crc32 — rev/digest ids (reference wire.crc_id)."""
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    return b36(zlib.crc32(data), 6)
+
+
+def book_id_of(selector):
+    return b36(zlib.crc32(selector.encode("utf-8")) % 36 ** BOOK_ID_CHARS,
+               BOOK_ID_CHARS)
+
+
+def chunk_fixed(body, budget=BOOK_CHUNK_BUDGET):
+    """UTF-8-boundary chunks; index-ordered join is byte-exact."""
+    data = body.encode("utf-8")
+    out, pos = [], 0
+    while pos < len(data):
+        piece = data[pos:pos + budget].decode("utf-8", errors="ignore")
+        if not piece:
+            break
+        out.append(piece)
+        pos += len(piece.encode("utf-8"))
+    return out
+
+
+_BOOK_CID_RE = re.compile(r"^[0-9A-Z]{4}$")
+
+
+class BookShelf:
+    """Upstream-backed, memory-cached, page-serving (bench-scale port of the
+    rpi3 reference Library)."""
+
+    def __init__(self, cfg):
+        self.host = cfg["gopher_host"]
+        self.port = cfg["gopher_port"]
+        self.index_sel = cfg.get("books_index_selector", "/books/index")
+        self.page_size = max(1, int(cfg.get("book_page_size", "20")))
+        self.cap = int(cfg.get("book_max_bytes", str(2 * 1024 * 1024)))
+        self._lock = threading.Lock()
+        self.index = []     # ordered: {"id","selector","cid","bytes","title"}
+        self.books = {}     # id -> {"cid","title","chunks","pages"}
+
+    def refresh_index(self):
+        raw = gopher_fetch(self.host, self.port, self.index_sel)
+        entries = []
+        for line in raw.decode("utf-8", errors="replace").splitlines():
+            line = line.rstrip("\r")
+            if not line or line.startswith("#") or line == ".":
+                continue
+            parts = line.split("\t", 3)
+            if len(parts) < 4:
+                continue
+            sel, cid, size, title = (p.strip() for p in parts)
+            if not _BOOK_CID_RE.match(cid):
+                print(f"books: {sel} skipped: bad cid {cid!r}", flush=True)
+                continue
+            try:
+                if int(size) > self.cap:
+                    print(f"books: {sel} skipped: {size} B over the "
+                          f"{self.cap} B cap", flush=True)
+                    continue
+            except ValueError:
+                pass
+            entries.append({"id": book_id_of(sel), "selector": sel,
+                            "cid": cid, "title": title})
+        with self._lock:
+            self.index = entries
+        return entries
+
+    def ensure_cached(self, bid):
+        with self._lock:
+            entry = next((e for e in self.index if e["id"] == bid), None)
+            book = self.books.get(bid)
+        if entry is None:
+            return None
+        if book is not None and book["cid"] == entry["cid"]:
+            return book
+        body = gopher_body_text(gopher_fetch(self.host, self.port,
+                                             entry["selector"]))
+        chunks = chunk_fixed(body)
+        book = {"cid": entry["cid"], "title": entry["title"],
+                "chunks": chunks,
+                "pages": max(1, -(-len(chunks) // self.page_size))}
+        with self._lock:
+            self.books[bid] = book
+        return book
+
+    def catalog_frames(self, seq):
+        """(rev, [!BC, !BT...]) — mirrors the reference byte for byte."""
+        with self._lock:
+            entries = list(self.index)
+        books = []
+        for e in entries:
+            b = self.ensure_cached(e["id"])
+            if b is not None:
+                books.append({"id": e["id"], "cid": b["cid"],
+                              "pages": b["pages"], "title": b["title"]})
+        identity = "\n".join(f"{b['id']}\t{b['cid']}\t{b['pages']}\t{b['title']}"
+                             for b in books)
+        rev = crc_id(identity)
+        digest = crc_id("\n".join(b["id"] for b in books))
+        lines = [f"!BC\t{rev}\t{b36(len(books))}\t{digest}\t{b36(seq)}"]
+        for b in books:
+            head = (f"!BT\t{rev}\t{b['id']}\t{b36(b['pages'])}\t{b['cid']}\t")
+            budget = LINE_BUDGET - len(head.encode("utf-8"))
+            lines.append(head + utf8_trunc(ascii_fold(b["title"]), budget))
+        return rev, lines
+
+    def page_frames(self, bid, page):
+        book = self.ensure_cached(bid)
+        if book is None:
+            return None
+        if page < 0 or page >= book["pages"]:
+            print(f"books: page {page} outside 0..{book['pages']-1} of {bid}",
+                  flush=True)
+            return None
+        chunks = book["chunks"][page * self.page_size:
+                                (page + 1) * self.page_size]
+        p36 = b36(page)
+        frames = [f"!BD\t{bid}\t{p36}\t{b36(i)}\t{c}"
+                  for i, c in enumerate(chunks)]
+        crc = b36(zlib.crc32("".join(chunks).encode("utf-8")), 6)
+        header = f"!BR\t{bid}\t{p36}\t{b36(len(frames))}\t{crc}"
+        return header, frames
+
+
+def book_catalog_reply(state, link, have_rev, req_ttl=None):
+    """!BL: same shape as !GL — current rev gets a lone !BC, anything else a
+    full catalog. Caller enforces the 30 s coalesce."""
+    with state.gopher_lock:
+        state.gopher["busy"] = True
+        try:
+            state.shelf.refresh_index()
+            seq = state.book_seq.n or state.book_seq.next()
+            rev, lines = state.shelf.catalog_frames(seq)
+            if rev != state.books.get("rev"):
+                seq = state.book_seq.next()
+                rev, lines = state.shelf.catalog_frames(seq)
+            if have_rev == rev:
+                send_l1_line(link, lines[0], reply_ttl(req_ttl))
+                print(f"bl: have_rev current — BC only at ttl "
+                      f"{reply_ttl(req_ttl)}", flush=True)
+            else:
+                print(f"bl: have={have_rev} cur={rev} — full catalog "
+                      f"({len(lines)-1} books)", flush=True)
+                send_l1_stream(state, link, lines, "book-catalog",
+                               ttl=reply_ttl(req_ttl))
+            state.books.update(rev=rev, seq=b36(seq), count=len(lines) - 1,
+                               ts=time.time(),
+                               items=[{"id": e["id"], "title": e["title"],
+                                       "cid": e["cid"]}
+                                      for e in state.shelf.index])
+        except Exception as e:
+            print(f"bl: failed: {e}", flush=True)
+        finally:
+            state.gopher["busy"] = False
+
+
+def book_page_broadcast(state, link, bid, page, req_ttl=None):
+    """!BQ: one page as !BR + !BD chunks. Pull only; alerts preempt via the
+    shared stream sender; repeats coalesced by the caller."""
+    key = (bid, page)
+    with state.gopher_lock:
+        state.gopher["busy"] = True
+        try:
+            got = state.shelf.page_frames(bid, page)
+            if got is None:
+                state.shelf.refresh_index()
+                got = state.shelf.page_frames(bid, page)
+            if got is None:
+                print(f"bq: unknown book/page {bid}/{page}, ignored",
+                      flush=True)
+                return
+            header, frames = got
+            state.bd_last[key] = frames
+            for stale in list(state.bd_last)[:-4]:
+                del state.bd_last[stale]
+            print(f"bq: streaming {bid} p{page} — {len(frames)} chunks",
+                  flush=True)
+            state.add_message("sys",
+                              f"[책] {bid} p{page} — {len(frames)}청크")
+            send_l1_stream(state, link, [header] + frames, f"bd:{bid}",
+                           ttl=reply_ttl(req_ttl))
+        except Exception as e:
+            print(f"bq: failed for {bid}/{page}: {e}", flush=True)
+        finally:
+            state.gopher["busy"] = False
+            state.bq_serving.discard(key)
+
+
+def book_page_repair(state, link, bid, page, bitmap_b36, req_ttl=None):
+    """!BN with the v1.10 range check: a bitmap that sets bits at or above n
+    cannot describe this stream — resend the WHOLE stream rather than a
+    subset built from a bitmap we cannot trust."""
+    frames = state.bd_last.get((bid, page))
+    if not frames:
+        print(f"bn: {bid} p{page} not in the last-stream cache — ignoring "
+              f"(reader should re-request with !BQ)", flush=True)
+        return
+    n = len(frames)
+    resend = None
+    try:
+        have = int(bitmap_b36, 36)
+        if have >> n:
+            print(f"bn: bitmap {bitmap_b36!r} sets bits above chunk {n-1} "
+                  f"of an {n}-chunk stream — cannot trust it, resending all "
+                  f"(a reversed base36 digit order does exactly this)",
+                  flush=True)
+            resend = frames
+        else:
+            resend = [f for i, f in enumerate(frames) if not have >> i & 1]
+    except ValueError:
+        print(f"bn: bitmap {bitmap_b36!r} is not base36 — resending all",
+              flush=True)
+        resend = frames
+    if not resend:
+        print(f"bn: {bid} p{page} reports complete", flush=True)
+        return
+    print(f"bn: repairing {bid} p{page} — {len(resend)}/{n} chunks",
+          flush=True)
+    with state.gopher_lock:
+        state.gopher["busy"] = True
+        try:
+            send_l1_stream(state, link, resend, f"bn:{bid}",
+                           ttl=reply_ttl(req_ttl))
+        finally:
+            state.gopher["busy"] = False
 
 
 def gopher_broadcast(state, link, cfg, force=False, req_ttl=None):
@@ -1674,6 +1940,14 @@ def make_handler(state, link, cfg):
                     return self._json(200, {"ok": True, "interval_s": interval})
                 except Exception as e:
                     return self._json(500, {"error": str(e)})
+            # Book catalog broadcast (v1.10): refetch the shelf index and
+            # announce !BC + !BT. Manual/webhook trigger; readers normally
+            # pull it themselves with !BL.
+            if self.path == "/books_announce":
+                threading.Thread(target=book_catalog_reply,
+                                 args=(state, link, "-", None),
+                                 daemon=True).start()
+                return self._json(202, {"ok": True, "started": True})
             # Fan control over LoRa: {"target": "*"|"F00", "duty": 0-100}
             # -> !FAN SET; omit duty -> !FAN GET. The fan answers with a
             # broadcast !FS a couple of seconds later, which lands in
@@ -1768,6 +2042,9 @@ def load_config(path):
         "radar_sse_period_s": "1.0",
         "state_dir": "/var/lib/edge-router",
         "alert_drill_marker": "1",
+        "books_index_selector": "/books/index",
+        "book_page_size": "20",
+        "book_max_bytes": "2097152",
     }
     if path and os.path.exists(path):
         cfg.read(path)
@@ -1803,6 +2080,8 @@ def main():
     var = cfg.get("state_dir", "/var/lib/edge-router")
     state.seq_ctr = Counter(os.path.join(var, "gopher_seq"))
     state.alert_ctr = Counter(os.path.join(var, "alert_id"))
+    state.book_seq = Counter(os.path.join(var, "book_seq"))
+    state.shelf = BookShelf(cfg)
     jsonl = JsonlSink(cfg["events_log"])
     mqtt = None
     if cfg["mqtt_broker"]:
@@ -1833,6 +2112,45 @@ def main():
                                  args=(state, link, p[1].strip(),
                                        p[2].strip(), ev.get("ttl")),
                                  daemon=True).start()
+        # ── Book plane (v1.10) ──
+        if ev["type"] == "lora_message" and ev["text"].startswith("!BL"):
+            have = (ev["text"].split("\t")[1].strip()
+                    if "\t" in ev["text"] else "-") or "-"
+            if time.time() - state.bl_ts < 30:
+                print(f"bl: coalesced (have={have})", flush=True)
+            else:
+                state.bl_ts = time.time()
+                threading.Thread(target=book_catalog_reply,
+                                 args=(state, link, have, ev.get("ttl")),
+                                 daemon=True).start()
+        if ev["type"] == "lora_message" and ev["text"].startswith("!BQ\t"):
+            p = ev["text"].split("\t")
+            if len(p) >= 3:
+                try:
+                    bid, page = p[1].strip(), int(p[2].strip(), 36)
+                except ValueError:
+                    bid = None
+                if bid and (bid, page) not in state.bq_serving:
+                    state.bq_serving.add((bid, page))
+                    threading.Thread(target=book_page_broadcast,
+                                     args=(state, link, bid, page,
+                                           ev.get("ttl")),
+                                     daemon=True).start()
+                elif bid:
+                    print(f"bq: {bid} p{page} already in flight — coalesced",
+                          flush=True)
+        if ev["type"] == "lora_message" and ev["text"].startswith("!BN\t"):
+            p = ev["text"].split("\t")
+            if len(p) >= 4:
+                try:
+                    page = int(p[2].strip(), 36)
+                except ValueError:
+                    page = None
+                if page is not None:
+                    threading.Thread(target=book_page_repair,
+                                     args=(state, link, p[1].strip(), page,
+                                           p[3].strip(), ev.get("ttl")),
+                                     daemon=True).start()
         # !GL (v1.6): menu pull. The reply is a broadcast, so one answer
         # serves everyone — coalesce for 30 s to survive simultaneous
         # wake-ups without a menu storm.
