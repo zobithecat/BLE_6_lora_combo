@@ -142,7 +142,33 @@ pager cfg mesh-reset         wipe persisted mesh state (SEQ/RPL/keys) + reboot
 - Bench keys / no real provisioner; group 0xC000 flat — production needs real
   key management and per-zone groups.
 
-## 9. Changelog
+## 9. PROPOSED — voice note opcodes (v1.1 draft, not implemented)
+
+> Proposed by the t-deck-os side; lands as a **minor** bump when implemented
+> (unknown opcodes drop free, §3). Full plane spec — payload format, policy,
+> the LoRa twin, and the measured cost table — lives in
+> `gopher-over-lora/lora/VOICE.md`; this section is the mesh-side registry
+> entry only. Purpose: **async** voice notes and pre-rendered guidance clips
+> (Codec2, 207–307 B for 2 s). Real-time voice remains impossible on this
+> bearer and is not what this is.
+
+| op | name | dst | payload | class |
+|----|------|-----|---------|-------|
+| `0x0E` | **VNA** note announce | group | `vid:u16le` `n:u8` `codec:u8` `crc32:u32le` (8 B) | unsegmented — the reliable class |
+| `0x0F` | **VCH** note chunk | group | `vid:u16le` `seq:u8` + codec bytes ≤ 84 B | segmented, best-effort |
+| `0x10` | **VNR** repair request | **unicast** to note src | `vid:u16le` `bitmap:u32le` (have-bits, LSB = chunk 0) | unsegmented |
+
+- Downlink (anchor → nodes) leans on the bench-measured 100 % segmented
+  delivery; uplink drains chunks across kick windows and VNR repeats in 2–3
+  consecutive windows, same knob as the ACK roadmap (§8).
+- `codec`: 0 = C2-1200 (6 B / 40 ms), 1 = C2-700C (4 B / 40 ms).
+- Note-level dedup `(src, vid)` is shared with the LoRa bearer; chunk sizes
+  differ per bearer on purpose, so there is no chunk-level cross-merge.
+- Voice traffic is policy-capped (≤ 8 s, 1 note / src / 30 s) and never rides
+  during an active CS-critical window — this plane's job is still the CS
+  uplink.
+
+## 10. Changelog
 
 - **v1.0 · 2026-08-11** — Baseline spec: MHB + chat(MSG/ACK, `!`-free — this
   plane has opcodes, not line prefixes) + **CSR CS-uplink** (8 B unsegmented,
