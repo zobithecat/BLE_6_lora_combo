@@ -173,6 +173,10 @@ class State:
         self.bl_ts = 0.0          # last !BL answered — 30 s coalesce
         self.alerts = []          # recent !AL broadcasts (newest first)
         self.alert_idle = threading.Event()
+        # One L1 stream on the air at a time: a !BN repair overlapping a
+        # !BQ full stream interleaves two senders into the firmware queue
+        # and neither keeps its pacing (observed 2026-08-18).
+        self.stream_lock = threading.Lock()
         self.alert_idle.set()     # clear = an alert is preempting the channel
         self.baro = None          # {"hpa","temp_c","alt_m","ts"} from BMP390
         self.fans = {}            # "F00" -> {"duty","rpm","ts"} from !FS
@@ -1390,11 +1394,21 @@ def send_l1_stream(state, link, lines, label="", ttl=None):
     air = sum(hops * toa_ms(len(l.encode()) + ENVELOPE_BYTES) for l in lines)
     print(f"tx: {label or 'stream'} — {len(lines)} frames at ttl {hops} "
           f"(~{air / 1000:.1f} s of channel at ttl {hops})", flush=True)
-    for i, line in enumerate(lines):
-        state.alert_idle.wait()          # !AL takes the head of every queue
-        send_l1_line(link, line, ttl)
-        if i < len(lines) - 1:
-            time.sleep(frame_gap_s(line, ttl))
+    # The sysb64 command returns as soon as it is fed; the radio transmits
+    # the ToA *after* that, asynchronously. The §8 gap is defined from the
+    # END of a transmission (rpi3's transmit() blocks), so sleep ToA + gap
+    # or consecutive frames pile into the firmware queue and go out
+    # back-to-back — the receiver then drops 2-5 chunks per page while it
+    # is still processing the previous packet (observed 2026-08-18).
+    with state.stream_lock:
+        for i, line in enumerate(lines):
+            state.alert_idle.wait()      # !AL takes the head of every queue
+            send_l1_line(link, line, ttl)
+            toa = toa_ms(len(line.encode("utf-8")) + ENVELOPE_BYTES) / 1000.0
+            # last frame: hold the lock for its ToA so the next stream
+            # cannot collide with our tail still on the air
+            time.sleep(toa + (frame_gap_s(line, ttl) if i < len(lines) - 1
+                              else 0.1))
 
 
 def alert_broadcast(state, link, mtype, sev, area, exp, ref, text):
@@ -1412,7 +1426,10 @@ def alert_broadcast(state, link, mtype, sev, area, exp, ref, text):
             # requester to derive hops from — everyone must hear it.
             send_l1_line(link, line, RELAY_TTL_MESH)
             if r < 2:
-                time.sleep(frame_gap_s(line))
+                # + ToA: the send is async, the gap runs from TX end
+                time.sleep(toa_ms(len(line.encode("utf-8"))
+                                  + ENVELOPE_BYTES) / 1000.0
+                           + frame_gap_s(line))
     finally:
         state.alert_idle.set()
     state.alerts.insert(0, {"id": alert_id, "mtype": mtype, "sev": sev,
