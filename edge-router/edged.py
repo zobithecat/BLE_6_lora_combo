@@ -1272,6 +1272,11 @@ document.getElementById('booksmeta').textContent=
 `rev ${bks.rev} seq ${bks.seq} · ${bks.count}권 · 마지막 방송 ${age(bks.ts)}`;
 for(const b of bks.items||[])
 bt2.innerHTML+=`<tr><td>${b.id}</td><td>${esc(b.title)}</td><td>${b.cid}</td></tr>`;
+}else if((bks.items||[]).length){
+document.getElementById('booksmeta').textContent=
+`서가 ${bks.items.length}권 로드됨 · 카탈로그 미방송 (단말 !BL 또는 아래 버튼)`;
+for(const b of bks.items)
+bt2.innerHTML+=`<tr><td>${b.id}</td><td>${esc(b.title)}</td><td>${b.cid}</td></tr>`;
 }else bt2.innerHTML+='<tr><td colspan=3 style="color:var(--dim)">아직 없음</td></tr>';
 const g=d.gopher||{};
 if(g.rev){
@@ -1580,6 +1585,22 @@ class BookShelf:
         crc = b36(zlib.crc32("".join(chunks).encode("utf-8")), 6)
         header = f"!BR\t{bid}\t{p36}\t{b36(len(frames))}\t{crc}"
         return header, frames
+
+
+def book_shelf_warm(state):
+    """Load the upstream shelf once at startup so the dashboard shows it
+    before any catalog broadcast — the card used to sit on '아직 없음' after
+    every daemon restart until a !BL or the button repopulated it, which
+    reads as 'endpoint down' when the service is in fact serving pages."""
+    try:
+        entries = state.shelf.refresh_index()
+        state.books.update(items=[{"id": e["id"], "title": e["title"],
+                                   "cid": e["cid"]} for e in entries])
+        print(f"books: shelf warm — {len(entries)} books from upstream",
+              flush=True)
+    except Exception as e:
+        print(f"books: shelf warm failed ({e}) — loads on first !BL instead",
+              flush=True)
 
 
 def book_catalog_reply(state, link, have_rev, req_ttl=None):
@@ -2216,6 +2237,7 @@ def main():
     threading.Thread(target=baro_thread, args=(state, cfg), daemon=True).start()
     threading.Thread(target=repeat_thread, args=(state, link), daemon=True).start()
     threading.Thread(target=radar_thread, args=(state, cfg), daemon=True).start()
+    threading.Thread(target=book_shelf_warm, args=(state,), daemon=True).start()
 
     if mqtt:
         def status_loop():
