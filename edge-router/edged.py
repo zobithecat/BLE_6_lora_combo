@@ -375,14 +375,26 @@ class SerialLink(threading.Thread):
         self._ser = None
         self._wlock = threading.Lock()
 
+    # Feed rate, measured on the wire 2026-08-18: the shell's interrupt-driven
+    # RX ring (64 B) took 95 B full-speed bursts 8/8 with zero drops, so 16 B
+    # chunks every 5 ms (~35 ms per command) keep the ring at a quarter even
+    # when the shell thread stalls. Replaces the pre-measurement 20 ms/char
+    # (~1.9 s per command) — but note that second of accidental delay was the
+    # only thing honouring §8's no-immediate-reply rule; reply_hold_s() now
+    # does it on purpose.
+    FEED_CHUNK = 16
+    FEED_GAP_S = 0.005
+
     def slow_send(self, text):
         with self._wlock:
             ser = self._ser
             if ser is None:
                 raise IOError("serial not connected")
-            for ch in (text + "\n").encode():
-                ser.write(bytes([ch]))
-                time.sleep(0.02)
+            data = (text + "\n").encode()
+            for i in range(0, len(data), self.FEED_CHUNK):
+                ser.write(data[i:i + self.FEED_CHUNK])
+                ser.flush()
+                time.sleep(self.FEED_GAP_S)
 
     def run(self):
         import serial  # pyserial
@@ -736,9 +748,33 @@ def toa_ms(payload_bytes, sf=RF_SF, bw=RF_BW, cr_denom=RF_CR_DENOM,
     return t_preamble + n_payload * t_sym
 
 
-def frame_gap_s(line):
-    """Inter-packet gap for a multi-packet stream: 3 x ToA(real frame) x 1.3."""
-    return 3.0 * toa_ms(len(line.encode("utf-8")) + ENVELOPE_BYTES) * 1.3 / 1000.0
+def frame_gap_s(line, ttl=None):
+    """Inter-packet gap for a multi-packet stream: relay cost (v1.8 §8).
+    A frame at ttl=n costs the mesh n transmissions (origin + n-1 forwards),
+    so gap = n x ToA(real frame) x 1.3 — the flat "3 x" of the original rule
+    was ttl=3's cost spelled out; a ttl=1 reply paces three times faster."""
+    hops = 3 if ttl is None else max(1, min(3, int(ttl)))
+    return hops * toa_ms(len(line.encode("utf-8")) + ENVELOPE_BYTES) * 1.3 / 1000.0
+
+
+def reply_hold_s(rx_text):
+    """v1.8 §8: a request is never answered immediately — the requester is
+    still turning its radio around (the inline Range PONG measured 100 % loss).
+    Hold 4 x ToA of the packet just RECEIVED before the first reply frame.
+    This used to come free from the 20 ms/char serial feed; now it is paid
+    deliberately."""
+    return 4.0 * toa_ms(len(rx_text.encode("utf-8")) + ENVELOPE_BYTES) / 1000.0
+
+
+def reply_after_hold(rx_text, target, *args):
+    """Spawn a request-triggered reply on its own thread after the §8 hold."""
+    hold = reply_hold_s(rx_text)
+
+    def run():
+        time.sleep(hold)
+        target(*args)
+
+    threading.Thread(target=run, daemon=True).start()
 
 
 class Counter:
@@ -1350,15 +1386,15 @@ def send_l1_stream(state, link, lines, label="", ttl=None):
     """Send a multi-packet L1 stream with airtime-honest pacing (v1.8 §8),
     yielding the channel to !AL whenever an alert preempts (the stream pauses
     and resumes; receivers close the resulting gap with !GN, no restart)."""
-    air = sum(3.0 * toa_ms(len(l.encode()) + ENVELOPE_BYTES) for l in lines)
-    print(f"tx: {label or 'stream'} — {len(lines)} frames at ttl "
-          f"{ttl if ttl is not None else RELAY_TTL_MESH} "
-          f"(~{air / 1000:.1f} s of channel at ttl 3)", flush=True)
+    hops = RELAY_TTL_MESH if ttl is None else max(1, min(RELAY_TTL_MESH, int(ttl)))
+    air = sum(hops * toa_ms(len(l.encode()) + ENVELOPE_BYTES) for l in lines)
+    print(f"tx: {label or 'stream'} — {len(lines)} frames at ttl {hops} "
+          f"(~{air / 1000:.1f} s of channel at ttl {hops})", flush=True)
     for i, line in enumerate(lines):
         state.alert_idle.wait()          # !AL takes the head of every queue
         send_l1_line(link, line, ttl)
         if i < len(lines) - 1:
-            time.sleep(frame_gap_s(line))
+            time.sleep(frame_gap_s(line, ttl))
 
 
 def alert_broadcast(state, link, mtype, sev, area, exp, ref, text):
@@ -2100,18 +2136,15 @@ def main():
             art_id = ev["text"].split("\t")[1].strip() if "\t" in ev["text"] else ""
             if art_id and art_id not in state.gq_serving:
                 state.gq_serving.add(art_id)
-                threading.Thread(target=gopher_article_broadcast,
-                                 args=(state, link, cfg, art_id,
-                                       ev.get("ttl")),
-                                 daemon=True).start()
+                reply_after_hold(ev["text"], gopher_article_broadcast,
+                                 state, link, cfg, art_id, ev.get("ttl"))
         # !GN (v1.8): selective chunk repair for the last streamed article.
         if ev["type"] == "lora_message" and ev["text"].startswith("!GN\t"):
             p = ev["text"].split("\t")
             if len(p) >= 3:
-                threading.Thread(target=gopher_repair,
-                                 args=(state, link, p[1].strip(),
-                                       p[2].strip(), ev.get("ttl")),
-                                 daemon=True).start()
+                reply_after_hold(ev["text"], gopher_repair,
+                                 state, link, p[1].strip(), p[2].strip(),
+                                 ev.get("ttl"))
         # ── Book plane (v1.10) ──
         if ev["type"] == "lora_message" and ev["text"].startswith("!BL"):
             have = (ev["text"].split("\t")[1].strip()
@@ -2120,9 +2153,8 @@ def main():
                 print(f"bl: coalesced (have={have})", flush=True)
             else:
                 state.bl_ts = time.time()
-                threading.Thread(target=book_catalog_reply,
-                                 args=(state, link, have, ev.get("ttl")),
-                                 daemon=True).start()
+                reply_after_hold(ev["text"], book_catalog_reply,
+                                 state, link, have, ev.get("ttl"))
         if ev["type"] == "lora_message" and ev["text"].startswith("!BQ\t"):
             p = ev["text"].split("\t")
             if len(p) >= 3:
@@ -2132,10 +2164,8 @@ def main():
                     bid = None
                 if bid and (bid, page) not in state.bq_serving:
                     state.bq_serving.add((bid, page))
-                    threading.Thread(target=book_page_broadcast,
-                                     args=(state, link, bid, page,
-                                           ev.get("ttl")),
-                                     daemon=True).start()
+                    reply_after_hold(ev["text"], book_page_broadcast,
+                                     state, link, bid, page, ev.get("ttl"))
                 elif bid:
                     print(f"bq: {bid} p{page} already in flight — coalesced",
                           flush=True)
@@ -2147,10 +2177,9 @@ def main():
                 except ValueError:
                     page = None
                 if page is not None:
-                    threading.Thread(target=book_page_repair,
-                                     args=(state, link, p[1].strip(), page,
-                                           p[3].strip(), ev.get("ttl")),
-                                     daemon=True).start()
+                    reply_after_hold(ev["text"], book_page_repair,
+                                     state, link, p[1].strip(), page,
+                                     p[3].strip(), ev.get("ttl"))
         # !GL (v1.6): menu pull. The reply is a broadcast, so one answer
         # serves everyone — coalesce for 30 s to survive simultaneous
         # wake-ups without a menu storm.
@@ -2161,9 +2190,8 @@ def main():
                 print(f"gl: coalesced (have={have}, within 30 s)", flush=True)
             else:
                 state.gl_ts = time.time()
-                threading.Thread(target=gopher_menu_reply,
-                                 args=(state, link, cfg, have, ev.get("ttl")),
-                                 daemon=True).start()
+                reply_after_hold(ev["text"], gopher_menu_reply,
+                                 state, link, cfg, have, ev.get("ttl"))
 
     link = SerialLink(port, on_event, state)
     link.start()
