@@ -1,7 +1,0 @@
-{
-  "tool_name": "Bash",
-  "tool_input_preview": "{\"command\":\"for i in $(seq 1 12); do R=$(curl -s --max-time 5 http://02-pizeroatoffice.tail1112bc.ts.net:8080/status | python3 -c \\\"\\nimport json,sys\\nd=json.load(sys.stdin)\\nrx=[m['text'] for m in d[...",
-  "error": "Exit code 1\nRX:SYS CSRATE 10 8|SYS:⚙️ 앵커 적용됨 — 연결 10s / 메시 갭 8s",
-  "timestamp": "2026-08-07T09:06:16.926Z",
-  "retry_count": 1
-}
