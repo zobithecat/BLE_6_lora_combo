@@ -322,6 +322,7 @@ class State:
                 "cs": {"connected": self.cs_connected, "last": self.last_distance},
                 "lora_neighbours": self.lora_neighbours,
                 "frames": list(self.frames)[-120:],
+                "routers": self.routers,
                 "mesh_peers": self.mesh_peers,
                 "mesh_cs": self.mesh_cs,
                 "gopher": self.gopher,
@@ -1072,6 +1073,7 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
   <div class=big id=ifft>—<small> m</small></div>
   <div class=sub id=csdetail></div><canvas id=spark width=600 height=96></canvas></div>
  <div class=card><h2>LoRa 이웃</h2><table id=lora><tr><th>ID</th><th>RSSI</th><th>마지막 수신</th></tr></table></div>
+ <div class=card><h2>이웃 라우터 (!RB, v1.11)</h2><table id=rtrs><tr><th>ns</th><th>caps</th><th>news</th><th>book</th><th>RSSI</th><th>마지막 비컨</th></tr></table></div>
  <div class=card><h2>Mesh 피어</h2><table id=mesh><tr><th>주소</th><th>ID</th><th>RSSI</th><th>마지막 MHB</th></tr></table></div>
  <div class=card><h2>CS 수집 (mesh 업링크)</h2><table id=meshcs><tr><th>측정 노드</th><th>ifft</th><th>ps</th><th>rtt</th><th>수신</th></tr></table></div>
  <div class=card><h2>🌡️ 기압 기준국 (BMP390)</h2>
@@ -1379,6 +1381,12 @@ const rx=[...(d.lora_messages||[]),...(d.mesh_messages||[])].filter(m=>m.dir==='
 const newest=rx.length?Math.max(...rx.map(m=>m.ts)):0;
 if(lastRxTs===null){lastRxTs=newest}          // 초기 로드: 과거분엔 침묵
 else if(newest>lastRxTs){lastRxTs=newest;playChime()}
+const rt=document.getElementById('rtrs');
+rt.innerHTML='<tr><th>ns</th><th>caps</th><th>news</th><th>book</th><th>RSSI</th><th>마지막 비컨</th></tr>';
+const rtrs=Object.entries(d.routers||{});
+if(rtrs.length)for(const[ns,r]of rtrs)
+rt.innerHTML+=`<tr><td style="font-family:monospace">${esc(ns)}</td><td>${esc(r.caps||'-')}</td><td style="font-family:monospace">${esc(r.news_rev||'-')}</td><td style="font-family:monospace">${esc(r.book_rev||'-')}</td><td>${r.rssi??'?'} dBm</td><td>${age(r.ts)}</td></tr>`;
+else rt.innerHTML+='<tr><td colspan=6 style="color:var(--dim)">아직 없음</td></tr>';
 const fl=document.getElementById('flog');
 const flStick=fl.scrollTop+fl.clientHeight>=fl.scrollHeight-20||!fl.dataset.n;
 fl.innerHTML=(d.frames||[]).map(f=>{
