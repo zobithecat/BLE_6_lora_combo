@@ -20,6 +20,7 @@ import io
 import json
 import os
 import queue
+from collections import deque
 import re
 import socket
 import sys
@@ -181,6 +182,9 @@ class State:
         # other routers (so a queued `*` reply can yield to them).
         self.routers = {}
         self.overheard = {}
+        # Raw frame log (the rpi3 router's frame log, ported): every LoRa
+        # line in or out, newest last, for the dashboard.
+        self.frames = deque(maxlen=300)
         self.alert_idle.set()     # clear = an alert is preempting the channel
         self.baro = None          # {"hpa","temp_c","alt_m","ts"} from BMP390
         self.fans = {}            # "F00" -> {"duty","rpm","ts"} from !FS
@@ -211,6 +215,10 @@ class State:
             self.mesh_messages.append(msg)
             del self.mesh_messages[:-50]
 
+    def note_frame(self, direction, line, rssi=None, snr=None, ttl=None):
+        self.frames.append({"dir": direction, "line": line, "rssi": rssi,
+                            "snr": snr, "ttl": ttl, "ts": time.time()})
+
     def apply(self, ev):
         now = time.time()
         with self._lock:
@@ -233,6 +241,8 @@ class State:
                 if ev.get("rssi") is not None:
                     n["rssi"] = ev["rssi"]
             elif t == "lora_message":
+                self.note_frame("rx", ev["text"], ev.get("rssi"),
+                                ev.get("snr"), ev.get("ttl"))
                 # [SOF]/[EOF] are chunking frame markers, not content — they
                 # still land in the JSONL event log, just not in the chat.
                 # L1 system lines ('!'-prefixed, protocol v1.3) never enter
@@ -311,6 +321,7 @@ class State:
                 "board_boots": self.board_boots,
                 "cs": {"connected": self.cs_connected, "last": self.last_distance},
                 "lora_neighbours": self.lora_neighbours,
+                "frames": list(self.frames)[-120:],
                 "mesh_peers": self.mesh_peers,
                 "mesh_cs": self.mesh_cs,
                 "gopher": self.gopher,
@@ -1128,6 +1139,8 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
     style="flex:1;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:8px 12px;font:inherit">
    <button style="background:var(--accent);border:0;border-radius:8px;color:#0d1117;font-weight:600;padding:8px 18px;cursor:pointer">전송</button>
   </form></div>
+ <div class=card style="grid-column:1/-1"><h2>프레임 로그 (LoRa 원문)</h2>
+  <div id=flog style="max-height:260px;overflow-y:auto;font:11px ui-monospace,SFMono-Regular,Menlo,monospace;line-height:1.7;white-space:pre"></div></div>
 </div>
 <footer id=counts></footer>
 <script>
@@ -1366,6 +1379,16 @@ const rx=[...(d.lora_messages||[]),...(d.mesh_messages||[])].filter(m=>m.dir==='
 const newest=rx.length?Math.max(...rx.map(m=>m.ts)):0;
 if(lastRxTs===null){lastRxTs=newest}          // 초기 로드: 과거분엔 침묵
 else if(newest>lastRxTs){lastRxTs=newest;playChime()}
+const fl=document.getElementById('flog');
+const flStick=fl.scrollTop+fl.clientHeight>=fl.scrollHeight-20||!fl.dataset.n;
+fl.innerHTML=(d.frames||[]).map(f=>{
+const t=new Date(f.ts*1000).toTimeString().slice(0,8);
+const ar=f.dir==='tx'?'<span style="color:#3fb950">&raquo;</span>':'<span style="color:#58a6ff">&laquo;</span>';
+const meta=[f.ttl!=null?'ttl'+f.ttl:null,f.rssi!=null?f.rssi+'dBm':null,f.snr!=null?f.snr+'dB':null].filter(Boolean).join(' ');
+return `<div><span style="color:var(--dim)">${t}</span> ${ar} <span style="display:inline-block;min-width:140px;color:var(--dim)">${esc(meta)}</span>${esc(f.line.split('\t').join('\\t'))}</div>`;
+}).join('');
+fl.dataset.n=(d.frames||[]).length;
+if(flStick)fl.scrollTop=fl.scrollHeight;
 document.getElementById('counts').textContent='events: '+
 Object.entries(d.event_counts).map(([k,v])=>`${k} ${v}`).join(' · ');
 }catch(e){document.getElementById('port').className='pill bad'}}
@@ -1462,6 +1485,7 @@ def send_l1_line(link, line, ttl=None):
     cmd = "pager sysb64 " + base64.b64encode(line.encode("utf-8")).decode()
     if ttl is not None:
         cmd += f" {int(ttl)}"
+    link.state.note_frame("tx", line, ttl=int(ttl) if ttl is not None else 3)
     link.slow_send(cmd)
 
 
@@ -1864,6 +1888,7 @@ def gopher_broadcast(state, link, cfg, force=False, req_ttl=None):
             for i, piece in enumerate(pieces, 1):
                 tag = f"({i}/{len(pieces)}) " if len(pieces) > 1 else ""
                 b64 = base64.b64encode((tag + piece).encode("utf-8")).decode()
+                link.state.note_frame("tx", tag + piece)
                 link.slow_send("pager sendb64 " + b64)
                 if i < len(pieces):
                     time.sleep(SEND_PIECE_GAP_S)
@@ -1897,6 +1922,7 @@ def repeat_thread(state, link):
             for i, piece in enumerate(pieces, 1):
                 tag = f"({i}/{len(pieces)}) " if len(pieces) > 1 else ""
                 b64 = base64.b64encode((tag + piece).encode("utf-8")).decode()
+                link.state.note_frame("tx", tag + piece)
                 link.slow_send("pager sendb64 " + b64)
                 if i < len(pieces):
                     time.sleep(SEND_PIECE_GAP_S)
@@ -2162,6 +2188,7 @@ def make_handler(state, link, cfg):
                     else:
                         line = f"!FAN\t{target}\tGET"
                     b64 = base64.b64encode(line.encode()).decode()
+                    link.state.note_frame("tx", line, ttl=3)
                     link.slow_send("pager sysb64 " + b64)
                     return self._json(200, {"ok": True, "sent": line})
                 except Exception as e:
@@ -2198,6 +2225,8 @@ def make_handler(state, link, cfg):
                             b64 = base64.b64encode(
                                 (tag + piece).encode("utf-8")).decode()
                             link.slow_send(cmd + " " + b64)
+                            if "msendb64" not in cmd:
+                                link.state.note_frame("tx", tag + piece)
                             record("tx", tag + piece)
                         except Exception as e:
                             record("tx", f"[전송 실패: {e}]")
