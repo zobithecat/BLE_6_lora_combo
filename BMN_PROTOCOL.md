@@ -142,7 +142,48 @@ pager cfg mesh-reset         wipe persisted mesh state (SEQ/RPL/keys) + reboot
 - Bench keys / no real provisioner; group 0xC000 flat — production needs real
   key management and per-zone groups.
 
-## 9. Changelog
+## 9. RESERVED — voice note opcodes (v1.1, spec merged, not implemented)
+
+> The plane spec is **merged upstream**: `gopher-over-lora/lora/VOICE.md`
+> **v1.12** (2026-08-19) — payload format, policy, the LoRa twin, repair
+> discipline and the cost table all live there; this section is the mesh-side
+> **opcode registry entry**, and 0x0E–0x10 are now reserved. Implementation
+> lands as a **minor** bump (unknown opcodes drop free, §3). Purpose:
+> **async** voice notes and pre-rendered guidance clips (Codec2, 200–300 B
+> for 2 s — raw frames, no container header; an earlier draft quoted `.c2`
+> file sizes). Real-time voice remains impossible on this bearer and is not
+> what this is.
+
+| op | name | dst | payload | class |
+|----|------|-----|---------|-------|
+| `0x0E` | **VNA** note announce | group | `vid:u16le` `n:u8` `codec:u8` `crc32:u32le` (8 B) | unsegmented — the reliable class |
+| `0x0F` | **VCH** note chunk | group | `vid:u16le` `seq:u8` + codec bytes ≤ 84 B | segmented, best-effort |
+| `0x10` | **VNR** repair request | **unicast** to note src | `vid:u16le` `bitmap:u32le` (have-bits, LSB = chunk 0) | unsegmented |
+
+- Downlink (anchor → nodes) leans on the bench-measured 100 % segmented
+  delivery; uplink drains chunks across kick windows and VNR repeats in 2–3
+  consecutive windows, same knob as the ACK roadmap (§8).
+- `codec`: 0 = C2-1200 (6 B / 40 ms), 1 = C2-700C (4 B / 40 ms, 28 bits
+  padded). VCH deliberately carries no codec byte, unlike the LoRa chunk
+  frame (VOICE.md §4.2): mesh transport is MIC-protected and VNA rides the
+  reliable class, so announce loss is the unsegmented class's problem to
+  solve, not every chunk's 84 B budget.
+- **VNR bitmaps obey the v1.10 range rule** (VOICE.md §4.1, the 2026-08-16
+  reversed-digit incident): any bit ≥ `n` set → the sender re-sends
+  **everything**, never a subset built from digits that may be reordered.
+- Note-level dedup is conceptually `(node id, vid)` shared with the LoRa
+  bearer (VOICE.md §3): BMN payloads carry no voice addresses — the mesh
+  provides source identity, and receivers resolve mesh addr → node id via
+  the node table. Chunk sizes differ per bearer on purpose, so there is no
+  chunk-level cross-merge.
+- Whole-note crc32 mismatch after reassembly indicts the *announce*, not the
+  audio (chunks arrive MIC-verified on this bearer): keep the note, mark it
+  unverified — the VOICE.md §4.2 rule, transport-adjusted.
+- Voice traffic is policy-capped (≤ 8 s, 1 note / src / 30 s) and never rides
+  during an active CS-critical window — this plane's job is still the CS
+  uplink.
+
+## 10. Changelog
 
 - **v1.0 · 2026-08-11** — Baseline spec: MHB + chat(MSG/ACK, `!`-free — this
   plane has opcodes, not line prefixes) + **CSR CS-uplink** (8 B unsegmented,
