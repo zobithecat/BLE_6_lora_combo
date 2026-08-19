@@ -177,6 +177,10 @@ class State:
         # !BQ full stream interleaves two senders into the firmware queue
         # and neither keeps its pacing (observed 2026-08-18).
         self.stream_lock = threading.Lock()
+        # Router plane (v1.11): !RB beacons heard, and reply headers from
+        # other routers (so a queued `*` reply can yield to them).
+        self.routers = {}
+        self.overheard = {}
         self.alert_idle.set()     # clear = an alert is preempting the channel
         self.baro = None          # {"hpa","temp_c","alt_m","ts"} from BMP390
         self.fans = {}            # "F00" -> {"duty","rpm","ts"} from !FS
@@ -770,12 +774,82 @@ def reply_hold_s(rx_text):
     return 4.0 * toa_ms(len(rx_text.encode("utf-8")) + ENVELOPE_BYTES) / 1000.0
 
 
-def reply_after_hold(rx_text, target, *args):
-    """Spawn a request-triggered reply on its own thread after the §8 hold."""
+def fnv1a(text):
+    """32-bit FNV-1a — the hash the fleet uses for dedup, slots and (v1.11)
+    the alert namespace."""
+    h = 0x811C9DC5
+    for b in text.encode("utf-8"):
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+def alert_ns(identity, salt=0):
+    """2-char base36 alert namespace (v1.11 §5): two routers on one floor
+    must not issue the same alert_id for different alerts, or a later cancel
+    is ambiguous. Hashed from a stable host identity; salt bumps when a !RB
+    beacon shows our ns under a foreign src."""
+    seed = identity if salt == 0 else f"{identity}#{salt}"
+    return b36(fnv1a(seed) % (36 * 36)).rjust(2, "0")
+
+
+# The pulls that carry the optional trailing <router> field (v1.11), with
+# the 0-based index that field occupies after a tab split.
+ADDRESSED_PULLS = {"!GL": 2, "!GQ": 2, "!GN": 3, "!BL": 2, "!BQ": 3, "!BN": 4}
+
+# Reply headers/chunks that, heard from another router, mean that object is
+# already being served — key by object so a queued `*` reply can yield.
+def overheard_key(text):
+    head = text.split("\t")
+    kind = head[0]
+    if kind == "!GA":
+        return ("menu",)
+    if kind in ("!GR", "!GD") and len(head) > 1:
+        return ("art", head[1])
+    if kind in ("!BC", "!BT"):
+        return ("cat",)
+    if kind in ("!BR", "!BD") and len(head) > 2:
+        return ("page", head[1], head[2])
+    return None
+
+
+def request_meta(rx_text, own_id):
+    """(serve, star, key) of an inbound pull (v1.11 addressing)."""
+    parts = rx_text.split("\t")
+    idx = ADDRESSED_PULLS.get(parts[0])
+    if idx is None:
+        return True, False, None
+    target = parts[idx].strip() if len(parts) > idx and parts[idx].strip() else "*"
+    kind = parts[0]
+    if kind == "!GL":
+        key = ("menu",)
+    elif kind in ("!GQ", "!GN"):
+        key = ("art", parts[1]) if len(parts) > 1 else None
+    elif kind == "!BL":
+        key = ("cat",)
+    else:
+        key = ("page", parts[1], parts[2]) if len(parts) > 2 else None
+    return target in ("*", own_id), target == "*", key
+
+
+def reply_after_hold(rx_text, target, *args, state=None, own_id=None):
+    """Spawn a request-triggered reply after the §8 hold — plus, for a `*`
+    pull in a multi-router cell (v1.11), our deterministic slot and a yield
+    when another router's reply header is overheard first."""
     hold = reply_hold_s(rx_text)
+    star, key = False, None
+    if state is not None and own_id:
+        _, star, key = request_meta(rx_text, own_id)
+        if star and key is not None:
+            hold += (fnv1a(own_id) % 4) * \
+                (toa_ms(len(rx_text.encode("utf-8")) + ENVELOPE_BYTES) / 1000.0)
+    asked = time.time()
 
     def run():
         time.sleep(hold)
+        if star and key is not None and \
+                state.overheard.get(key, 0.0) >= asked:
+            print(f"yield: another router already answered {key}", flush=True)
+            return
         target(*args)
 
     threading.Thread(target=run, daemon=True).start()
@@ -1418,7 +1492,7 @@ def send_l1_stream(state, link, lines, label="", ttl=None):
 
 def alert_broadcast(state, link, mtype, sev, area, exp, ref, text):
     """!AL — unsolicited, repeated 3x, preempts document streams (v1.8)."""
-    alert_id = b36(state.alert_ctr.next())
+    alert_id = state.alert_ns + b36(state.alert_ctr.next())
     line = (f"!AL\t{alert_id}\t{mtype}\t{sev}\t{area}\t{exp}\t{ref}\t-\t{text}")
     over = len(line.encode("utf-8")) - LINE_BUDGET
     if over > 0:  # trim the trailing instruction, never the header fields
@@ -1585,6 +1659,53 @@ class BookShelf:
         crc = b36(zlib.crc32("".join(chunks).encode("utf-8")), 6)
         header = f"!BR\t{bid}\t{p36}\t{b36(len(frames))}\t{crc}"
         return header, frames
+
+
+def rb_receive(state, text, ev):
+    """A !RB beacon (v1.11). The console parser does not surface the envelope
+    src, but we never hear our own TX — every received beacon is another
+    router, so "our ns on the air" is a collision by definition."""
+    p = (text.split("\t") + ["-"] * 9)[:9]
+    ns = p[2].strip() or "-"
+    state.routers[ns] = {"caps": p[1], "news_rev": p[3], "book_rev": p[4],
+                         "lat": p[5], "lon": p[6], "floor": p[7],
+                         "room": p[8], "rssi": ev.get("rssi"),
+                         "ts": time.time()}
+    if ns == state.alert_ns:
+        state.ns_salt += 1
+        try:
+            with open(state.ns_salt_path, "w") as fh:
+                fh.write(str(state.ns_salt))
+        except Exception as e:
+            print(f"ns salt persist failed ({e})", flush=True)
+        was = state.alert_ns
+        state.alert_ns = alert_ns(state.ns_identity, state.ns_salt)
+        print(f"alert ns collision: a peer also uses {was} — rehashed to "
+              f"{state.alert_ns}", flush=True)
+
+
+def beacon_thread(state, link, cfg):
+    """!RB every beacon_interval_s ± jitter, always ttl=1 (v1.11 §5: the RSSI
+    of a relayed beacon is the relay's — devices select on direct signal)."""
+    import random
+    interval = float(cfg.get("beacon_interval_s", "60"))
+    jitter = float(cfg.get("beacon_jitter_s", "10"))
+    while True:
+        time.sleep(max(5.0, interval + random.uniform(-jitter, jitter)))
+        if not state.port_connected:
+            continue
+        try:
+            line = "\t".join(["!RB", "NBA", state.alert_ns,
+                              state.gopher.get("rev") or "-",
+                              state.books.get("rev") or "-",
+                              cfg.get("router_lat", "-") or "-",
+                              cfg.get("router_lon", "-") or "-",
+                              cfg.get("router_floor", "-") or "-",
+                              cfg.get("router_room", "-") or "-"])
+            send_l1_line(link, line, 1)
+            print(f"tx: beacon {line!r}", flush=True)
+        except Exception as e:
+            print(f"beacon skipped ({e})", flush=True)
 
 
 def book_shelf_warm(state):
@@ -2117,6 +2238,17 @@ def load_config(path):
         "state_dir": "/var/lib/edge-router",
         "alert_drill_marker": "1",
         "books_index_selector": "/books/index",
+        # Router plane (v1.11): !RB beacon + alert namespace. P10 has no
+        # GNSS, so position is configured — it is a fixed installation.
+        "beacon_enabled": "1",
+        "beacon_interval_s": "60",
+        "beacon_jitter_s": "10",
+        "router_lat": "-",
+        "router_lon": "-",
+        "router_floor": "-",
+        "router_room": "-",
+        "alert_ns_identity": "",   # empty = machine hostname
+
         "book_page_size": "20",
         "book_max_bytes": "2097152",
     }
@@ -2155,6 +2287,17 @@ def main():
     state.seq_ctr = Counter(os.path.join(var, "gopher_seq"))
     state.alert_ctr = Counter(os.path.join(var, "alert_id"))
     state.book_seq = Counter(os.path.join(var, "book_seq"))
+    # Router plane (v1.11): alert namespace from a stable host identity.
+    state.ns_identity = cfg.get("alert_ns_identity") or socket.gethostname()
+    state.ns_salt_path = os.path.join(var, "alert_ns_salt")
+    try:
+        with open(state.ns_salt_path) as fh:
+            state.ns_salt = int(fh.read().strip() or 0)
+    except Exception:
+        state.ns_salt = 0
+    state.alert_ns = alert_ns(state.ns_identity, state.ns_salt)
+    print(f"router plane: ns={state.alert_ns} "
+          f"(from {state.ns_identity!r} salt {state.ns_salt})", flush=True)
     state.shelf = BookShelf(cfg)
     jsonl = JsonlSink(cfg["events_log"])
     mqtt = None
@@ -2167,24 +2310,43 @@ def main():
         jsonl.write(ev)
         if mqtt:
             mqtt.write(ev)
+        # Router plane (v1.11): note reply headers from other routers (a
+        # queued `*` reply of ours yields to them), record beacons, and
+        # ignore pulls addressed to another router.
+        _serve = True
+        if ev["type"] == "lora_message":
+            _k = overheard_key(ev["text"])
+            if _k:
+                state.overheard[_k] = time.time()
+                if len(state.overheard) > 64:
+                    for _stale in list(state.overheard)[:-32]:
+                        del state.overheard[_stale]
+            if ev["text"].startswith("!RB\t"):
+                rb_receive(state, ev["text"], ev)
+            _serve, _, _ = request_meta(ev["text"], cfg["anchor_id"])
+            if not _serve:
+                print("pull addressed to another router — ignoring "
+                      + ev["text"].split("\t")[0], flush=True)
         # !GQ over LoRa: an endpoint asked for an article body (v1.5).
         # Coalesce repeats for the same art_id while its stream is queued or
         # on the air; the stream itself runs on its own thread.
-        if ev["type"] == "lora_message" and ev["text"].startswith("!GQ\t"):
+        if _serve and ev["type"] == "lora_message" and ev["text"].startswith("!GQ\t"):
             art_id = ev["text"].split("\t")[1].strip() if "\t" in ev["text"] else ""
             if art_id and art_id not in state.gq_serving:
                 state.gq_serving.add(art_id)
                 reply_after_hold(ev["text"], gopher_article_broadcast,
-                                 state, link, cfg, art_id, ev.get("ttl"))
+                                 state, link, cfg, art_id, ev.get("ttl"),
+                                 state=state, own_id=cfg["anchor_id"])
         # !GN (v1.8): selective chunk repair for the last streamed article.
-        if ev["type"] == "lora_message" and ev["text"].startswith("!GN\t"):
+        if _serve and ev["type"] == "lora_message" and ev["text"].startswith("!GN\t"):
             p = ev["text"].split("\t")
             if len(p) >= 3:
                 reply_after_hold(ev["text"], gopher_repair,
                                  state, link, p[1].strip(), p[2].strip(),
-                                 ev.get("ttl"))
+                                 ev.get("ttl"),
+                                 state=state, own_id=cfg["anchor_id"])
         # ── Book plane (v1.10) ──
-        if ev["type"] == "lora_message" and ev["text"].startswith("!BL"):
+        if _serve and ev["type"] == "lora_message" and ev["text"].startswith("!BL"):
             have = (ev["text"].split("\t")[1].strip()
                     if "\t" in ev["text"] else "-") or "-"
             if time.time() - state.bl_ts < 30:
@@ -2192,8 +2354,9 @@ def main():
             else:
                 state.bl_ts = time.time()
                 reply_after_hold(ev["text"], book_catalog_reply,
-                                 state, link, have, ev.get("ttl"))
-        if ev["type"] == "lora_message" and ev["text"].startswith("!BQ\t"):
+                                 state, link, have, ev.get("ttl"),
+                                 state=state, own_id=cfg["anchor_id"])
+        if _serve and ev["type"] == "lora_message" and ev["text"].startswith("!BQ\t"):
             p = ev["text"].split("\t")
             if len(p) >= 3:
                 try:
@@ -2203,11 +2366,12 @@ def main():
                 if bid and (bid, page) not in state.bq_serving:
                     state.bq_serving.add((bid, page))
                     reply_after_hold(ev["text"], book_page_broadcast,
-                                     state, link, bid, page, ev.get("ttl"))
+                                     state, link, bid, page, ev.get("ttl"),
+                                     state=state, own_id=cfg["anchor_id"])
                 elif bid:
                     print(f"bq: {bid} p{page} already in flight — coalesced",
                           flush=True)
-        if ev["type"] == "lora_message" and ev["text"].startswith("!BN\t"):
+        if _serve and ev["type"] == "lora_message" and ev["text"].startswith("!BN\t"):
             p = ev["text"].split("\t")
             if len(p) >= 4:
                 try:
@@ -2217,11 +2381,12 @@ def main():
                 if page is not None:
                     reply_after_hold(ev["text"], book_page_repair,
                                      state, link, p[1].strip(), page,
-                                     p[3].strip(), ev.get("ttl"))
+                                     p[3].strip(), ev.get("ttl"),
+                                     state=state, own_id=cfg["anchor_id"])
         # !GL (v1.6): menu pull. The reply is a broadcast, so one answer
         # serves everyone — coalesce for 30 s to survive simultaneous
         # wake-ups without a menu storm.
-        if ev["type"] == "lora_message" and ev["text"].startswith("!GL"):
+        if _serve and ev["type"] == "lora_message" and ev["text"].startswith("!GL"):
             have = (ev["text"].split("\t")[1].strip()
                     if "\t" in ev["text"] else "-") or "-"
             if time.time() - state.gl_ts < 30:
@@ -2229,7 +2394,8 @@ def main():
             else:
                 state.gl_ts = time.time()
                 reply_after_hold(ev["text"], gopher_menu_reply,
-                                 state, link, cfg, have, ev.get("ttl"))
+                                 state, link, cfg, have, ev.get("ttl"),
+                                 state=state, own_id=cfg["anchor_id"])
 
     link = SerialLink(port, on_event, state)
     link.start()
@@ -2238,6 +2404,9 @@ def main():
     threading.Thread(target=repeat_thread, args=(state, link), daemon=True).start()
     threading.Thread(target=radar_thread, args=(state, cfg), daemon=True).start()
     threading.Thread(target=book_shelf_warm, args=(state,), daemon=True).start()
+    if cfg.get("beacon_enabled", "1") == "1":
+        threading.Thread(target=beacon_thread, args=(state, link, cfg),
+                         daemon=True).start()
 
     if mqtt:
         def status_loop():
