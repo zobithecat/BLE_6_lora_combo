@@ -559,18 +559,29 @@ def baro_thread(state, cfg):
     period = int(cfg.get("baro_period_s", "10"))
     sea_hpa = float(cfg.get("baro_sea_level_hpa", "1013.25"))
     sensor = None
+    probe_fails = 0
     while True:
         try:
             if sensor is None:
+                last_err = None
                 for addr in (0x77, 0x76):
                     try:
                         sensor = BMP390(int(cfg.get("baro_i2c_bus", "1")), addr)
                         print(f"baro: BMP390 up at 0x{addr:02X} "
                               f"(chip 0x{sensor.chip:02X})", flush=True)
+                        probe_fails = 0
                         break
-                    except Exception:
+                    except Exception as e:
+                        last_err = e
                         sensor = None
                 if sensor is None:
+                    # Say why, but not every 30 s forever. The silent loop
+                    # hid a corrupted _ctypes.so for hours (2026-08-20) —
+                    # the sensor was fine, the import was dead.
+                    if probe_fails % 10 == 0:
+                        print(f"baro: probe failed ({last_err!r}) — "
+                              f"retrying every 30 s", flush=True)
+                    probe_fails += 1
                     time.sleep(30)
                     continue
             p_pa, t_c = sensor.read()
