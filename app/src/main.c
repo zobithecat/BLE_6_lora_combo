@@ -99,7 +99,10 @@ static void cs_bridge_thread(void *p1, void *p2, void *p3)
 		 */
 		if (CONFIG_APP_CS_LORA_REPORT_INTERVAL_S > 0 && have_fix &&
 		    (k_uptime_get() - last_report_ms) >=
-			    (int64_t)CONFIG_APP_CS_LORA_REPORT_INTERVAL_S * 1000) {
+			    (int64_t)CONFIG_APP_CS_LORA_REPORT_INTERVAL_S * 1000 &&
+		    !lora_link_beacon_deferred(
+			    k_uptime_get(), last_report_ms,
+			    (int32_t)CONFIG_APP_CS_LORA_REPORT_INTERVAL_S * 1000)) {
 			struct cs_distance d;
 
 			if (cs_ranging_distance(&d)) {

@@ -296,6 +296,19 @@ static int cmd_rf(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+static int cmd_hold(const struct shell *sh, size_t argc, char **argv)
+{
+	long ms = strtol(argv[1], NULL, 10);
+
+	if (ms < 0 || ms > 600000) {
+		shell_error(sh, "hold: 0..600000 ms");
+		return -EINVAL;
+	}
+	lora_link_hold_beacons((int32_t)ms);
+	shell_print(sh, "hold: beacons yield %ld ms (capped at one own period)", ms);
+	return 0;
+}
+
 static int cmd_beacon(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
@@ -464,6 +477,8 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_pager,
 	SHELL_CMD(rssi, NULL, "Signal strength of the last received packet", cmd_rssi),
 	SHELL_CMD(rf, NULL, "Compiled LoRa PHY parameters and airtimes", cmd_rf),
 	SHELL_CMD(beacon, NULL, "Send a beacon now", cmd_beacon),
+	SHELL_CMD_ARG(hold, NULL, "Defer HB/CS beacons <ms> (v1.15 §8a stream yield)",
+		      cmd_hold, 2, 0),
 	SHELL_CMD(cs, NULL, "Channel Sounding status and distance", cmd_cs),
 	SHELL_CMD(channel, NULL, "(Explains why there is no channel setting)", cmd_channel),
 	SHELL_CMD_ARG(radioreg, NULL, "Read a raw SX126x register (bring-up diag)", cmd_radioreg,

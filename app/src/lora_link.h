@@ -111,3 +111,16 @@ void lora_link_set_cs_distance(float metres, bool valid);
  * interval. Used by the shell.
  */
 void lora_link_beacon_now(void);
+
+/* §8a beacon yield (protocol v1.15): defer the autonomous beacons (HB and
+ * the CS report) while someone else's stream holds the channel. The edge
+ * daemon computes the reservation from !VA/!GR/!BR and calls `pager hold`.
+ */
+void lora_link_hold_beacons(int32_t ms);
+
+/* True when an autonomous TX with period `period_ms`, last sent at
+ * `last_ms`, must stay quiet at `now`. Never true once the send is a full
+ * own-period overdue — announces are unauthenticated, so that cap is the
+ * DoS boundary (a fake-!VA barrage cannot silence telemetry for more than
+ * one period). */
+bool lora_link_beacon_deferred(int64_t now, int64_t last_ms, int32_t period_ms);

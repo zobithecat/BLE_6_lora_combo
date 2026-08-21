@@ -182,6 +182,8 @@ class State:
         # other routers (so a queued `*` reply can yield to them).
         self.routers = {}
         self.overheard = {}
+        self.nav_until = 0.0      # §8a: channel reserved until (epoch s)
+        self.nav_hold_sent = 0.0  # last `pager hold` push to firmware
         # Raw frame log (the rpi3 router's frame log, ported): every LoRa
         # line in or out, newest last, for the dashboard.
         self.frames = deque(maxlen=300)
@@ -854,6 +856,49 @@ def request_meta(rx_text, own_id):
     return target in ("*", own_id), target == "*", key
 
 
+# §8a beacon yield (protocol v1.15): a stream announce (or any stream
+# frame, for the announce-missed case) reserves the channel; while the
+# reservation stands, this router's beacons (!RB here, HB/CS in the
+# firmware via `pager hold`) stay quiet. Measured 2026-08-21: P10's CS at
+# -40 dBm captured over T-Deck voice chunks at -52..-56 on every long
+# note — median CS interval 10.4 s vs ~10 s of channel per 8 s note.
+def nav_seconds(text, ttl):
+    """Airtime reservation a received line implies, in seconds (0 = none)."""
+    p = text.split("\t")
+    kind = p[0]
+    hops = 1 + 1.3 * max(1, int(ttl) if ttl else 1)
+    try:
+        if kind == "!VA" and len(p) > 3:          # voice: 215 B frames
+            return min(180.0, int(p[3], 36) * (toa_ms(215) / 1000.0) * hops)
+        if kind == "!GR" and len(p) > 2:          # article stream header
+            return min(120.0, int(p[2], 36)
+                       * (toa_ms(60 + ENVELOPE_BYTES) / 1000.0) * hops)
+        if kind == "!BR" and len(p) > 3:          # book page header
+            return min(120.0, int(p[3], 36)
+                       * (toa_ms(60 + ENVELOPE_BYTES) / 1000.0) * hops)
+        if kind in ("!GD", "!BD", "!VT"):         # stream frame: rolling 3xToA
+            return 3.0 * (toa_ms(60 + ENVELOPE_BYTES) / 1000.0)
+    except (ValueError, IndexError):
+        return 0.0
+    return 0.0
+
+
+def nav_note(state, link, seconds):
+    """Extend the channel reservation and mirror it into the firmware
+    (HB + CS report) — throttled so a chunk stream does not spam the
+    serial link with one hold command per frame."""
+    until = time.time() + seconds
+    if until <= state.nav_until:
+        return
+    state.nav_until = until
+    if time.time() - state.nav_hold_sent >= 2.0:
+        state.nav_hold_sent = time.time()
+        try:
+            link.slow_send(f"pager hold {int(seconds * 1000)}")
+        except Exception:
+            pass
+
+
 def reply_after_hold(rx_text, target, *args, state=None, own_id=None):
     """Spawn a request-triggered reply after the §8 hold — plus, for a `*`
     pull in a multi-router cell (v1.11), our deterministic slot and a yield
@@ -1523,6 +1568,14 @@ def send_l1_stream(state, link, lines, label="", ttl=None):
     # back-to-back — the receiver then drops 2-5 chunks per page while it
     # is still processing the previous packet (observed 2026-08-18).
     with state.stream_lock:
+        # our own stream: keep the firmware's HB/CS out of our inter-frame
+        # gaps too (same §8a discipline we ask of others)
+        try:
+            est = sum(toa_ms(len(l.encode("utf-8")) + ENVELOPE_BYTES) / 1000.0
+                      + frame_gap_s(l, ttl) for l in lines)
+            link.slow_send(f"pager hold {int(min(est, 180.0) * 1000)}")
+        except Exception:
+            pass
         for i, line in enumerate(lines):
             state.alert_idle.wait()      # !AL takes the head of every queue
             send_l1_line(link, line, ttl)
@@ -1737,6 +1790,12 @@ def beacon_thread(state, link, cfg):
         time.sleep(max(5.0, interval + random.uniform(-jitter, jitter)))
         if not state.port_connected:
             continue
+        # §8a: yield to a running stream (theirs via nav_until, ours via the
+        # stream lock) — but never sit out more than one own period.
+        deadline = time.time() + interval
+        while (time.time() < state.nav_until
+               or state.stream_lock.locked()) and time.time() < deadline:
+            time.sleep(1.0)
         try:
             line = "\t".join(["!RB", "NBA", state.alert_ns,
                               state.gopher.get("rev") or "-",
@@ -2363,6 +2422,9 @@ def main():
         # ignore pulls addressed to another router.
         _serve = True
         if ev["type"] == "lora_message":
+            _nav = nav_seconds(ev["text"], ev.get("ttl"))
+            if _nav > 0:
+                nav_note(state, link, _nav)
             _k = overheard_key(ev["text"])
             if _k:
                 state.overheard[_k] = time.time()

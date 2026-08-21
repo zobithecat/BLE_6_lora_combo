@@ -97,6 +97,7 @@ static bool link_connected;
 static int64_t last_hb_rx_ms;
 static int64_t last_hb_tx_ms;
 static bool beacon_forced;
+static int64_t hold_until_ms; /* §8a: beacons yield to a stream until then */
 
 static int16_t last_rssi;
 static int8_t last_snr;
@@ -881,6 +882,25 @@ bool lora_link_last_signal(int16_t *rssi, int8_t *snr)
 
 /* ── Housekeeping ───────────────────────────────────────────────────────── */
 
+void lora_link_hold_beacons(int32_t ms)
+{
+	int64_t until = k_uptime_get() + ms;
+
+	if (until > hold_until_ms) {
+		hold_until_ms = until;
+	}
+}
+
+bool lora_link_beacon_deferred(int64_t now, int64_t last_ms, int32_t period_ms)
+{
+	/* MUST (§8a): a beacon is never deferred past one of its own
+	 * periods, i.e. it fires at the latest one period late. */
+	if ((now - last_ms) >= 2 * (int64_t)period_ms) {
+		return false;
+	}
+	return now < hold_until_ms;
+}
+
 static void send_beacon(void)
 {
 	char hb[LORA_MAX_LINE_BYTES + 1];
@@ -936,7 +956,9 @@ static void housekeeping_thread(void *p1, void *p2, void *p3)
 
 		/* Beacon. */
 		if (beacon_forced ||
-		    (now - last_hb_tx_ms) >= CONFIG_APP_LORA_HB_INTERVAL_S * 1000) {
+		    ((now - last_hb_tx_ms) >= CONFIG_APP_LORA_HB_INTERVAL_S * 1000 &&
+		     !lora_link_beacon_deferred(now, last_hb_tx_ms,
+						CONFIG_APP_LORA_HB_INTERVAL_S * 1000))) {
 			beacon_forced = false;
 			last_hb_tx_ms = now;
 			send_beacon();
