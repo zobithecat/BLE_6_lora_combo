@@ -670,6 +670,94 @@ static void mark_link_alive(int64_t now)
 	}
 }
 
+/* ── §8a autonomous observation (v1.15) ──────────────────────────────────
+ *
+ * The edge daemon computes reservations and pushes `pager hold`, but a
+ * daemon-less node (P11, any bare reflector) has nobody to push for it.
+ * So the firmware also observes stream announces and chunks directly and
+ * sets the same hold — the two paths meet in lora_link_hold_beacons(),
+ * which keeps the max.  The one-own-period cap in beacon_deferred() stays
+ * the DoS boundary either way.
+ */
+#define NAV_TOA_VOICE_MS 1260  /* 215 B voice chunk @ SF9 */
+#define NAV_TOA_TEXT_MS   530  /* ~79 B text stream frame @ SF9 */
+#define NAV_RESERVE_MAX_MS (60 * 1000)
+
+static uint32_t voice_chunks_heard;
+
+/* Field-bounded base36 (uppercase) — must stop at the tab: v1.13 appends a
+ * free-text caption as !VA's 7th field, and a parser that ran to end of
+ * line would eat it. */
+static long nav_field_b36(const char *line, int field)
+{
+	const char *p = line;
+
+	while (field-- > 0) {
+		p = strchr(p, '\t');
+		if (p == NULL) {
+			return -1;
+		}
+		p++;
+	}
+
+	long v = 0;
+	bool any = false;
+
+	for (; *p != '\0' && *p != '\t'; p++) {
+		int d;
+
+		if (*p >= '0' && *p <= '9') {
+			d = *p - '0';
+		} else if (*p >= 'A' && *p <= 'Z') {
+			d = *p - 'A' + 10;
+		} else {
+			return -1;
+		}
+		v = v * 36 + d;
+		any = true;
+		if (v > 0xFFFF) {
+			return -1;
+		}
+	}
+	return any ? v : -1;
+}
+
+static void nav_hold(int64_t ms)
+{
+	if (ms > NAV_RESERVE_MAX_MS) {
+		ms = NAV_RESERVE_MAX_MS;
+	}
+	if (ms > 0) {
+		lora_link_hold_beacons((int32_t)ms);
+	}
+}
+
+static void nav_observe(const char *line, uint8_t ttl)
+{
+	long n;
+
+	/* reserve ≈ n × ToA(max frame) × (1 + 1.3 × ttl) */
+	if (strncmp(line, "!VA\t", 4) == 0) {
+		n = nav_field_b36(line, 3);
+		if (n > 0) {
+			nav_hold(n * NAV_TOA_VOICE_MS * (10 + 13 * ttl) / 10);
+		}
+	} else if (strncmp(line, "!GR\t", 4) == 0) {
+		n = nav_field_b36(line, 2);
+		if (n > 0) {
+			nav_hold(n * NAV_TOA_TEXT_MS * (10 + 13 * ttl) / 10);
+		}
+	} else if (strncmp(line, "!BR\t", 4) == 0) {
+		n = nav_field_b36(line, 3);
+		if (n > 0) {
+			nav_hold(n * NAV_TOA_TEXT_MS * (10 + 13 * ttl) / 10);
+		}
+	} else if (strncmp(line, "!GD\t", 4) == 0 || strncmp(line, "!BD\t", 4) == 0 ||
+		   strncmp(line, "!VT\t", 4) == 0) {
+		nav_hold(3 * NAV_TOA_TEXT_MS);
+	}
+}
+
 static void process_rx_line(const char *line)
 {
 	int64_t now = k_uptime_get();
@@ -842,6 +930,7 @@ static void rx_dispatch(const char *line)
 	 */
 	last_rx_ttl = hdr.ttl;
 
+	nav_observe(hdr.orig, hdr.ttl);
 	process_rx_line(hdr.orig);
 }
 
@@ -861,6 +950,19 @@ static void rx_thread(void *p1, void *p2, void *p3)
 		signal_valid = true;
 
 		LOG_DBG("<<< [%d dBm / %d dB] %s", item.rssi, item.snr, item.data);
+
+		/* Voice chunk (VOICE.md §4.2): binary, undecodable here (pre-v2.1
+		 * relay), but hearing one reserves the air (§8a) — and it must
+		 * not pollute the corruption stats.  Branch on the first byte
+		 * BEFORE any string handling.
+		 */
+		if ((uint8_t)item.data[0] == 0xC2) {
+			voice_chunks_heard++;
+			nav_hold(3 * NAV_TOA_VOICE_MS);
+			LOG_DBG("voice chunk heard (%u B, #%u) — nav refresh",
+				item.len, voice_chunks_heard);
+			continue;
+		}
 
 		rx_dispatch(item.data);
 	}
@@ -900,6 +1002,7 @@ bool lora_link_beacon_deferred(int64_t now, int64_t last_ms, int32_t period_ms)
 	}
 	return now < hold_until_ms;
 }
+
 
 static void send_beacon(void)
 {
