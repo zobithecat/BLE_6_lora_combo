@@ -187,6 +187,7 @@ class State:
         # Raw frame log (the rpi3 router's frame log, ported): every LoRa
         # line in or out, newest last, for the dashboard.
         self.frames = deque(maxlen=300)
+        self.relay_transit = deque(maxlen=100)   # ts of relay-won arrivals
         self.alert_idle.set()     # clear = an alert is preempting the channel
         self.baro = None          # {"hpa","temp_c","alt_m","ts"} from BMP390
         self.fans = {}            # "F00" -> {"duty","rpm","ts"} from !FS
@@ -218,8 +219,17 @@ class State:
             del self.mesh_messages[:-50]
 
     def note_frame(self, direction, line, rssi=None, snr=None, ttl=None):
-        self.frames.append({"dir": direction, "line": line, "rssi": rssi,
-                            "snr": snr, "ttl": ttl, "ts": time.time()})
+        row = {"dir": direction, "line": line, "rssi": rssi,
+               "snr": snr, "ttl": ttl, "ts": time.time()}
+        if direction == "rx":
+            row["hops"] = hop_label(line, ttl)
+            if row["hops"] in ("1hop", "2hop"):
+                # Firmware dedup (relay_seen_check) delivers only the FIRST
+                # surviving copy, so a relayed arrival here means the relay
+                # BEAT the direct path — this counts relay contribution,
+                # not relay liveness (heltec-relay 전언, 2026-09-01).
+                self.relay_transit.append(row["ts"])
+        self.frames.append(row)
 
     def apply(self, ev):
         now = time.time()
@@ -325,6 +335,11 @@ class State:
                 "lora_neighbours": self.lora_neighbours,
                 "frames": list(self.frames)[-120:],
                 "routers": self.routers,
+                "relay_transit": {
+                    "count_10m": sum(1 for t in self.relay_transit
+                                     if time.time() - t < 600),
+                    "last_ts": self.relay_transit[-1]
+                               if self.relay_transit else None},
                 "mesh_peers": self.mesh_peers,
                 "mesh_cs": self.mesh_cs,
                 "gopher": self.gopher,
@@ -357,6 +372,34 @@ class JsonlSink:
                 self._fh.close()
                 os.replace(self.path, self.path + ".1")
                 self._fh = open(self.path, "a", buffering=1)
+
+
+def hop_label(text, ttl):
+    """Hop count of a received frame, or None when unknowable.
+
+    hops = origin_ttl - arrived_ttl works ONLY when the origin ttl is pinned
+    by the type (PROTOCOL.md 10, audit M2). HB and !RB originate at ttl=1 and
+    are never forwarded (6) - any arrival is direct. Hop-adaptive replies and
+    streams (v1.11 8) originate anywhere in 1..3, so their hops are unknown
+    and get no label. 0xC2 voice never reaches this daemon (firmware drops
+    binary pre-v2.1), so the voice off-by-one trap does not apply here.
+    """
+    if ttl is None:
+        return None
+    head = text.split("\t")[0].split(" ")[0]
+    if head in ("HB", "!RB"):
+        return "direct"
+    fixed3 = (head in ("PING", "PONG", "CS", "!AL", "!GL", "!GQ", "!GN",
+                       "!BL", "!BQ", "!BN", "!FAN", "!FS", "!VN")
+              or (not text.startswith("!")
+                  and head not in ("HB", "PING", "PONG")))
+    if fixed3:
+        hops = 3 - int(ttl)
+        if hops == 0:
+            return "direct"
+        if hops in (1, 2):
+            return f"{hops}hop"
+    return None
 
 
 class MqttSink:
@@ -1128,7 +1171,9 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
  <div class=card><h2>Channel Sounding 거리</h2>
   <div class=big id=ifft>—<small> m</small></div>
   <div class=sub id=csdetail></div><canvas id=spark width=600 height=96></canvas></div>
- <div class=card><h2>LoRa 이웃</h2><table id=lora><tr><th>ID</th><th>RSSI</th><th>마지막 수신</th></tr></table></div>
+ <div class=card><h2>LoRa 이웃</h2><table id=lora><tr><th>ID</th><th>RSSI</th><th>마지막 수신</th></tr></table>
+  <div class=sub style="margin-top:6px">릴레이(RAA/RBB)는 설계상 이 표에 나타나지 않습니다 — 자기 id로 송신하지 않음 (PROTOCOL.md §1).</div>
+  <div class=sub id=relaytransit style="margin-top:2px"></div></div>
  <div class=card><h2>이웃 라우터 (!RB, v1.11)</h2><table id=rtrs><tr><th>ns</th><th>caps</th><th>news</th><th>book</th><th>RSSI</th><th>마지막 비컨</th></tr></table></div>
  <div class=card><h2>Mesh 피어</h2><table id=mesh><tr><th>주소</th><th>ID</th><th>RSSI</th><th>마지막 MHB</th></tr></table></div>
  <div class=card><h2>CS 수집 (mesh 업링크)</h2><table id=meshcs><tr><th>측정 노드</th><th>ifft</th><th>ps</th><th>rtt</th><th>수신</th></tr></table></div>
@@ -1443,12 +1488,16 @@ const rtrs=Object.entries(d.routers||{});
 if(rtrs.length)for(const[ns,r]of rtrs)
 rt.innerHTML+=`<tr><td style="font-family:monospace">${esc(ns)}</td><td>${esc(r.caps||'-')}</td><td style="font-family:monospace">${esc(r.news_rev||'-')}</td><td style="font-family:monospace">${esc(r.book_rev||'-')}</td><td>${r.rssi??'?'} dBm</td><td>${age(r.ts)}</td></tr>`;
 else rt.innerHTML+='<tr><td colspan=6 style="color:var(--dim)">아직 없음</td></tr>';
+const rtr=d.relay_transit||{};
+document.getElementById('relaytransit').textContent=
+rtr.last_ts?`릴레이 경유 수신: 최근 10분 ${rtr.count_10m}건 · 마지막 ${age(rtr.last_ts)} (펌웨어 dedup 탓에 릴레이가 직접 경로를 이긴 프레임만 잡힙니다)`:
+'릴레이 경유 수신: 아직 없음 (직접 경로가 살아 있는 동안은 정상)';
 const fl=document.getElementById('flog');
 const flStick=fl.scrollTop+fl.clientHeight>=fl.scrollHeight-20||!fl.dataset.n;
 fl.innerHTML=(d.frames||[]).map(f=>{
 const t=new Date(f.ts*1000).toTimeString().slice(0,8);
 const ar=f.dir==='tx'?'<span style="color:#3fb950">&raquo;</span>':'<span style="color:#58a6ff">&laquo;</span>';
-const meta=[f.ttl!=null?'ttl'+f.ttl:null,f.rssi!=null?f.rssi+'dBm':null,f.snr!=null?f.snr+'dB':null].filter(Boolean).join(' ');
+const meta=[f.ttl!=null?'ttl'+f.ttl:null,f.hops?f.hops:null,f.rssi!=null?f.rssi+'dBm':null,f.snr!=null?f.snr+'dB':null].filter(Boolean).join(' ');
 return `<div><span style="color:var(--dim)">${t}</span> ${ar} <span style="display:inline-block;min-width:140px;color:var(--dim)">${esc(meta)}</span>${esc(f.line.split('\t').join('\\t'))}</div>`;
 }).join('');
 fl.dataset.n=(d.frames||[]).length;
