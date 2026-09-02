@@ -188,6 +188,7 @@ class State:
         # line in or out, newest last, for the dashboard.
         self.frames = deque(maxlen=300)
         self.relay_transit = deque(maxlen=100)   # ts of relay-won arrivals
+        self.relays = {}          # id -> !RS status (v1.17, opt-in)
         self.alert_idle.set()     # clear = an alert is preempting the channel
         self.baro = None          # {"hpa","temp_c","alt_m","ts"} from BMP390
         self.fans = {}            # "F00" -> {"duty","rpm","ts"} from !FS
@@ -270,6 +271,19 @@ class State:
                                     "ts": now}
                             except ValueError:
                                 pass
+                    # !RS\t<id>\t<up_s>\t<heard>\t<fwd>\t<drop> — relay
+                    # status (v1.17, opt-in). The one frame a relay may
+                    # originate; ttl=1, so any arrival is direct.
+                    if ev["text"].startswith("!RS\t"):
+                        p = ev["text"].split("\t")
+                        if len(p) >= 6:
+                            try:
+                                self.relays[p[1].strip()] = {
+                                    "up_s": int(p[2]), "heard": int(p[3]),
+                                    "fwd": int(p[4]), "drop": int(p[5]),
+                                    "rssi": ev.get("rssi"), "ts": now}
+                            except ValueError:
+                                pass
                 elif ev["text"] not in ("[SOF]", "[EOF]"):
                     self.lora_messages.append({"dir": "rx", "text": ev["text"],
                                                "rssi": ev.get("rssi"),
@@ -335,6 +349,7 @@ class State:
                 "lora_neighbours": self.lora_neighbours,
                 "frames": list(self.frames)[-120:],
                 "routers": self.routers,
+                "relays": self.relays,
                 "relay_transit": {
                     "count_10m": sum(1 for t in self.relay_transit
                                      if time.time() - t < 600),
@@ -395,7 +410,7 @@ def hop_label(text, ttl):
     if ttl is None:
         return None
     head = text.split("\t")[0].split(" ")[0]
-    if head in ("HB", "!RB"):
+    if head in ("HB", "!RB", "!RS"):
         return "direct"
     fixed3 = (head in ("PING", "PONG", "CS", "!CS", "!SYS", "!AL", "!GL",
                        "!GQ", "!GN", "!BL", "!BQ", "!BN", "!FAN", "!FS",
@@ -1182,7 +1197,8 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
   <div class=sub id=csdetail></div><canvas id=spark width=600 height=96></canvas></div>
  <div class=card><h2>LoRa 이웃</h2><table id=lora><tr><th>ID</th><th>RSSI</th><th>마지막 수신</th></tr></table>
   <div class=sub style="margin-top:6px">릴레이(RAA/RBB)는 설계상 이 표에 나타나지 않습니다 — 자기 id로 송신하지 않음 (PROTOCOL.md §1).</div>
-  <div class=sub id=relaytransit style="margin-top:2px"></div></div>
+  <div class=sub id=relaytransit style="margin-top:2px"></div>
+  <table id=relays style="margin-top:6px"><tr><th>릴레이</th><th>가동</th><th>heard</th><th>fwd</th><th>drop</th><th>RSSI</th><th>마지막 !RS</th></tr></table></div>
  <div class=card><h2>이웃 라우터 (!RB, v1.11)</h2><table id=rtrs><tr><th>ns</th><th>caps</th><th>news</th><th>book</th><th>RSSI</th><th>마지막 비컨</th></tr></table></div>
  <div class=card><h2>Mesh 피어</h2><table id=mesh><tr><th>주소</th><th>ID</th><th>RSSI</th><th>마지막 MHB</th></tr></table></div>
  <div class=card><h2>CS 수집 (mesh 업링크)</h2><table id=meshcs><tr><th>측정 노드</th><th>ifft</th><th>ps</th><th>rtt</th><th>수신</th></tr></table></div>
@@ -1497,6 +1513,12 @@ const rtrs=Object.entries(d.routers||{});
 if(rtrs.length)for(const[ns,r]of rtrs)
 rt.innerHTML+=`<tr><td style="font-family:monospace">${esc(ns)}</td><td>${esc(r.caps||'-')}</td><td style="font-family:monospace">${esc(r.news_rev||'-')}</td><td style="font-family:monospace">${esc(r.book_rev||'-')}</td><td>${r.rssi??'?'} dBm</td><td>${age(r.ts)}</td></tr>`;
 else rt.innerHTML+='<tr><td colspan=6 style="color:var(--dim)">아직 없음</td></tr>';
+const rlt=document.getElementById('relays');
+rlt.innerHTML='<tr><th>릴레이</th><th>가동</th><th>heard</th><th>fwd</th><th>drop</th><th>RSSI</th><th>마지막 !RS</th></tr>';
+const rls=Object.entries(d.relays||{});
+if(rls.length)for(const[id,r]of rls)
+rlt.innerHTML+=`<tr><td style="font-family:monospace">${esc(id)}</td><td>${r.up_s>=3600?(r.up_s/3600|0)+'h':(r.up_s/60|0)+'m'}</td><td>${r.heard}</td><td>${r.fwd}</td><td>${r.drop}</td><td>${r.rssi??'?'} dBm</td><td>${age(r.ts)}</td></tr>`;
+else rlt.innerHTML+='<tr><td colspan=7 style="color:var(--dim)">!RS 수신 없음 — 릴레이 쪽 옵트인 필요 (v1.17, 기본 off)</td></tr>';
 const rtr=d.relay_transit||{};
 document.getElementById('relaytransit').textContent=
 rtr.last_ts?`릴레이 경유 수신: 최근 10분 ${rtr.count_10m}건 · 마지막 ${age(rtr.last_ts)} (펌웨어 dedup 탓에 릴레이가 직접 경로를 이긴 프레임만 잡힙니다)`:
