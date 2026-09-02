@@ -383,14 +383,23 @@ def hop_label(text, ttl):
     streams (v1.11 8) originate anywhere in 1..3, so their hops are unknown
     and get no label. 0xC2 voice never reaches this daemon (firmware drops
     binary pre-v2.1), so the voice off-by-one trap does not apply here.
+
+    !CS and !SYS are listed beside their bare forms on purpose. §5's migration
+    step 2 moves the CS anchors from `CS ifft=` to `!CS`, and CS is the most
+    frequent frame on this mesh (22 of 33 lines in a 4-minute RBB capture) —
+    listing only the bare form would have made the hop label vanish from almost
+    every row on the day that migration completed, silently and for a reason
+    nobody would connect to it. !VA is fixed ttl 3 as well: VOICE.md §6 floods
+    the announce at text-plane ttl even when the note it announces is ttl 1.
     """
     if ttl is None:
         return None
     head = text.split("\t")[0].split(" ")[0]
     if head in ("HB", "!RB"):
         return "direct"
-    fixed3 = (head in ("PING", "PONG", "CS", "!AL", "!GL", "!GQ", "!GN",
-                       "!BL", "!BQ", "!BN", "!FAN", "!FS", "!VN")
+    fixed3 = (head in ("PING", "PONG", "CS", "!CS", "!SYS", "!AL", "!GL",
+                       "!GQ", "!GN", "!BL", "!BQ", "!BN", "!FAN", "!FS",
+                       "!VA", "!VN")
               or (not text.startswith("!")
                   and head not in ("HB", "PING", "PONG")))
     if fixed3:
