@@ -266,11 +266,32 @@ class State:
                         p = ev["text"].split("\t")
                         if len(p) >= 4:
                             try:
-                                self.fans[p[1].strip()] = {
-                                    "duty": int(p[2]), "rpm": int(p[3]),
-                                    "ts": now}
+                                self.fans.setdefault(p[1].strip(), {}).update(
+                                    {"duty": int(p[2]), "rpm": int(p[3]),
+                                     "ts": now})
                             except ValueError:
                                 pass
+                    # !FO\t<id>\tUP\t<ip> | !FO\t<id>\tDOWN — OTA window
+                    # (v1.18). While UP the fan clamps itself to 0 %, so a
+                    # stopped fan next to an UP row is the design, not a
+                    # fault. The window self-expires (15 min in the current
+                    # firmware); no disarm verb exists on air.
+                    if ev["text"].startswith("!FO\t"):
+                        p = ev["text"].split("\t")
+                        if len(p) >= 3:
+                            self.fans.setdefault(p[1].strip(), {})["ota"] = {
+                                "state": p[2].strip().upper(),
+                                "ip": p[3].strip() if len(p) > 3 else None,
+                                "ts": now}
+                    # !FH\t<id>\tSTART|ABORT|DONE\t<detail> — PWM-pin hunt
+                    # progress (v1.18), a commissioning aid.
+                    if ev["text"].startswith("!FH\t"):
+                        p = ev["text"].split("\t")
+                        if len(p) >= 3:
+                            self.fans.setdefault(p[1].strip(), {})["hunt"] = {
+                                "phase": p[2].strip().upper(),
+                                "detail": p[3].strip() if len(p) > 3 else "",
+                                "ts": now}
                     # !RS\t<id>\t<up_s>\t<heard>\t<fwd>\t<drop> — relay
                     # status (v1.17, opt-in). The one frame a relay may
                     # originate; ttl=1, so any arrival is direct.
@@ -414,7 +435,7 @@ def hop_label(text, ttl):
         return "direct"
     fixed3 = (head in ("PING", "PONG", "CS", "!CS", "!SYS", "!AL", "!GL",
                        "!GQ", "!GN", "!BL", "!BQ", "!BN", "!FAN", "!FS",
-                       "!FO", "!VA", "!VN")
+                       "!FO", "!FH", "!VA", "!VN")
               or (not text.startswith("!")
                   and head not in ("HB", "PING", "PONG")))
     if fixed3:
@@ -1206,7 +1227,8 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
   <div class=big id=baro_hpa>—<small> hPa</small></div>
   <div class=sub id=baro_detail>센서 대기 중</div></div>
  <div class=card><h2>🌀 팬 제어 (LoRa)</h2>
-  <table id=fantab><tr><th>팬</th><th>duty</th><th>RPM</th><th>수신</th></tr></table>
+  <table id=fantab><tr><th>팬</th><th>duty</th><th>RPM</th><th>수신</th><th>OTA</th></tr></table>
+  <div class=sub id=fanota style="margin-top:6px"></div>
   <form id=fanform style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap">
    <input id=fantarget value="*" size=4 title="대상 (*=전체)"
     style="width:52px;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 8px;font:inherit;text-align:center">
@@ -1214,6 +1236,7 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
     style="width:64px;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 8px;font:inherit">
    <button style="background:var(--accent);border:0;border-radius:8px;color:#0d1117;font-weight:600;padding:6px 14px;cursor:pointer">설정</button>
    <button type=button id=fanget style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 14px;cursor:pointer">상태 요청</button>
+   <button type=button id=fanota_btn title="LoRa로 팬 노드의 WiFi OTA 창을 엽니다(15분 자동 만료). 무장 중 팬은 0%로 멈추는 게 정상. 실제 업로드(espota)는 노드 SoftAP 전파 범위 안(수 m, 같은 방)에서만 됩니다 — 여기서 무장하고 노트북을 들고 노드 옆으로 가세요." style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 14px;cursor:pointer">OTA 무장</button>
   </form></div>
  <div class=card><h2>📡 레이더 (LD2450)</h2>
   <canvas id=radarcv width=280 height=210 style="width:100%;height:auto;background:#0a0e14;border-radius:8px"></canvas>
@@ -1457,11 +1480,20 @@ if(!window.radarLive)drawRadarCard(d.radar);
 const rp=d.repeat||{};
 document.getElementById('repstat').textContent=rp.enabled?
 `켜짐 — "${rp.text.length>24?rp.text.slice(0,24)+'…':rp.text}" · ${rp.interval_s}s 간격 · ${rp.sent}회 송신${rp.last_ts?' · 마지막 '+age(rp.last_ts):''}`:'꺼짐';
-const ft=document.getElementById('fantab');ft.innerHTML='<tr><th>팬</th><th>duty</th><th>RPM</th><th>수신</th></tr>';
+const ft=document.getElementById('fantab');ft.innerHTML='<tr><th>팬</th><th>duty</th><th>RPM</th><th>수신</th><th>OTA</th></tr>';
 const fans=Object.entries(d.fans||{});
-if(!fans.length)ft.innerHTML+='<tr><td colspan=4 style="color:var(--dim)">응답한 팬 없음</td></tr>';
-for(const[id,f]of fans)
-ft.innerHTML+=`<tr><td>${esc(id)}</td><td>${f.duty}%</td><td>${f.rpm}</td><td>${age(f.ts)}</td></tr>`;
+if(!fans.length)ft.innerHTML+='<tr><td colspan=5 style="color:var(--dim)">응답한 팬 없음</td></tr>';
+const OTA_WIN=15*60;const otaNotes=[];
+for(const[id,f]of fans){
+let ota='<span style="color:var(--dim)">—</span>';
+if(f.ota){const left=OTA_WIN-(Date.now()/1e3-f.ota.ts);
+if(f.ota.state==='UP'&&left>0){ota=`<b style="color:var(--accent)">UP</b> ${esc(f.ota.ip||'')} <small>(${Math.ceil(left/60)}분 남음)</small>`;
+otaNotes.push(`${esc(id)}: OTA 창 열림 — espota 대상 ${esc(f.ota.ip||'')}, 무장 중이라 팬 0% 클램프(멈춤 정상). 노드 SoftAP 가까이서 업로드.`);}
+else if(f.ota.state==='UP')ota='<span style="color:var(--dim)">만료(추정)</span>';
+else ota=`DOWN <small>${age(f.ota.ts)}</small>`;}
+if(f.hunt)otaNotes.push(`${esc(id)}: HUNT ${esc(f.hunt.phase)} ${esc(f.hunt.detail||'')} (${age(f.hunt.ts)})`);
+ft.innerHTML+=`<tr><td>${esc(id)}</td><td>${f.duty??'—'}${f.duty!=null?'%':''}</td><td>${f.rpm??'—'}</td><td>${f.ts?age(f.ts):'—'}</td><td>${ota}</td></tr>`;}
+document.getElementById('fanota').textContent=otaNotes.join(' · ');
 const at=document.getElementById('altab');
 at.innerHTML='<tr><th>#</th><th>구분</th><th>sev</th><th>지시</th><th>발령</th><th></th></tr>';
 const als=d.alerts||[];
@@ -1559,6 +1591,11 @@ fanPost({target:document.getElementById('fantarget').value.trim()||'*',
 duty:parseInt(document.getElementById('fanduty').value,10)});});
 document.getElementById('fanget').addEventListener('click',()=>{
 fanPost({target:document.getElementById('fantarget').value.trim()||'*'});});
+document.getElementById('fanota_btn').addEventListener('click',()=>{
+const t=document.getElementById('fantarget').value.trim()||'*';
+if(t==='*'){alert('OTA 무장은 팬 하나를 지정하세요 (예: F00). 전체(*) 무장은 막아 둡니다.');return;}
+if(!confirm(`${t} 의 OTA 창을 엽니다 (15분). 무장 중 팬은 멈춥니다. 계속?`))return;
+fanPost({target:t,cmd:'OTA'});});
 async function repPost(body){
 try{await fetch('/repeat',{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify(body)});tick()}catch(e){alert('반복 송신 실패: '+e)}}
