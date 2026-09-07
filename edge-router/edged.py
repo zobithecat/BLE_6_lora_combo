@@ -414,7 +414,7 @@ def hop_label(text, ttl):
         return "direct"
     fixed3 = (head in ("PING", "PONG", "CS", "!CS", "!SYS", "!AL", "!GL",
                        "!GQ", "!GN", "!BL", "!BQ", "!BN", "!FAN", "!FS",
-                       "!VA", "!VN")
+                       "!FO", "!VA", "!VN")
               or (not text.startswith("!")
                   and head not in ("HB", "PING", "PONG")))
     if fixed3:
