@@ -2343,6 +2343,16 @@ def make_handler(state, link, cfg):
                         if not 0 <= duty <= 100:
                             return self._json(400, {"error": "duty 0-100"})
                         line = f"!FAN\t{target}\tSET\t{duty}"
+                    elif "cmd" in req:
+                        # Verbs beyond SET/GET that the fan node implements
+                        # (lora-fan-control lora.cpp handle_fan_cmd): OTA arms
+                        # its WiFi SoftAP for espota, HUNT runs the PWM-pin
+                        # search. One unframed L1 packet — far more robust over
+                        # a relayed link than the 3-frame L2 chat path.
+                        cmd = str(req["cmd"]).strip().upper()
+                        if cmd not in ("OTA", "HUNT"):
+                            return self._json(400, {"error": "cmd OTA|HUNT"})
+                        line = f"!FAN\t{target}\t{cmd}"
                     else:
                         line = f"!FAN\t{target}\tGET"
                     b64 = base64.b64encode(line.encode()).decode()
