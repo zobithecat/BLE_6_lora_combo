@@ -1897,6 +1897,22 @@ def rb_receive(state, text, ev):
               f"{state.alert_ns}", flush=True)
 
 
+def beacon_caps(state):
+    """The `caps` field is normative — "services this router answers" (§5) —
+    so it is derived, never asserted. Hardcoding "NBA" made this router the
+    strongest beacon a T-Deck could hear while it held no news at all, and
+    every addressed !GL went to the one node that could not answer it
+    (observed 2026-09-08, gopher-over-lora#22).
+
+    `A` is unconditional: alerts originate here and need no upstream."""
+    caps = ""
+    if state.gopher.get("items"):
+        caps += "N"
+    if state.books.get("items"):
+        caps += "B"
+    return caps + "A"
+
+
 def beacon_thread(state, link, cfg):
     """!RB every beacon_interval_s ± jitter, always ttl=1 (v1.11 §5: the RSSI
     of a relayed beacon is the relay's — devices select on direct signal)."""
@@ -1914,7 +1930,7 @@ def beacon_thread(state, link, cfg):
                or state.stream_lock.locked()) and time.time() < deadline:
             time.sleep(1.0)
         try:
-            line = "\t".join(["!RB", "NBA", state.alert_ns,
+            line = "\t".join(["!RB", beacon_caps(state), state.alert_ns,
                               state.gopher.get("rev") or "-",
                               state.books.get("rev") or "-",
                               cfg.get("router_lat", "-") or "-",
@@ -1941,6 +1957,41 @@ def book_shelf_warm(state):
     except Exception as e:
         print(f"books: shelf warm failed ({e}) — loads on first !BL instead",
               flush=True)
+        return
+    # The beacon's book_rev must be the revision we would actually serve, not
+    # "whatever we last broadcast" — a router holding a shelf while beaconing
+    # `-` is self-contradictory (§5 v1.19) and gets demoted for the plane it
+    # is in fact the only server of. rev is a crc of the catalog and does not
+    # consume a seq, so computing it here is free of on-air effect; it also
+    # primes the page cache for the first !BQ.
+    try:
+        rev, lines = state.shelf.catalog_frames(state.book_seq.n)
+        state.books.update(rev=rev, count=len(lines) - 1)
+        print(f"books: catalog rev {rev} available (not broadcast)", flush=True)
+    except Exception as e:
+        print(f"books: catalog rev unavailable ({e}) — beacon says '-'",
+              flush=True)
+
+
+def gopher_news_warm(state, cfg):
+    """Fetch the news menu once at startup, without broadcasting it.
+
+    Symmetric to book_shelf_warm, and for the same reason: until something
+    pulled, `state.gopher` was empty, so the beacon advertised news it could
+    not name. Nothing goes on air here — the menu reaches devices through the
+    ordinary !GL reply or the dashboard button."""
+    try:
+        raw = gopher_fetch(cfg["gopher_host"], cfg["gopher_port"],
+                           cfg["gopher_selector"])
+        rev, lines = gopher_frames(raw)
+        items = [{"id": b36(zlib.crc32(s.encode()), 6), "title": t,
+                  "selector": s} for t, s in gopher_menu_items(raw)]
+        state.gopher.update(rev=rev, count=len(lines) - 1, items=items)
+        print(f"gopher: news warm — rev {rev}, {len(items)} headlines "
+              f"(not broadcast)", flush=True)
+    except Exception as e:
+        print(f"gopher: news warm failed ({e}) — beacon drops 'N' until a "
+              f"fetch succeeds", flush=True)
 
 
 def book_catalog_reply(state, link, have_rev, req_ttl=None):
@@ -2641,6 +2692,8 @@ def main():
     threading.Thread(target=repeat_thread, args=(state, link), daemon=True).start()
     threading.Thread(target=radar_thread, args=(state, cfg), daemon=True).start()
     threading.Thread(target=book_shelf_warm, args=(state,), daemon=True).start()
+    threading.Thread(target=gopher_news_warm, args=(state, cfg),
+                     daemon=True).start()
     if cfg.get("beacon_enabled", "1") == "1":
         threading.Thread(target=beacon_thread, args=(state, link, cfg),
                          daemon=True).start()
