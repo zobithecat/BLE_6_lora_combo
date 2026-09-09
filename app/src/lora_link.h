@@ -122,5 +122,16 @@ void lora_link_hold_beacons(int32_t ms);
  * `last_ms`, must stay quiet at `now`. Never true once the send is a full
  * own-period overdue — announces are unauthenticated, so that cap is the
  * DoS boundary (a fake-!VA barrage cannot silence telemetry for more than
- * one period). */
+ * one period). Exception: our own open chat frame (below), which has no
+ * cap because it is bounded by our own work and is a §5 MUST. */
 bool lora_link_beacon_deferred(int64_t now, int64_t last_ms, int32_t period_ms);
+
+/* §5 frame exclusivity (protocol v1.19, MUST): true while this node's own
+ * [SOF]…[EOF] chat frame is on the air. Nothing else may be transmitted
+ * meanwhile — inside an open frame a bare line is user text by definition,
+ * so an interleaved HB/CS/PONG is delivered to the reader as part of the
+ * message and no receiver can undo it. lora_link_beacon_deferred() already
+ * honours this; lora_link_send_line*() parks the line for transmission right
+ * after the EOF (returning 0 — accepted, not yet sent); check it directly
+ * only for a TX path that uses neither. */
+bool lora_link_frame_open(void);

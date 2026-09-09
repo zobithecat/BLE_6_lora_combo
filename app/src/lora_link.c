@@ -32,6 +32,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/logging/log_ctrl.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/reboot.h>
 #include <zephyr/random/random.h>
 
@@ -98,6 +99,32 @@ static int64_t last_hb_rx_ms;
 static int64_t last_hb_tx_ms;
 static bool beacon_forced;
 static int64_t hold_until_ms; /* §8a: beacons yield to a stream until then */
+
+/* §5 (v1.19, MUST): between our own [SOF] and [EOF] this node transmits
+ * nothing else. Inside an open frame a bare line *is* user text by §5's own
+ * classification rule, so a stray HB/CS/PONG is handed to the reader as part
+ * of the message and there is no receiver-side repair. Observed 2026-09-07,
+ * this node's own CS telemetry firing mid-message and arriving as
+ *   "CS ifft=0.80m ps=0.80m rtt=12.08m고고"
+ * The frame is ours, so the rule is ours to keep.
+ */
+static atomic_t my_frame_open;
+static int64_t my_frame_open_ms;
+/* A frame is bounded by tx_thread's own work (SOF + chunks + EOF, a few
+ * seconds at SF9). Anything longer means that thread died holding the gate,
+ * and a gate that never opens mutes this radio for good — worse than the
+ * interleaving it prevents.
+ */
+#define FRAME_OPEN_MAX_MS 30000
+/* Unframed lines that arrived while our frame was open. tx_thread drains
+ * this right after its EOF, in arrival order. Eight is generous: a frame is
+ * a few seconds and the daemon paces its streams at one line per airtime.
+ */
+struct line_item {
+	char line[LORA_MAX_LINE_BYTES + 1];
+	uint8_t ttl;
+};
+K_MSGQ_DEFINE(line_q, sizeof(struct line_item), 8, 4);
 
 static int16_t last_rssi;
 static int8_t last_snr;
@@ -460,6 +487,14 @@ static void tx_thread(void *p1, void *p2, void *p3)
 			continue;
 		}
 
+		/* §5 (v1.19): the gate closes before the SOF leaves and opens
+		 * after the EOF has, so every other originator on this node —
+		 * housekeeping, the CS bridge, the shell — sees one frame, not
+		 * a window between packets.
+		 */
+		my_frame_open_ms = k_uptime_get();
+		atomic_set(&my_frame_open, 1);
+
 		LOG_INF(">>> SOF (%zu bytes)", body_len);
 		emit_line("[SOF]", RELAY_TTL_MESH, true);
 
@@ -472,7 +507,19 @@ static void tx_thread(void *p1, void *p2, void *p3)
 		}
 
 		emit_line("[EOF]", RELAY_TTL_MESH, true);
+		atomic_set(&my_frame_open, 0);
 		LOG_INF(">>> EOF");
+
+		/* Anything the shell parked during the frame goes out now, before
+		 * the next queued message can open another one. Paced like the
+		 * chunks were: back-to-back packets are what the relay drops.
+		 */
+		struct line_item parked;
+
+		while (k_msgq_get(&line_q, &parked, K_NO_WAIT) == 0) {
+			emit_line(parked.line, parked.ttl, true);
+			LOG_INF(">>> (parked) %s", parked.line);
+		}
 
 		/* Our own transmission proves the radio works; treat it as a
 		 * beacon for pacing purposes.
@@ -512,6 +559,27 @@ int lora_link_send_line_ttl(const char *line, uint8_t ttl)
 	}
 	if (ttl < 1 || ttl > RELAY_TTL_MESH) {
 		return -EINVAL;
+	}
+
+	/* §5 (v1.19): this is where a host-side originator meets the rule. The
+	 * edge-router daemon injects its L1 (!RB, !GA, !BC…) through the shell
+	 * and has no idea a chat frame is in flight — the node is two processes
+	 * but one transmitter. The line is parked for tx_thread to send the
+	 * moment its EOF is out. Not waited for: this runs on the shell thread,
+	 * and a shell that sleeps stops draining the UART ring (64 B), so the
+	 * daemon's *next* line would be the casualty instead.
+	 */
+	if (lora_link_frame_open()) {
+		struct line_item item = { .ttl = ttl };
+
+		strncpy(item.line, line, sizeof(item.line) - 1);
+		if (k_msgq_put(&line_q, &item, K_NO_WAIT) != 0) {
+			LOG_WRN("own frame open and the line queue is full, "
+				"dropped: %s", line);
+			return -EAGAIN;
+		}
+		LOG_INF("own frame open — parked until EOF: %s", line);
+		return 0;
 	}
 
 	return emit_line(line, ttl, false);
@@ -993,8 +1061,33 @@ void lora_link_hold_beacons(int32_t ms)
 	}
 }
 
+bool lora_link_frame_open(void)
+{
+	if (!atomic_get(&my_frame_open)) {
+		return false;
+	}
+
+	if ((k_uptime_get() - my_frame_open_ms) > FRAME_OPEN_MAX_MS) {
+		LOG_ERR("own frame open for over %d ms — releasing the TX gate",
+			FRAME_OPEN_MAX_MS);
+		atomic_set(&my_frame_open, 0);
+		return false;
+	}
+
+	return true;
+}
+
 bool lora_link_beacon_deferred(int64_t now, int64_t last_ms, int32_t period_ms)
 {
+	/* §5 (v1.19) comes first and has no escape hatch. The §8a cap below
+	 * exists because an un-authenticated peer must not be able to mute us
+	 * indefinitely; our own frame is not a peer, it is bounded by our own
+	 * work, and punching through it corrupts the message it lands in.
+	 */
+	if (lora_link_frame_open()) {
+		return true;
+	}
+
 	/* MUST (§8a): a beacon is never deferred past one of its own
 	 * periods, i.e. it fires at the latest one period late. */
 	if ((now - last_ms) >= 2 * (int64_t)period_ms) {
@@ -1035,7 +1128,13 @@ static void housekeeping_thread(void *p1, void *p2, void *p3)
 
 		int64_t now = k_uptime_get();
 
-		/* Deferred range PONG. */
+		/* Deferred range PONG. §5 (v1.19): a reply is no more entitled
+		 * to our own open frame than a beacon is, so slide it rather
+		 * than dropping it — the requester's window is seconds wide.
+		 */
+		if (pong_pending && now >= pong_due_ms && lora_link_frame_open()) {
+			pong_due_ms = now + HK_TICK_MS;
+		}
 		if (pong_pending && now >= pong_due_ms) {
 			char pong[LORA_MAX_LINE_BYTES + 1];
 
@@ -1057,11 +1156,15 @@ static void housekeeping_thread(void *p1, void *p2, void *p3)
 			in_frame = false;
 		}
 
-		/* Beacon. */
-		if (beacon_forced ||
-		    ((now - last_hb_tx_ms) >= CONFIG_APP_LORA_HB_INTERVAL_S * 1000 &&
-		     !lora_link_beacon_deferred(now, last_hb_tx_ms,
-						CONFIG_APP_LORA_HB_INTERVAL_S * 1000))) {
+		/* Beacon. The frame gate is checked out here as well because a
+		 * forced beacon bypasses lora_link_beacon_deferred() entirely,
+		 * and §5 (v1.19) admits no such bypass.
+		 */
+		if (!lora_link_frame_open() &&
+		    (beacon_forced ||
+		     ((now - last_hb_tx_ms) >= CONFIG_APP_LORA_HB_INTERVAL_S * 1000 &&
+		      !lora_link_beacon_deferred(now, last_hb_tx_ms,
+						 CONFIG_APP_LORA_HB_INTERVAL_S * 1000)))) {
 			beacon_forced = false;
 			last_hb_tx_ms = now;
 			send_beacon();
