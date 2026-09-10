@@ -149,6 +149,8 @@ static int32_t range_last_seq;
 
 static struct relay_seen relay_seen_state;
 static uint8_t last_rx_ttl;   /* ttl of the most recent accepted packet */
+static uint16_t last_rx_len;  /* its full on-air length, for §8 "4 x ToA of
+			       * the received frame" */
 
 /* Neighbours */
 struct neighbor {
@@ -826,6 +828,21 @@ static void nav_observe(const char *line, uint8_t ttl)
 	}
 }
 
+/* 32-bit FNV-1a, the hash the whole fleet derives reply slots from (§8) —
+ * the same function relay.c keeps private for dedup keys; relay.h is
+ * byte-identical across repos, so it is not exported from there.
+ */
+static uint32_t fnv1a32(const char *s)
+{
+	uint32_t h = 2166136261u;
+
+	for (; *s != '\0'; s++) {
+		h ^= (uint8_t)*s;
+		h *= 16777619u;
+	}
+	return h;
+}
+
 static void process_rx_line(const char *line)
 {
 	int64_t now = k_uptime_get();
@@ -871,13 +888,24 @@ static void process_rx_line(const char *line)
 
 		range_last_seq = (int32_t)seq;
 
-		uint32_t hold = lora_link_toa_ms(40) * 4;
+		/* §8: 4 x ToA of the frame we actually received, then OUR slot.
+		 * The slot is what was missing. Two of these boards on one desk
+		 * held for the identical 4 x ToA(40) and answered on the same
+		 * tick, every time — and the T-Deck decoded neither (1 PONG in
+		 * 22, 2026-09-10). The one PING P10 did hear P11 answer was the
+		 * one PING P10 itself failed to parse and so stayed quiet for.
+		 * FNV-1a of the node id mod 4 is the slot every other responder
+		 * already uses (E01 slot 3, F00/P11 slot 1, P10 slot 2).
+		 */
+		uint32_t toa = lora_link_toa_ms(last_rx_len ? last_rx_len : 40);
+		uint32_t slot = fnv1a32(node_cfg_node_id()) % 4;
+		uint32_t hold = toa * 4 + toa * slot;
 
 		hold = MAX(hold, 600u);
 		pong_due_ms = now + hold;
 		pong_pending = true;
 
-		LOG_INF("PING #%ld, replying in %u ms", seq, hold);
+		LOG_INF("PING #%ld, replying in %u ms (slot %u)", seq, hold, slot);
 		mark_link_alive(now);
 		return;
 	}
@@ -997,6 +1025,7 @@ static void rx_dispatch(const char *line)
 	 * flooding every answer at 3 (PROTOCOL.md v1.8 §8).
 	 */
 	last_rx_ttl = hdr.ttl;
+	last_rx_len = (uint16_t)strlen(line);
 
 	nav_observe(hdr.orig, hdr.ttl);
 	process_rx_line(hdr.orig);
