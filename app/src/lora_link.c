@@ -63,7 +63,10 @@ BUILD_ASSERT(LLCC68_SF_IS_LEGAL,
 /* Housekeeping tick. Fine-grained enough for the deferred PONG and the frame
  * reassembly timeout, both of which are on the order of a second.
  */
-#define HK_TICK_MS 100
+/* 20, not 100: the deferred PONG fires on this tick, and a 100 ms
+ * granularity ate the whole guard between two §8 reply slots.
+ */
+#define HK_TICK_MS 20
 
 struct tx_item {
 	char text[LORA_MSG_MAX_BYTES];
@@ -889,17 +892,26 @@ static void process_rx_line(const char *line)
 		range_last_seq = (int32_t)seq;
 
 		/* §8: 4 x ToA of the frame we actually received, then OUR slot.
-		 * The slot is what was missing. Two of these boards on one desk
+		 *
+		 * The slot is what was missing: two of these boards on one desk
 		 * held for the identical 4 x ToA(40) and answered on the same
-		 * tick, every time — and the T-Deck decoded neither (1 PONG in
+		 * tick, every time, and the T-Deck decoded neither (1 PONG in
 		 * 22, 2026-09-10). The one PING P10 did hear P11 answer was the
 		 * one PING P10 itself failed to parse and so stayed quiet for.
-		 * FNV-1a of the node id mod 4 is the slot every other responder
-		 * already uses (E01 slot 3, F00/P11 slot 1, P10 slot 2).
+		 *
+		 * A 1 x ToA grid (FNV-1a mod 4, the router formula) did not fix
+		 * it: slots 353 ms apart minus a 255 ms PONG minus the 100 ms
+		 * housekeeping tick left no guard, and three receivers agreed —
+		 * T-Deck P10 6/54 P11 1/54, E01 P10 2/27 P11 0/27, P10 hearing
+		 * P11 1/54. So: 2 x ToA between slots, and mod 8 so seven
+		 * responders do not share four slots (mod 4 puts P11, F00 and
+		 * RBB in the same one). P11 lands at 6 x ToA, P10 at 16 x ToA
+		 * (~5.7 s on a 48 B PING) — inside the T-Deck's 6.7 s deadline.
+		 * v1.20 candidate; E01 (mod 4) is at 7 x ToA until it moves.
 		 */
 		uint32_t toa = lora_link_toa_ms(last_rx_len ? last_rx_len : 40);
-		uint32_t slot = fnv1a32(node_cfg_node_id()) % 4;
-		uint32_t hold = toa * 4 + toa * slot;
+		uint32_t slot = fnv1a32(node_cfg_node_id()) % 8;
+		uint32_t hold = toa * 4 + toa * 2 * slot;
 
 		hold = MAX(hold, 600u);
 		pong_due_ms = now + hold;
