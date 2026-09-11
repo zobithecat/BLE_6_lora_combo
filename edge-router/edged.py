@@ -596,19 +596,37 @@ class BMP390:
         from smbus2 import SMBus
         self.bus = SMBus(bus)
         self.addr = addr
-        chip = self.bus.read_byte_data(addr, 0x00)
-        if chip not in (0x60, 0x50):  # BMP390 / BMP388
-            raise IOError(f"unexpected chip id 0x{chip:02X}")
-        self.chip = chip
-        self._load_calib()
-        # osr: pressure x8, temp x1; ODR 25 Hz (the reset default of 200 Hz
-        # cannot fit the x8 conversion time -> conf_err and the chip never
-        # leaves sleep, data regs stuck at 0x800000 — measured 2026-08-11);
-        # IIR coef 3; then normal mode with both measurements enabled.
-        self.bus.write_byte_data(addr, 0x1C, 0b000_011)
-        self.bus.write_byte_data(addr, 0x1D, 0x03)
-        self.bus.write_byte_data(addr, 0x1F, 0b010 << 1)
-        self.bus.write_byte_data(addr, 0x1B, 0x33)
+        # Everything after the open is guarded: a probe that fails at the
+        # chip-id read used to leave /dev/i2c-1 open. With the sensor
+        # unplugged the thread reprobes two addresses every 30 s, so that
+        # leaked 4 fds a minute and hit the 1024 limit in ~4 h — at which
+        # point accept() fails and the dashboard goes dark while ssh, the
+        # radio and the LoRa planes all keep working (2026-09-11 17:03,
+        # 1008 of 1024 fds were /dev/i2c-1).
+        try:
+            chip = self.bus.read_byte_data(addr, 0x00)
+            if chip not in (0x60, 0x50):  # BMP390 / BMP388
+                raise IOError(f"unexpected chip id 0x{chip:02X}")
+            self.chip = chip
+            self._load_calib()
+            # osr: pressure x8, temp x1; ODR 25 Hz (the reset default of
+            # 200 Hz cannot fit the x8 conversion time -> conf_err and the
+            # chip never leaves sleep, data regs stuck at 0x800000 —
+            # measured 2026-08-11); IIR coef 3; then normal mode with both
+            # measurements enabled.
+            self.bus.write_byte_data(addr, 0x1C, 0b000_011)
+            self.bus.write_byte_data(addr, 0x1D, 0x03)
+            self.bus.write_byte_data(addr, 0x1F, 0b010 << 1)
+            self.bus.write_byte_data(addr, 0x1B, 0x33)
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        try:
+            self.bus.close()
+        except Exception:
+            pass
 
     def _load_calib(self):
         import struct
@@ -662,14 +680,17 @@ def baro_thread(state, cfg):
                         probe_fails = 0
                         break
                     except Exception as e:
-                        last_err = e
+                        # repr, not the exception: holding `e` keeps its
+                        # traceback, and the traceback keeps the frame that
+                        # owns the half-built sensor and its bus fd.
+                        last_err = repr(e)
                         sensor = None
                 if sensor is None:
                     # Say why, but not every 30 s forever. The silent loop
                     # hid a corrupted _ctypes.so for hours (2026-08-20) —
                     # the sensor was fine, the import was dead.
                     if probe_fails % 10 == 0:
-                        print(f"baro: probe failed ({last_err!r}) — "
+                        print(f"baro: probe failed ({last_err}) — "
                               f"retrying every 30 s", flush=True)
                     probe_fails += 1
                     time.sleep(30)
@@ -681,6 +702,8 @@ def baro_thread(state, cfg):
                           "alt_m": round(alt, 2), "ts": time.time()}
         except Exception as e:
             print(f"baro: read failed ({e}), reprobing", flush=True)
+            if sensor is not None:
+                sensor.close()
             sensor = None
         time.sleep(period)
 
