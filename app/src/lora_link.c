@@ -900,18 +900,29 @@ static void process_rx_line(const char *line)
 		 * one PING P10 itself failed to parse and so stayed quiet for.
 		 *
 		 * A 1 x ToA grid (FNV-1a mod 4, the router formula) did not fix
-		 * it: slots 353 ms apart minus a 255 ms PONG minus the 100 ms
+		 * it: slots one airtime apart minus a PONG minus the 100 ms
 		 * housekeeping tick left no guard, and three receivers agreed —
 		 * T-Deck P10 6/54 P11 1/54, E01 P10 2/27 P11 0/27, P10 hearing
-		 * P11 1/54. So: 2 x ToA between slots, and mod 8 so seven
-		 * responders do not share four slots (mod 4 puts P11, F00 and
-		 * RBB in the same one). P11 lands at 6 x ToA, P10 at 16 x ToA
-		 * (~5.7 s on a 48 B PING) — inside the T-Deck's 6.7 s deadline.
-		 * v1.20 candidate; E01 (mod 4) is at 7 x ToA until it moves.
+		 * P11 1/54.
+		 *
+		 * 2 x ToA (2026-09-11 13:05, PING 47) fixed P10 (34 = E01's 34)
+		 * and not P11 (9/47), and the cross-tab named the killer: P11
+		 * survived only the PINGs F00 did not answer (F00 yes: 2 of 33;
+		 * F00 no: 7 of 14). F00's PONG ends at 1.68 s, RBB forwards it
+		 * at once, and that copy lands at ~2.0 s — inside P11's slot.
+		 * A slot must therefore clear the previous reply AND the relay's
+		 * forward of it: 3 x ToA. mod 8 stays so seven responders do
+		 * not share four slots (mod 4 puts P11, F00 and RBB in one).
+		 *
+		 * ToA is of the frame actually received — a 30 B PING, so one
+		 * unit is 255 ms: P11 (slot 1) answers ~2.0 s after the PING
+		 * starts, P10 (slot 6) ~6.1 s, slot 7 ~6.9 s. A receiver's
+		 * deadline must be ~7.5 s at 30 B and scale with ToA.
+		 * v1.20 candidate; E01 (mod 4, 1 x ToA) stays until it lands.
 		 */
 		uint32_t toa = lora_link_toa_ms(last_rx_len ? last_rx_len : 40);
 		uint32_t slot = fnv1a32(node_cfg_node_id()) % 8;
-		uint32_t hold = toa * 4 + toa * 2 * slot;
+		uint32_t hold = toa * 4 + toa * 3 * slot;
 
 		hold = MAX(hold, 600u);
 		pong_due_ms = now + hold;
