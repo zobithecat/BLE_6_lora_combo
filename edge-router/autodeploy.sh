@@ -12,11 +12,15 @@ set -eu
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO"
 
-git fetch --quiet origin main
+# ls-remote first: a full fetch cost the Pi Zero 9.6 s of CPU per tick even
+# when nothing had changed. Asking for one ref hash is a handshake.
 local_rev=$(git rev-parse HEAD)
-remote_rev=$(git rev-parse origin/main)
+remote_rev=$(git ls-remote --quiet origin refs/heads/main | cut -f1)
 
+[ -n "$remote_rev" ] || { echo "ls-remote returned nothing, skipping"; exit 0; }
 [ "$local_rev" = "$remote_rev" ] && exit 0
+
+git fetch --quiet origin main
 
 if git diff --quiet "$local_rev" "$remote_rev" -- edge-router/; then
     git merge --ff-only --quiet origin/main
