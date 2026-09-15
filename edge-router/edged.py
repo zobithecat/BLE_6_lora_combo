@@ -1966,6 +1966,37 @@ def beacon_thread(state, link, cfg):
             print(f"beacon skipped ({e})", flush=True)
 
 
+def cache_save(state, name, obj):
+    """Persist a served plane (news menu, book catalog) so a daemon restart
+    while the upstream is away does not empty the dashboard and the beacon.
+    Both planes come from one gopher server on another machine; when that
+    machine sleeps, this router used to come up with nothing to serve and
+    nothing to advertise — 2026-09-15, 27 h of an empty shelf and news card
+    while E01, which persists, kept serving from its cache."""
+    path = os.path.join(getattr(state, "state_dir", "/var/lib/edge-router"),
+                        name + ".json")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(dict(obj, saved_ts=time.time()), fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception as e:
+        print(f"cache: {name} save failed ({e})", flush=True)
+
+
+def cache_load(state, name):
+    """-> (obj, age_hours) or (None, None)."""
+    path = os.path.join(getattr(state, "state_dir", "/var/lib/edge-router"),
+                        name + ".json")
+    try:
+        with open(path) as fh:
+            obj = json.load(fh)
+        return obj, (time.time() - float(obj.get("saved_ts", 0))) / 3600.0
+    except Exception:
+        return None, None
+
+
 def book_shelf_warm(state):
     """Load the upstream shelf once at startup so the dashboard shows it
     before any catalog broadcast — the card used to sit on '아직 없음' after
@@ -1978,8 +2009,16 @@ def book_shelf_warm(state):
         print(f"books: shelf warm — {len(entries)} books from upstream",
               flush=True)
     except Exception as e:
-        print(f"books: shelf warm failed ({e}) — loads on first !BL instead",
-              flush=True)
+        cached, age_h = cache_load(state, "books")
+        if cached and cached.get("items"):
+            state.books.update(items=cached["items"], rev=cached.get("rev"),
+                               count=cached.get("count"))
+            print(f"books: upstream away ({e}) — restored rev "
+                  f"{cached.get('rev')}, {len(cached['items'])} books, "
+                  f"{age_h:.1f} h old", flush=True)
+        else:
+            print(f"books: shelf warm failed ({e}) — no cache, loads on "
+                  f"first !BL instead", flush=True)
         return
     # The beacon's book_rev must be the revision we would actually serve, not
     # "whatever we last broadcast" — a router holding a shelf while beaconing
@@ -1990,6 +2029,8 @@ def book_shelf_warm(state):
     try:
         rev, lines = state.shelf.catalog_frames(state.book_seq.n)
         state.books.update(rev=rev, count=len(lines) - 1)
+        cache_save(state, "books", {"rev": rev, "count": len(lines) - 1,
+                                    "items": state.books["items"]})
         print(f"books: catalog rev {rev} available (not broadcast)", flush=True)
     except Exception as e:
         print(f"books: catalog rev unavailable ({e}) — beacon says '-'",
@@ -2010,11 +2051,22 @@ def gopher_news_warm(state, cfg):
         items = [{"id": b36(zlib.crc32(s.encode()), 6), "title": t,
                   "selector": s} for t, s in gopher_menu_items(raw)]
         state.gopher.update(rev=rev, count=len(lines) - 1, items=items)
+        cache_save(state, "news", {"rev": rev, "count": len(lines) - 1,
+                                   "items": items})
         print(f"gopher: news warm — rev {rev}, {len(items)} headlines "
               f"(not broadcast)", flush=True)
     except Exception as e:
-        print(f"gopher: news warm failed ({e}) — beacon drops 'N' until a "
-              f"fetch succeeds", flush=True)
+        cached, age_h = cache_load(state, "news")
+        if cached and cached.get("items"):
+            state.gopher.update(rev=cached.get("rev"),
+                                count=cached.get("count"),
+                                items=cached["items"])
+            print(f"gopher: upstream away ({e}) — restored rev "
+                  f"{cached.get('rev')}, {len(cached['items'])} headlines, "
+                  f"{age_h:.1f} h old", flush=True)
+        else:
+            print(f"gopher: news warm failed ({e}) — no cache, beacon drops "
+                  f"'N' until a fetch succeeds", flush=True)
 
 
 def book_catalog_reply(state, link, have_rev, req_ttl=None):
@@ -2043,6 +2095,8 @@ def book_catalog_reply(state, link, have_rev, req_ttl=None):
                                items=[{"id": e["id"], "title": e["title"],
                                        "cid": e["cid"]}
                                       for e in state.shelf.index])
+            cache_save(state, "books", {"rev": rev, "count": len(lines) - 1,
+                                        "items": state.books["items"]})
         except Exception as e:
             print(f"bl: failed: {e}", flush=True)
         finally:
@@ -2144,6 +2198,8 @@ def gopher_broadcast(state, link, cfg, force=False, req_ttl=None):
                  for t, s in gopher_menu_items(raw)]
         state.gopher.update(rev=rev, count=len(lines) - 1, ts=time.time(),
                             items=items, seq=b36(seq))
+        cache_save(state, "news", {"rev": rev, "count": len(lines) - 1,
+                                   "items": items})
         state.add_message("sys", f"[뉴스] rev {rev}, 헤드라인 {len(lines)-1}건")
 
         # Transitional fallback, default OFF: the endpoints speak protocol
@@ -2595,6 +2651,9 @@ def main():
     state.seq_ctr = Counter(os.path.join(var, "gopher_seq"))
     state.alert_ctr = Counter(os.path.join(var, "alert_id"))
     state.book_seq = Counter(os.path.join(var, "book_seq"))
+    # What this router advertises must survive the upstream being away
+    # (news.json / books.json live here — see cache_save).
+    state.state_dir = var
     # Router plane (v1.11): alert namespace from a stable host identity.
     state.ns_identity = cfg.get("alert_ns_identity") or socket.gethostname()
     state.ns_salt_path = os.path.join(var, "alert_ns_salt")
