@@ -97,6 +97,36 @@ static void cs_bridge_thread(void *p1, void *p2, void *p3)
 		/* Full measurement line as a one-shot LoRa message, so anyone on
 		 * the pager mesh can watch the ranging live without a debugger.
 		 */
+#if defined(CONFIG_BT_MESH)
+		/* Sweep mode: one line per finished visit, tagged with the
+		 * reflector it measured — "CS ifft=… ps=… rtt=… peer=P12". The
+		 * old 10 s timer knew nothing about visits: with several
+		 * reflectors it reported some twice, some never, and none of
+		 * them by name. The deferral check comes first because taking
+		 * the result consumes it; a deferred result simply waits, and
+		 * is superseded if the next visit finishes meanwhile.
+		 */
+		struct cs_sweep_result r;
+
+		if (CONFIG_APP_CS_LORA_REPORT_INTERVAL_S > 0 &&
+		    !lora_link_beacon_deferred(
+			    k_uptime_get(), last_report_ms,
+			    (int32_t)CONFIG_APP_CS_LORA_REPORT_INTERVAL_S * 1000) &&
+		    cs_ranging_take_result(&r)) {
+			char ifft[16], ps[16], rtt[16];
+			char line[LORA_MAX_LINE_BYTES + 1];
+
+			fmt_metres(ifft, sizeof(ifft), r.d.ifft);
+			fmt_metres(ps, sizeof(ps), r.d.phase_slope);
+			fmt_metres(rtt, sizeof(rtt), r.d.rtt);
+			(void)snprintf(line, sizeof(line), "CS ifft=%s ps=%s rtt=%s peer=%s",
+				       ifft, ps, rtt, r.peer);
+
+			if (lora_link_send_line(line) == 0) {
+				last_report_ms = k_uptime_get();
+			}
+		}
+#else
 		if (CONFIG_APP_CS_LORA_REPORT_INTERVAL_S > 0 && have_fix &&
 		    (k_uptime_get() - last_report_ms) >=
 			    (int64_t)CONFIG_APP_CS_LORA_REPORT_INTERVAL_S * 1000 &&
@@ -120,6 +150,7 @@ static void cs_bridge_thread(void *p1, void *p2, void *p3)
 				}
 			}
 		}
+#endif
 	}
 }
 

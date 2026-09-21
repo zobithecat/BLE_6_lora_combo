@@ -4,3 +4,4 @@ __pycache__/
 
 # OMC tool state — session-local, not source
 .omc/
+firmware-out/

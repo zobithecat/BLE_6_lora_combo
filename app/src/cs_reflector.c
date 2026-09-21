@@ -11,6 +11,7 @@
  */
 
 #include "cs_ranging.h"
+#include "node_cfg.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -37,11 +38,34 @@ static K_SEM_DEFINE(sem_config, 0, 1);
 static struct bt_conn *connection;
 static atomic_t peer_connected;
 
-static const struct bt_data ad[] = {
-	BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
-	BT_DATA_BYTES(BT_DATA_UUID16_ALL, BT_UUID_16_ENCODE(BT_UUID_RANGING_SERVICE_VAL)),
-	BT_DATA(BT_DATA_NAME_COMPLETE, CONFIG_BT_DEVICE_NAME, sizeof(CONFIG_BT_DEVICE_NAME) - 1),
+/* The advertised name carries this node's id — "CSR-P12" — because with more
+ * than one reflector in range it is the only thing that tells the anchor WHO
+ * it just measured. Every reflector used to advertise the same fixed name, so
+ * a sweep's distance could not be attributed (mesh CSR went out with peer
+ * 0x0000). Built at runtime: the id lives in settings, not in Kconfig.
+ */
+#define CS_ADV_NAME_PREFIX "CSR-"
+static char adv_name[sizeof(CS_ADV_NAME_PREFIX) + NODE_ID_MAX_BYTES];
+
+static const uint8_t ad_flags[] = { BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR };
+static const uint8_t ad_uuid[] = { BT_UUID_16_ENCODE(BT_UUID_RANGING_SERVICE_VAL) };
+
+static struct bt_data ad[] = {
+	BT_DATA(BT_DATA_FLAGS, ad_flags, sizeof(ad_flags)),
+	BT_DATA(BT_DATA_UUID16_ALL, ad_uuid, sizeof(ad_uuid)),
+	BT_DATA(BT_DATA_NAME_COMPLETE, adv_name, 0), /* length set at start */
 };
+
+/* After a full sweep visit, stay off the air for roughly one anchor cycle
+ * so the other reflectors win the next scan. The anchor connects to whoever
+ * it hears first; without this the node it just released is advertising again
+ * before its neighbours' next advertising event and can be picked forever.
+ * A lone reflector just gets visited every other cycle. Side benefit: our
+ * mesh TX only gets through while neither the CS link nor the connectable
+ * advertiser is active, so this window is also where heartbeats land.
+ */
+#define SERVED_MIN_MS      3000  /* shorter than this was not a real visit */
+#define SERVED_BACKOFF_MS 12000
 
 static void connected_cb(struct bt_conn *conn, uint8_t err)
 {
@@ -204,6 +228,11 @@ static int advertising_start(void)
 			return err;
 		}
 
+		int n = snprintf(adv_name, sizeof(adv_name), CS_ADV_NAME_PREFIX "%s",
+				 node_cfg_node_id());
+
+		ad[2].data_len = (uint8_t)CLAMP(n, 0, (int)sizeof(adv_name) - 1);
+
 		err = bt_le_ext_adv_set_data(adv_set, ad, ARRAY_SIZE(ad), NULL, 0);
 		if (err) {
 			LOG_ERR("adv data set failed (err %d)", err);
@@ -217,7 +246,7 @@ static int advertising_start(void)
 		return err;
 	}
 
-	LOG_INF("advertising as \"%s\"", CONFIG_BT_DEVICE_NAME);
+	LOG_INF("advertising as \"%s\"", adv_name);
 	return 0;
 }
 
@@ -248,6 +277,8 @@ static void cs_reflector_thread(void *p1, void *p2, void *p3)
 				k_sleep(K_SECONDS(5));
 			}
 		}
+
+		int64_t served_from_ms = k_uptime_get();
 
 		const struct bt_le_cs_set_default_settings_param default_settings = {
 			.enable_initiator_role = false,
@@ -319,6 +350,12 @@ wait_disconnect:
 		k_sleep(K_SECONDS(1));
 #endif
 		advertising_drop();
+
+		if ((k_uptime_get() - served_from_ms) >= SERVED_MIN_MS) {
+			LOG_INF("served — off the air %d ms so the next reflector is heard",
+				SERVED_BACKOFF_MS);
+			k_sleep(K_MSEC(SERVED_BACKOFF_MS));
+		}
 	}
 }
 
@@ -350,6 +387,18 @@ bool cs_ranging_distance(struct cs_distance *out)
 {
 	ARG_UNUSED(out);
 	/* Only the initiator runs the distance engine. */
+	return false;
+}
+
+bool cs_ranging_take_result(struct cs_sweep_result *out)
+{
+	ARG_UNUSED(out);
+	return false;
+}
+
+bool cs_ranging_last_result(struct cs_sweep_result *out)
+{
+	ARG_UNUSED(out);
 	return false;
 }
 

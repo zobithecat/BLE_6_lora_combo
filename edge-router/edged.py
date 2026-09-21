@@ -80,6 +80,12 @@ PATTERNS = [
     ("ble_connected",
      re.compile(r"I: connected to (\S+ \(\w+\)) \(err 0x([0-9A-Fa-f]{2})\)"),
      lambda m: {"peer": m[1], "err": int(m[2], 16)}),
+    ("cs_peer",
+     # Sweep firmware names the reflector before the first measurement of a
+     # visit ("CSR-P12" advertising); every distance line until the next one
+     # of these belongs to that peer.
+     re.compile(r"I: cs peer: (\S+)"),
+     lambda m: {"peer": m[1]}),
     ("ble_disconnected",
      re.compile(r"I: disconnected \(reason 0x([0-9A-Fa-f]{2})\)"),
      lambda m: {"reason": int(m[1], 16)}),
@@ -99,7 +105,7 @@ PATTERNS = [
 
 # Text payloads of lora_message that are themselves structured.
 CS_REPORT_RE = re.compile(
-    r"CS ifft=([\d.]+|-)m? ps=([\d.]+|-)m? rtt=([\d.]+|-)m?")
+    r"CS ifft=([\d.]+|-)m? ps=([\d.]+|-)m? rtt=([\d.]+|-)m?(?: peer=(\S+))?")
 
 
 def _num(s):
@@ -121,7 +127,8 @@ def parse_line(raw_line):
             r = CS_REPORT_RE.search(ev["text"])
             if r:
                 ev["type"] = "cs_report"
-                ev.update(ifft=_num(r[1]), phase_slope=_num(r[2]), rtt=_num(r[3]))
+                ev.update(ifft=_num(r[1]), phase_slope=_num(r[2]), rtt=_num(r[3]),
+                          peer=r[4])
         return ev
     return None
 
@@ -157,6 +164,8 @@ class State:
         self.port_connected = False
         self.board_boots = 0
         self.cs_connected = False
+        self.cs_peer = None            # reflector of the current sweep visit
+        self.cs_peers = {}             # "P12" -> {"ifft","phase_slope","rtt","ts","n"}
         self.last_distance = None      # {"ifft":..,"ts":..}
         self.lora_neighbours = {}      # id -> {"rssi":..,"last_seen":..}
         self.mesh_peers = {}           # "0x0011" -> {"id":..,"rssi":..,"last_seen":..}
@@ -243,7 +252,14 @@ class State:
             elif t == "cs_distance":
                 self.cs_connected = True
                 self.last_distance = {"ifft": ev["ifft"], "phase_slope": ev["phase_slope"],
-                                      "rtt": ev["rtt"], "ts": now}
+                                      "rtt": ev["rtt"], "ts": now,
+                                      "peer": self.cs_peer}
+                if self.cs_peer:
+                    p = self.cs_peers.setdefault(self.cs_peer, {"n": 0})
+                    p.update(ifft=ev["ifft"], phase_slope=ev["phase_slope"],
+                             rtt=ev["rtt"], ts=now, n=p["n"] + 1)
+            elif t == "cs_peer":
+                self.cs_peer = ev["peer"]
             elif t == "ble_connected" and ev.get("err") == 0:
                 self.cs_connected = True
             elif t == "ble_disconnected":
@@ -366,7 +382,8 @@ class State:
                 "uptime_s": int(time.time() - self.started),
                 "port_connected": self.port_connected,
                 "board_boots": self.board_boots,
-                "cs": {"connected": self.cs_connected, "last": self.last_distance},
+                "cs": {"connected": self.cs_connected, "last": self.last_distance,
+                       "peer": self.cs_peer, "peers": self.cs_peers},
                 "lora_neighbours": self.lora_neighbours,
                 "frames": list(self.frames)[-120:],
                 "routers": self.routers,
@@ -1238,7 +1255,8 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
 <div class=grid>
  <div class=card><h2>Channel Sounding 거리</h2>
   <div class=big id=ifft>—<small> m</small></div>
-  <div class=sub id=csdetail></div><canvas id=spark width=600 height=96></canvas></div>
+  <div class=sub id=csdetail></div><canvas id=spark width=600 height=96></canvas>
+  <table id=cspeers style="margin-top:8px"></table></div>
  <div class=card><h2>LoRa 이웃</h2><table id=lora><tr><th>ID</th><th>RSSI</th><th>마지막 수신</th></tr></table>
   <div class=sub style="margin-top:6px">릴레이(RAA/RBB)는 설계상 이 표에 나타나지 않습니다 — 자기 id로 송신하지 않음 (PROTOCOL.md §1).</div>
   <div class=sub id=relaytransit style="margin-top:2px"></div>
@@ -1484,6 +1502,10 @@ if(d.cs.last){document.getElementById('ifft').innerHTML=d.cs.last.ifft.toFixed(2
 document.getElementById('csdetail').textContent=
 `phase_slope ${d.cs.last.phase_slope?.toFixed(2)} m · rtt ${d.cs.last.rtt?.toFixed(2)} m · ${age(d.cs.last.ts)}`;
 hist.push(d.cs.last.ifft);if(hist.length>150)hist.shift();draw()}
+const cpt=document.getElementById('cspeers');const cps=Object.entries(d.cs.peers||{});
+cpt.innerHTML=cps.length?'<tr><th>리플렉터</th><th>ifft</th><th>ps</th><th>rtt</th><th>측정</th></tr>':'';
+for(const[id,p]of cps.sort())
+cpt.innerHTML+=`<tr><td>${esc(id)}${id===d.cs.peer&&d.cs.connected?' <small>(측정 중)</small>':''}</td><td><b>${p.ifft?.toFixed(2)} m</b></td><td>${p.phase_slope?.toFixed(2)}</td><td>${p.rtt?.toFixed(2)}</td><td>${age(p.ts)}</td></tr>`;
 const lt=document.getElementById('lora');lt.innerHTML='<tr><th>ID</th><th>RSSI</th><th>마지막 수신</th></tr>';
 for(const[id,n]of Object.entries(d.lora_neighbours))
 lt.innerHTML+=`<tr><td>${id}</td><td>${n.rssi??'—'} dBm</td><td>${age(n.last_seen)}</td></tr>`;

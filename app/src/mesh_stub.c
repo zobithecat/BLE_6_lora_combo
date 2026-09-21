@@ -482,12 +482,21 @@ static void mhb_thread(void *p1, void *p2, void *p3)
 		 * that measures (an initiator with a recent session), so
 		 * reflector builds stay silent with no role check here.
 		 */
-		struct cs_distance d;
+		struct cs_sweep_result r;
 
-		if (!err && cs_ranging_distance(&d)) {
+		if (!err && cs_ranging_last_result(&r)) {
+			/* The peer field is finally real: the last finished
+			 * visit names its reflector ("P12" -> 0x0012, the same
+			 * derivation as own_addr). 0x0000 stays the wire value
+			 * for a reflector that does not advertise its id.
+			 */
+			long pv = (r.peer[0] != '?') ? strtol(r.peer + 1, NULL, 16) : 0;
+			uint16_t peer = (pv > 0 && pv < 0x7FFF) ? (uint16_t)pv : 0x0000;
+			struct cs_distance d = r.d;
+
 			BT_MESH_MODEL_BUF_DEFINE(csr, OP_CSR, 8);
 			bt_mesh_model_msg_init(&csr, OP_CSR);
-			net_buf_simple_add_le16(&csr, 0x0000); /* peer: unknown yet */
+			net_buf_simple_add_le16(&csr, peer);
 			net_buf_simple_add_le16(&csr, csr_cm(d.ifft));
 			net_buf_simple_add_le16(&csr, csr_cm(d.phase_slope));
 			net_buf_simple_add_le16(&csr, csr_cm(d.rtt));

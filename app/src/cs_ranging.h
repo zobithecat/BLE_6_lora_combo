@@ -28,6 +28,24 @@ struct cs_distance {
 	float rtt;
 };
 
+/* One finished sweep visit: the median when the anchor let the link go, and
+ * the node id of the reflector it was measuring ("P12"; "?" for a reflector
+ * whose firmware predates "CSR-<id>" advertising).
+ */
+struct cs_sweep_result {
+	struct cs_distance d;
+	char peer[8];
+};
+
+/* Hands out each finished visit exactly once — the uplinks report per visit,
+ * not per timer tick. False when nothing new, and always on non-initiator
+ * builds.
+ */
+bool cs_ranging_take_result(struct cs_sweep_result *out);
+
+/* The most recent finished visit, without consuming it. */
+bool cs_ranging_last_result(struct cs_sweep_result *out);
+
 /* Brings up Bluetooth and starts the configured role. Returns 0, or -errno.
  * On a CONFIG_APP_CS_ROLE_NONE build this succeeds and does nothing.
  */

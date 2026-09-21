@@ -17,6 +17,7 @@
  */
 
 #include "cs_ranging.h"
+#include "node_cfg.h"
 
 #include <errno.h>
 #include <math.h>
@@ -83,6 +84,24 @@ static K_MUTEX_DEFINE(distance_estimate_buffer_mutex);
 
 static struct bt_conn *connection;
 static atomic_t peer_connected;
+
+/* Who the current link is to. Reflectors advertise "CSR-<node id>"; the scan
+ * match that precedes every connect carries that name, so the id is known
+ * before the first measurement. "?" = a reflector on older firmware that
+ * still advertises the fixed name. With several reflectors in range the
+ * anchor visits them one sweep at a time (each reflector backs off after its
+ * visit), and without this a distance could not be attributed to anyone.
+ */
+#define CS_ADV_NAME_PREFIX "CSR-"
+static char pending_peer_id[NODE_ID_MAX_BYTES + 1] = "?";
+static char current_peer_id[NODE_ID_MAX_BYTES + 1] = "?";
+
+/* The median at the moment a sweep visit ends — one result per visit, which
+ * is what the LoRa/mesh uplinks report. A free-running 10 s timer reported
+ * some visits twice and others never once visits got shorter than it.
+ */
+static struct cs_sweep_result last_result;
+static atomic_t last_result_fresh;
 
 /* Sweep timing, runtime-tunable over the LoRa mesh ("SYS CSRATE <c> <g>",
  * see main.c). Plain writes are fine: the sweep loop reads each value once
@@ -593,6 +612,11 @@ static void connected_cb(struct bt_conn *conn, uint8_t err)
 	}
 
 	connection = bt_conn_ref(conn);
+	strcpy(current_peer_id, pending_peer_id);
+	/* Parsed by the edge daemon to attribute the distance lines that
+	 * follow until the next one of these.
+	 */
+	LOG_INF("cs peer: %s", current_peer_id);
 	atomic_set(&peer_connected, 1);
 	k_sem_give(&sem_connected);
 }
@@ -718,14 +742,43 @@ BT_CONN_CB_DEFINE(conn_cb) = {
 
 /* ── Scanning ───────────────────────────────────────────────────────────── */
 
+static bool adv_name_cb(struct bt_data *data, void *user_data)
+{
+	char *out = user_data;
+	const size_t plen = sizeof(CS_ADV_NAME_PREFIX) - 1;
+
+	if (data->type != BT_DATA_NAME_COMPLETE && data->type != BT_DATA_NAME_SHORTENED) {
+		return true;
+	}
+	if (data->data_len > plen && memcmp(data->data, CS_ADV_NAME_PREFIX, plen) == 0) {
+		size_t n = MIN((size_t)data->data_len - plen, (size_t)NODE_ID_MAX_BYTES);
+
+		memcpy(out, data->data + plen, n);
+		out[n] = '\0';
+	}
+	return false;
+}
+
 static void scan_filter_match(struct bt_scan_device_info *device_info,
 			      struct bt_scan_filter_match *filter_match, bool connectable)
 {
 	ARG_UNUSED(filter_match);
 	char addr[BT_ADDR_LE_STR_LEN];
 
+	/* Pull the node id out of the advertised name. The scan module hands
+	 * us its own view of the payload, so parse a saved/restored copy and
+	 * leave the buffer exactly as found.
+	 */
+	struct net_buf_simple_state st;
+
+	strcpy(pending_peer_id, "?");
+	net_buf_simple_save(device_info->adv_data, &st);
+	bt_data_parse(device_info->adv_data, adv_name_cb, pending_peer_id);
+	net_buf_simple_restore(device_info->adv_data, &st);
+
 	bt_addr_le_to_str(device_info->recv_info->addr, addr, sizeof(addr));
-	LOG_INF("reflector found: %s (connectable %d)", addr, connectable);
+	LOG_INF("reflector found: %s id %s (connectable %d)", addr, pending_peer_id,
+		connectable);
 }
 
 static void scan_connecting_error(struct bt_scan_device_info *device_info)
@@ -763,13 +816,13 @@ static int scan_setup(void)
 		return err;
 	}
 
-	err = bt_scan_filter_add(BT_SCAN_FILTER_TYPE_NAME, CONFIG_APP_CS_PEER_NAME);
-	if (err) {
-		LOG_ERR("name scan filter cannot be set (err %d)", err);
-		return err;
-	}
-
-	err = bt_scan_filter_enable(BT_SCAN_UUID_FILTER | BT_SCAN_NAME_FILTER, true);
+	/* UUID only. The name used to be a second, exact-match filter, but the
+	 * name now carries the reflector's id ("CSR-P12") and differs per node;
+	 * the Ranging Service UUID alone is specific enough to keep
+	 * connect_if_match off random neighbours (trap (b) in the sweep note
+	 * is about running with NO filter).
+	 */
+	err = bt_scan_filter_enable(BT_SCAN_UUID_FILTER, false);
 	if (err) {
 		LOG_ERR("scan filters cannot be turned on (err %d)", err);
 		return err;
@@ -1036,6 +1089,17 @@ static int session_run(void)
 
 	if (k_sem_take(&sem_disconnected, K_SECONDS(connected_s)) == -EAGAIN &&
 	    still_connected()) {
+		/* Latch this visit's result BEFORE the link goes: the next
+		 * session resets the median window, and the uplinks must
+		 * report a distance together with the peer it belongs to.
+		 */
+		if (cs_ranging_distance(&last_result.d)) {
+			strcpy(last_result.peer, current_peer_id);
+			atomic_set(&last_result_fresh, 1);
+			LOG_INF("sweep result: peer %s ifft %.2f m", last_result.peer,
+				(double)last_result.d.ifft);
+		}
+
 		LOG_INF("sweep: releasing CS link for a %u s mesh window", gap_s);
 		bt_conn_disconnect(connection, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
 		k_sem_take(&sem_disconnected, K_SECONDS(5));
@@ -1095,7 +1159,7 @@ static void cs_initiator_thread(void *p1, void *p2, void *p3)
 			continue;
 		}
 
-		LOG_INF("scanning for \"%s\"", CONFIG_APP_CS_PEER_NAME);
+		LOG_INF("scanning for \"" CS_ADV_NAME_PREFIX "*\" reflectors");
 
 		err = session_run();
 		if (err && err != -ENOTCONN) {
@@ -1151,6 +1215,24 @@ bool cs_ranging_distance(struct cs_distance *out)
 	out->ifft = d.ifft;
 	out->phase_slope = d.phase_slope;
 	out->rtt = d.rtt;
+	return true;
+}
+
+bool cs_ranging_take_result(struct cs_sweep_result *out)
+{
+	if (!atomic_cas(&last_result_fresh, 1, 0)) {
+		return false;
+	}
+	*out = last_result;
+	return true;
+}
+
+bool cs_ranging_last_result(struct cs_sweep_result *out)
+{
+	if (last_result.peer[0] == '\0') {
+		return false;
+	}
+	*out = last_result;
 	return true;
 }
 

@@ -28,6 +28,18 @@ bool cs_ranging_distance(struct cs_distance *out)
 	return false;
 }
 
+bool cs_ranging_take_result(struct cs_sweep_result *out)
+{
+	ARG_UNUSED(out);
+	return false;
+}
+
+bool cs_ranging_last_result(struct cs_sweep_result *out)
+{
+	ARG_UNUSED(out);
+	return false;
+}
+
 bool cs_ranging_best_distance(float *out_m)
 {
 	ARG_UNUSED(out_m);
