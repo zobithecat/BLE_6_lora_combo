@@ -21,6 +21,8 @@ enum cs_dual_role {
 
 /* How long an initiate turn scans before giving the radio back. */
 #define CS_DUAL_SCAN_S 5
+/* ...and in evac mode, where finding the target is the node's only job. */
+#define CS_DUAL_EVAC_SCAN_S 30
 /* Reflect window bounds; must comfortably exceed CS_DUAL_SCAN_S. */
 #define CS_DUAL_REFLECT_MIN_MS 12000
 #define CS_DUAL_REFLECT_MAX_MS 22000
@@ -44,6 +46,9 @@ bool csi_take_result(struct cs_sweep_result *out);
 bool csi_last_result(struct cs_sweep_result *out);
 void csi_set_sweep(unsigned int connected_s, unsigned int gap_s);
 void csi_status(char *out, size_t out_sz);
+void csi_set_target(const char *id);
+bool csi_target(char *out, size_t out_sz);
+bool csi_on_target(void);
 
 int csr_start(void);
 bool csr_connected(void);

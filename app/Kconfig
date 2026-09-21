@@ -155,6 +155,17 @@ config APP_CS_SWEEP_GAP_S
 	  This is the anchor's only guaranteed mesh receive window, so keep it
 	  a decent fraction of the peers' heartbeat period.
 
+config APP_MASK_UI
+	bool "Mask guidance UI (buzzer + hot/cold LEDs)"
+	default n
+	depends on APP_CS_ROLE_DUAL || APP_CS_ROLE_INITIATOR
+	select PWM
+	select GPIO
+	help
+	  Drives a buzzer and two LEDs from the evac-mode distance to the
+	  target node. Needs the mask-led-hot / mask-led-cold / mask-buzzer
+	  devicetree aliases (app/mask.overlay).
+
 config APP_MESH_STUB
 	bool "Minimal Bluetooth Mesh node (RAM budget probe)"
 	default n

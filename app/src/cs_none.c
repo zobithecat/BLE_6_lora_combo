@@ -56,3 +56,20 @@ void cs_ranging_set_sweep(unsigned int connected_s, unsigned int gap_s)
 	ARG_UNUSED(connected_s);
 	ARG_UNUSED(gap_s);
 }
+
+void cs_ranging_set_target(const char *id)
+{
+	ARG_UNUSED(id);
+}
+
+bool cs_ranging_target(char *out, size_t out_sz)
+{
+	ARG_UNUSED(out);
+	ARG_UNUSED(out_sz);
+	return false;
+}
+
+bool cs_ranging_on_target(void)
+{
+	return false;
+}

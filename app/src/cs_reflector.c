@@ -487,6 +487,23 @@ void cs_ranging_status(char *out, size_t out_sz)
 }
 
 #if !defined(CONFIG_APP_CS_ROLE_DUAL)
+void cs_ranging_set_target(const char *id)
+{
+	ARG_UNUSED(id);
+}
+
+bool cs_ranging_target(char *out, size_t out_sz)
+{
+	ARG_UNUSED(out);
+	ARG_UNUSED(out_sz);
+	return false;
+}
+
+bool cs_ranging_on_target(void)
+{
+	return false;
+}
+
 void cs_ranging_set_sweep(unsigned int connected_s, unsigned int gap_s)
 {
 	/* The initiator drives the sweep; a reflector just follows. */

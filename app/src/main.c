@@ -55,6 +55,15 @@ static void on_lora_message(const char *text)
 	if (sscanf(text, "SYS CSRATE %u %u", &a, &b) == 2) {
 		cs_ranging_set_sweep(a, b);
 	}
+
+	/*   "SYS EVAC <id>" / "SYS EVAC OFF"  — every mask starts (stops) being
+	 *   guided to that node. One LoRa line turns the whole fleet.
+	 */
+	char evac_id[8];
+
+	if (sscanf(text, "SYS EVAC %7s", evac_id) == 1) {
+		cs_ranging_set_target(evac_id);
+	}
 }
 
 static void on_lora_connection(bool connected)

@@ -458,6 +458,22 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_cfg,
 			   cmd_cfg_mesh_reset, 1, 0),
 	SHELL_SUBCMD_SET_END);
 
+static int cmd_evac(const struct shell *sh, size_t argc, char **argv)
+{
+	char t[8];
+
+	if (argc >= 2) {
+		cs_ranging_set_target(argv[1]);
+	}
+	if (cs_ranging_target(t, sizeof(t))) {
+		shell_print(sh, "evac target %s (%s)", t,
+			    cs_ranging_on_target() ? "linked" : "searching");
+	} else {
+		shell_print(sh, "evac off — touring");
+	}
+	return 0;
+}
+
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_pager,
 	SHELL_CMD_ARG(send, NULL, "Send a message over LoRa", cmd_send, 2, 32),
 	SHELL_COND_CMD_ARG(CONFIG_BASE64, sendb64, NULL,
@@ -480,6 +496,7 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_pager,
 	SHELL_CMD_ARG(hold, NULL, "Defer HB/CS beacons <ms> (v1.15 §8a stream yield)",
 		      cmd_hold, 2, 0),
 	SHELL_CMD(cs, NULL, "Channel Sounding status and distance", cmd_cs),
+	SHELL_CMD_ARG(evac, NULL, "Guide to one node: evac <id> | evac off", cmd_evac, 1, 1),
 	SHELL_CMD(channel, NULL, "(Explains why there is no channel setting)", cmd_channel),
 	SHELL_CMD_ARG(radioreg, NULL, "Read a raw SX126x register (bring-up diag)", cmd_radioreg,
 		      1, 1),

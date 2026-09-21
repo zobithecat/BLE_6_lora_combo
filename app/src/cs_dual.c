@@ -23,6 +23,9 @@
 
 #include "cs_dual.h"
 #include "cs_ranging.h"
+#include "node_cfg.h"
+
+#include <string.h>
 
 #include <stdio.h>
 
@@ -82,12 +85,34 @@ static void scheduler_thread(void *p1, void *p2, void *p3)
 		/* Bounded, so a worker that wedges cannot stop the rotation;
 		 * the longest honest turn is a reflect window plus one visit.
 		 */
-		if (k_sem_take(&turn_done_sem, K_SECONDS(90)) != 0) {
+		while (k_sem_take(&turn_done_sem, K_SECONDS(90)) != 0) {
+			if (csi_on_target()) {
+				continue; /* evac mode holds its link on purpose */
+			}
 			LOG_WRN("turn %d did not finish in 90 s — moving on", role);
 			atomic_set(&turn_now, -1);
+			break;
 		}
 
-		role = (role == CS_DUAL_INITIATE) ? CS_DUAL_REFLECT : CS_DUAL_INITIATE;
+		/* Evac mode fixes the roles. First bench run (2026-09-21): in a
+		 * touring fleet a reflector is on the air for a second or two
+		 * before some initiator takes it, so a mask scanning 5 s in every
+		 * 20 never once caught its target, and spent its reflect turns
+		 * being measured by everybody else. So:
+		 *   the target        only reflects  — always findable
+		 *   a mask            only initiates — always looking
+		 *   everybody else    only reflects  — never competes for the target
+		 */
+		char target[8];
+
+		if (csi_target(target, sizeof(target))) {
+			bool i_am_target = strcmp(target, node_cfg_node_id()) == 0;
+
+			role = (!i_am_target && IS_ENABLED(CONFIG_APP_MASK_UI)) ? CS_DUAL_INITIATE
+										 : CS_DUAL_REFLECT;
+		} else {
+			role = (role == CS_DUAL_INITIATE) ? CS_DUAL_REFLECT : CS_DUAL_INITIATE;
+		}
 		k_sleep(K_MSEC(500)); /* let the controller finish tearing down */
 	}
 }
@@ -148,6 +173,21 @@ bool cs_ranging_last_result(struct cs_sweep_result *out)
 void cs_ranging_set_sweep(unsigned int connected_s, unsigned int gap_s)
 {
 	csi_set_sweep(connected_s, gap_s);
+}
+
+void cs_ranging_set_target(const char *id)
+{
+	csi_set_target(id);
+}
+
+bool cs_ranging_target(char *out, size_t out_sz)
+{
+	return csi_target(out, out_sz);
+}
+
+bool cs_ranging_on_target(void)
+{
+	return csi_on_target();
 }
 
 void cs_ranging_status(char *out, size_t out_sz)

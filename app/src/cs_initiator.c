@@ -32,6 +32,9 @@
 #define cs_ranging_last_result   csi_last_result
 #define cs_ranging_set_sweep     csi_set_sweep
 #define cs_ranging_status        csi_status
+#define cs_ranging_set_target    csi_set_target
+#define cs_ranging_target        csi_target
+#define cs_ranging_on_target     csi_on_target
 #endif
 
 #include <errno.h>
@@ -132,6 +135,49 @@ static char current_peer_id[NODE_ID_MAX_BYTES + 1] = "?";
  */
 static struct cs_sweep_result last_result;
 static atomic_t last_result_fresh;
+
+/* Evac target ("" = touring). Written from the shell / LoRa thread, read by
+ * the worker at the top of a turn and once a second inside a held link; a
+ * torn read of a 3-character id is not worth a lock.
+ */
+static char evac_target[NODE_ID_MAX_BYTES + 1];
+
+/* Procedures per second go from ~1 to ~5 in evac mode. It starves Bluetooth
+ * Mesh for as long as the link is held (see the procedure-interval note in
+ * session_run) — accepted: a mask being led to an exit has one job.
+ */
+#define EVAC_PROCEDURE_INTERVAL 10
+#define EVAC_SLICE_S            30
+
+void cs_ranging_set_target(const char *id)
+{
+	if (id == NULL || id[0] == '\0' || strcmp(id, "off") == 0 || strcmp(id, "OFF") == 0) {
+		evac_target[0] = '\0';
+		LOG_INF("evac target cleared — touring");
+		return;
+	}
+	strncpy(evac_target, id, sizeof(evac_target) - 1);
+	evac_target[sizeof(evac_target) - 1] = '\0';
+	LOG_INF("evac target: %s", evac_target);
+}
+
+bool cs_ranging_target(char *out, size_t out_sz)
+{
+	if (evac_target[0] == '\0') {
+		return false;
+	}
+	if (out != NULL && out_sz > 0) {
+		strncpy(out, evac_target, out_sz - 1);
+		out[out_sz - 1] = '\0';
+	}
+	return true;
+}
+
+bool cs_ranging_on_target(void)
+{
+	return evac_target[0] != '\0' && atomic_get(&peer_connected) == 1 &&
+	       strcmp(current_peer_id, evac_target) == 0;
+}
 
 /* Sweep timing, runtime-tunable over the LoRa mesh ("SYS CSRATE <c> <g>",
  * see main.c). Plain writes are fine: the sweep loop reads each value once
@@ -887,6 +933,36 @@ BT_SCAN_CB_INIT(scan_cb, scan_filter_match, NULL, scan_connecting_error, NULL);
 static const struct bt_le_conn_param *conn_param =
 	BT_LE_CONN_PARAM(0x10, 0x10, 0, BT_GAP_MS_TO_CONN_TIMEOUT(4000));
 
+/* Rebuilt at the top of every turn, with the scanner stopped: touring matches
+ * any "CSR-*" by UUID; evac mode adds an exact-name filter so the scan module
+ * cannot auto-connect to anybody but the target (its match callback has no
+ * veto, so the filter is the only place to say no).
+ */
+static int scan_filters_apply(void)
+{
+	char name[sizeof(CS_ADV_NAME_PREFIX) + NODE_ID_MAX_BYTES];
+	bool evac = evac_target[0] != '\0';
+	int err;
+
+	(void)bt_scan_filter_disable();
+	bt_scan_filter_remove_all();
+
+	err = bt_scan_filter_add(BT_SCAN_FILTER_TYPE_UUID, BT_UUID_RANGING_SERVICE);
+	if (err) {
+		return err;
+	}
+	if (evac) {
+		snprintf(name, sizeof(name), CS_ADV_NAME_PREFIX "%s", evac_target);
+		err = bt_scan_filter_add(BT_SCAN_FILTER_TYPE_NAME, name);
+		if (err) {
+			return err;
+		}
+	}
+	return bt_scan_filter_enable(evac ? (BT_SCAN_UUID_FILTER | BT_SCAN_NAME_FILTER)
+					  : BT_SCAN_UUID_FILTER,
+				     evac);
+}
+
 static int scan_setup(void)
 {
 	struct bt_scan_init_param scan_params = {
@@ -1001,7 +1077,8 @@ static int session_run(void)
 		/* A dual node cannot scan forever: nobody can reach us while we
 		 * do, and the neighbours are taking turns too.
 		 */
-		if (k_sem_take(&sem_connected, K_SECONDS(CS_DUAL_SCAN_S)) != 0) {
+		if (k_sem_take(&sem_connected,
+			       K_SECONDS(evac_target[0] ? CS_DUAL_EVAC_SCAN_S : CS_DUAL_SCAN_S)) != 0) {
 			return -ETIMEDOUT;
 		}
 		if (!still_connected()) {
@@ -1130,9 +1207,11 @@ static int session_run(void)
 	 * this via CONFIG_APP_CS_PROCEDURE_INTERVAL; non-realtime ranging data
 	 * transfers over GATT need extra headroom, hence the doubling.
 	 */
+	const uint16_t base_procedure_interval =
+		(evac_target[0] != '\0') ? EVAC_PROCEDURE_INTERVAL
+					 : CONFIG_APP_CS_PROCEDURE_INTERVAL;
 	const uint16_t desired_procedure_interval =
-		realtime_rd ? CONFIG_APP_CS_PROCEDURE_INTERVAL
-			    : (2 * CONFIG_APP_CS_PROCEDURE_INTERVAL);
+		realtime_rd ? base_procedure_interval : (2 * base_procedure_interval);
 	/* Cap each procedure at ~4 connection intervals (~80 ms) REGARDLESS of
 	 * how sparse the procedures are. The sample's formula scaled the cap
 	 * with the interval, so raising the interval to free the radio for
@@ -1190,6 +1269,27 @@ static int session_run(void)
 	int bt_mesh_scan_enable(void);
 	uint32_t connected_s = sweep_connected_s;
 	uint32_t gap_s = sweep_gap_s;
+
+	/* Evac mode: this is the target, so keep it. Hold the link until it
+	 * drops or somebody clears the target; no sweep, no mesh window.
+	 */
+	if (cs_ranging_on_target()) {
+		LOG_INF("evac: holding the link to %s", current_peer_id);
+		/* A slice, not forever: the target has one link, and the next
+		 * mask is waiting for it. Alone, we are back within seconds.
+		 */
+		for (int held_s = 0; still_connected() && cs_ranging_on_target() &&
+				     held_s < EVAC_SLICE_S; held_s++) {
+			if (k_sem_take(&sem_disconnected, K_SECONDS(1)) == 0) {
+				break;
+			}
+		}
+		if (still_connected()) {
+			bt_conn_disconnect(connection, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+			k_sem_take(&sem_disconnected, K_SECONDS(5));
+		}
+		return 0;
+	}
 
 	if (k_sem_take(&sem_disconnected, K_SECONDS(connected_s)) == -EAGAIN &&
 	    still_connected()) {
@@ -1275,6 +1375,24 @@ static void cs_initiator_thread(void *p1, void *p2, void *p3)
 
 	while (true) {
 		cs_dual_wait_turn(CS_DUAL_INITIATE);
+
+#if !defined(CONFIG_APP_MASK_UI)
+		/* Not a mask: during an evacuation the target's one link belongs
+		 * to the masks. (A dual node never gets here — its scheduler
+		 * stops granting initiate turns.)
+		 */
+		if (evac_target[0] != '\0') {
+			k_sleep(K_SECONDS(1));
+			cs_dual_turn_done(CS_DUAL_INITIATE);
+			continue;
+		}
+#endif
+
+		int ferr = scan_filters_apply();
+
+		if (ferr) {
+			LOG_WRN("scan filters not applied (err %d)", ferr);
+		}
 		bt_scan_update_connect_if_match(true);
 
 		session_state_reset();

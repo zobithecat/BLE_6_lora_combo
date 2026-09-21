@@ -25,3 +25,4 @@ target_sources_ifdef(CONFIG_APP_CS_ROLE_NONE      app PRIVATE src/cs_none.c)
 target_sources_ifdef(CONFIG_APP_CS_ROLE_DUAL      app PRIVATE
   src/cs_initiator.c src/cs_reflector.c src/cs_dual.c)
 target_sources_ifdef(CONFIG_APP_MESH_STUB         app PRIVATE src/mesh_stub.c)
+target_sources_ifdef(CONFIG_APP_MASK_UI           app PRIVATE src/mask_ui.c)

@@ -46,6 +46,23 @@ bool cs_ranging_take_result(struct cs_sweep_result *out);
 /* The most recent finished visit, without consuming it. */
 bool cs_ranging_last_result(struct cs_sweep_result *out);
 
+/* Evac mode. With a target set ("P11"), an initiator-capable node stops
+ * touring: it scans for that one reflector only, keeps the link once it has
+ * it, and measures several times a second instead of once — the mask UI needs
+ * a distance it can take a trend from, and the 30-60 s per-pair cadence of the
+ * tour cannot give one. NULL or "" returns to touring. No-op on builds that
+ * cannot initiate.
+ */
+void cs_ranging_set_target(const char *id);
+
+/* True while a target is set; copies its id out. */
+bool cs_ranging_target(char *out, size_t out_sz);
+
+/* True while the live link is to the target (so cs_ranging_distance() is the
+ * distance to it, not to whoever the tour happened to be visiting).
+ */
+bool cs_ranging_on_target(void);
+
 /* Brings up Bluetooth and starts the configured role. Returns 0, or -errno.
  * On a CONFIG_APP_CS_ROLE_NONE build this succeeds and does nothing.
  */

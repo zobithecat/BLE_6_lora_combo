@@ -1,0 +1,62 @@
+/*
+ * Mask guidance hardware, on three neighbouring pads of the carrier's left
+ * header row (silk: GND, P1.09, P1.12, P1.10, P1.11, ...):
+ *
+ *   P1.10  buzzer   passive piezo direct, or an active buzzer via an NPN
+ *                   transistor (a GPIO cannot source an active buzzer's ~30 mA)
+ *   P1.11  HOT  LED (green)  -> 330 R -> GND      distance shrinking
+ *   P1.12  COLD LED (red)    -> 330 R -> GND      distance growing
+ */
+
+#include <zephyr/dt-bindings/pwm/pwm.h>
+
+/ {
+	aliases {
+		mask-led-hot = &mask_led_hot;
+		mask-led-cold = &mask_led_cold;
+		mask-buzzer = &mask_buzzer;
+	};
+
+	mask_leds {
+		compatible = "gpio-leds";
+		mask_led_hot: led_hot {
+			gpios = <&gpio1 11 GPIO_ACTIVE_HIGH>;
+		};
+		mask_led_cold: led_cold {
+			gpios = <&gpio1 12 GPIO_ACTIVE_HIGH>;
+		};
+	};
+
+	mask_pwm {
+		compatible = "pwm-leds";
+		mask_buzzer: buzzer {
+			/* 2.7 kHz: where small piezo discs are loudest. */
+			pwms = <&pwm20 0 PWM_HZ(2700) PWM_POLARITY_NORMAL>;
+		};
+	};
+};
+
+&pinctrl {
+	pwm20_mask_default: pwm20_mask_default {
+		group1 {
+			psels = <NRF_PSEL(PWM_OUT0, 1, 10)>;
+		};
+	};
+	pwm20_mask_sleep: pwm20_mask_sleep {
+		group1 {
+			psels = <NRF_PSEL(PWM_OUT0, 1, 10)>;
+			low-power-enable;
+		};
+	};
+};
+
+&pwm20 {
+	status = "okay";
+	pinctrl-0 = <&pwm20_mask_default>;
+	pinctrl-1 = <&pwm20_mask_sleep>;
+	pinctrl-names = "default", "sleep";
+};
+
+&gpio1 {
+	status = "okay";
+};
