@@ -1530,16 +1530,16 @@ const cpt=document.getElementById('cspeers');const cps=Object.entries(d.cs.peers
 cpt.innerHTML=cps.length?'<tr><th>리플렉터</th><th>ifft</th><th>ps</th><th>rtt</th><th>측정</th></tr>':'';
 for(const[id,p]of cps.sort())
 cpt.innerHTML+=`<tr><td>${esc(id)}${id===d.cs.peer&&d.cs.connected?' <small>(측정 중)</small>':''}</td><td><b>${p.ifft?.toFixed(2)} m</b></td><td>${p.phase_slope?.toFixed(2)}</td><td>${p.rtt?.toFixed(2)}</td><td>${age(p.ts)}</td></tr>`;
-const mx=Object.values(d.cs_matrix||{});const mt=document.getElementById('csmatrix');
-const ids=[...new Set(mx.flatMap(m=>[m.a,m.b]))].sort();
-mt.innerHTML=ids.length?'<tr><th></th>'+ids.map(i=>`<th>${esc(i)}</th>`).join('')+'</tr>':'';
-for(const r of ids){let row=`<tr><th>${esc(r)}</th>`;
-for(const c of ids){if(r===c){row+='<td style="color:var(--dim)">·</td>';continue}
-const m=mx.find(m=>(m.a===r&&m.b===c)||(m.a===c&&m.b===r));
+const csMx=Object.values(d.cs_matrix||{});const csMt=document.getElementById('csmatrix');
+const csIds=[...new Set(csMx.flatMap(m=>[m.a,m.b]))].sort();
+csMt.innerHTML=csIds.length?'<tr><th></th>'+csIds.map(i=>`<th>${esc(i)}</th>`).join('')+'</tr>':'';
+for(const r of csIds){let row=`<tr><th>${esc(r)}</th>`;
+for(const c of csIds){if(r===c){row+='<td style="color:var(--dim)">·</td>';continue}
+const m=csMx.find(m=>(m.a===r&&m.b===c)||(m.a===c&&m.b===r));
 if(!m||m.ifft==null){row+='<td style="color:var(--dim)">—</td>';continue}
 const old=(Date.now()/1e3-m.ts)>180;
 row+=`<td title="${esc(m.by)} 측정 · ${age(m.ts)} · n=${m.n}" style="${old?'color:var(--dim)':''}">${m.ifft.toFixed(2)}</td>`}
-mt.innerHTML+=row+'</tr>'}
+csMt.innerHTML+=row+'</tr>'}
 const lt=document.getElementById('lora');lt.innerHTML='<tr><th>ID</th><th>RSSI</th><th>마지막 수신</th></tr>';
 for(const[id,n]of Object.entries(d.lora_neighbours))
 lt.innerHTML+=`<tr><td>${id}</td><td>${n.rssi??'—'} dBm</td><td>${age(n.last_seen)}</td></tr>`;
