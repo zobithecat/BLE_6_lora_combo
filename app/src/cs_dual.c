@@ -1,0 +1,163 @@
+/*
+ * Dual Channel Sounding role: one node, both halves, taking turns.
+ *
+ * Every pair of nodes needs one initiator and one reflector. With the role
+ * fixed at build time only the anchor could measure anything, so a fleet
+ * could learn "how far is each mask from the anchor" but never "how far are
+ * the masks from each other" — and the second is the one that gives a
+ * relative map without surveyed anchors.
+ *
+ * cs_initiator.c and cs_reflector.c are compiled in unchanged in substance;
+ * each keeps its own worker thread and its own connection callbacks (guarded
+ * by link role, since both now see every connection). This file owns the
+ * public cs_ranging_* API and hands out turns:
+ *
+ *   REFLECT   advertise "CSR-<id>" for a random window; serve at most one visit
+ *   INITIATE  scan a few seconds; measure at most one peer
+ *
+ * The windows are random so two dual nodes that booted together drift apart
+ * instead of both scanning into each other's silence forever. One link at a
+ * time (BT_MAX_CONN=1), so a turn is also a mutual exclusion between the
+ * advertiser and the scanner.
+ */
+
+#include "cs_dual.h"
+#include "cs_ranging.h"
+
+#include <stdio.h>
+
+#include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
+#include <zephyr/random/random.h>
+
+LOG_MODULE_REGISTER(cs_dual, CONFIG_APP_LOG_LEVEL);
+
+static K_SEM_DEFINE(turn_sem_initiate, 0, 1);
+static K_SEM_DEFINE(turn_sem_reflect, 0, 1);
+static K_SEM_DEFINE(turn_done_sem, 0, 1);
+
+static atomic_t turn_now = ATOMIC_INIT(-1);
+
+bool cs_dual_my_turn(enum cs_dual_role role)
+{
+	return atomic_get(&turn_now) == (atomic_val_t)role;
+}
+
+void cs_dual_wait_turn(enum cs_dual_role role)
+{
+	k_sem_take(role == CS_DUAL_INITIATE ? &turn_sem_initiate : &turn_sem_reflect,
+		   K_FOREVER);
+}
+
+void cs_dual_turn_done(enum cs_dual_role role)
+{
+	ARG_UNUSED(role);
+	atomic_set(&turn_now, -1);
+	k_sem_give(&turn_done_sem);
+}
+
+uint32_t cs_dual_reflect_window_ms(void)
+{
+	/* Longer than an initiate turn's scan, so a scanning neighbour always
+	 * finds us mid-window; random so neighbours do not stay in lockstep.
+	 */
+	return CS_DUAL_REFLECT_MIN_MS +
+	       sys_rand32_get() % (CS_DUAL_REFLECT_MAX_MS - CS_DUAL_REFLECT_MIN_MS);
+}
+
+static void scheduler_thread(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	enum cs_dual_role role = CS_DUAL_REFLECT;
+
+	while (true) {
+		atomic_set(&turn_now, role);
+		LOG_INF("turn: %s", role == CS_DUAL_INITIATE ? "initiate" : "reflect");
+		k_sem_give(role == CS_DUAL_INITIATE ? &turn_sem_initiate : &turn_sem_reflect);
+
+		/* Bounded, so a worker that wedges cannot stop the rotation;
+		 * the longest honest turn is a reflect window plus one visit.
+		 */
+		if (k_sem_take(&turn_done_sem, K_SECONDS(90)) != 0) {
+			LOG_WRN("turn %d did not finish in 90 s — moving on", role);
+			atomic_set(&turn_now, -1);
+		}
+
+		role = (role == CS_DUAL_INITIATE) ? CS_DUAL_REFLECT : CS_DUAL_INITIATE;
+		k_sleep(K_MSEC(500)); /* let the controller finish tearing down */
+	}
+}
+
+K_THREAD_STACK_DEFINE(dual_stack, 1536);
+static struct k_thread dual_thread;
+
+/* ── Public API: the initiator half has all the numbers ─────────────────── */
+
+int cs_ranging_start(void)
+{
+	int err = bt_enable(NULL);
+
+	if (err) {
+		LOG_ERR("Bluetooth init failed (err %d)", err);
+		return err;
+	}
+
+	err = csi_start();
+	if (err == 0) {
+		err = csr_start();
+	}
+	if (err) {
+		return err;
+	}
+
+	k_thread_create(&dual_thread, dual_stack, K_THREAD_STACK_SIZEOF(dual_stack),
+			scheduler_thread, NULL, NULL, NULL, 6, 0, K_NO_WAIT);
+	k_thread_name_set(&dual_thread, "cs_dual");
+	return 0;
+}
+
+bool cs_ranging_connected(void)
+{
+	return csi_connected() || csr_connected();
+}
+
+bool cs_ranging_distance(struct cs_distance *out)
+{
+	return csi_distance(out);
+}
+
+bool cs_ranging_best_distance(float *out_m)
+{
+	return csi_best_distance(out_m);
+}
+
+bool cs_ranging_take_result(struct cs_sweep_result *out)
+{
+	return csi_take_result(out);
+}
+
+bool cs_ranging_last_result(struct cs_sweep_result *out)
+{
+	return csi_last_result(out);
+}
+
+void cs_ranging_set_sweep(unsigned int connected_s, unsigned int gap_s)
+{
+	csi_set_sweep(connected_s, gap_s);
+}
+
+void cs_ranging_status(char *out, size_t out_sz)
+{
+	char half[72];
+
+	if (cs_dual_my_turn(CS_DUAL_INITIATE)) {
+		csi_status(half, sizeof(half));
+	} else {
+		csr_status(half, sizeof(half));
+	}
+	snprintf(out, out_sz, "dual/%s", half);
+}

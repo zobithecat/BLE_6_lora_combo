@@ -11,7 +11,17 @@
  */
 
 #include "cs_ranging.h"
+#include "cs_dual.h"
 #include "node_cfg.h"
+
+/* On a dual-role build cs_dual.c owns the cs_ranging_* names and this file is
+ * one of its two halves: same code, its public functions renamed csr_*.
+ */
+#if defined(CONFIG_APP_CS_ROLE_DUAL)
+#define cs_ranging_start     csr_start
+#define cs_ranging_connected csr_connected
+#define cs_ranging_status    csr_status
+#endif
 
 #include <errno.h>
 #include <stdio.h>
@@ -37,6 +47,19 @@ static K_SEM_DEFINE(sem_config, 0, 1);
 
 static struct bt_conn *connection;
 static atomic_t peer_connected;
+
+/* See cs_initiator.c: on a dual node both halves hear about every link. */
+static bool conn_is_mine(struct bt_conn *conn)
+{
+#if defined(CONFIG_APP_CS_ROLE_DUAL)
+	struct bt_conn_info info;
+
+	return bt_conn_get_info(conn, &info) == 0 && info.role == BT_CONN_ROLE_PERIPHERAL;
+#else
+	ARG_UNUSED(conn);
+	return true;
+#endif
+}
 
 /* The advertised name carries this node's id — "CSR-P12" — because with more
  * than one reflector in range it is the only thing that tells the anchor WHO
@@ -69,6 +92,10 @@ static struct bt_data ad[] = {
 
 static void connected_cb(struct bt_conn *conn, uint8_t err)
 {
+	if (!conn_is_mine(conn)) {
+		return;
+	}
+
 	char addr[BT_ADDR_LE_STR_LEN];
 
 	(void)bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
@@ -89,6 +116,10 @@ static void connected_cb(struct bt_conn *conn, uint8_t err)
 
 static void disconnected_cb(struct bt_conn *conn, uint8_t reason)
 {
+	if (!conn_is_mine(conn)) {
+		return;
+	}
+
 	ARG_UNUSED(conn);
 
 	LOG_INF("disconnected (reason 0x%02X)", reason);
@@ -110,6 +141,10 @@ static void disconnected_cb(struct bt_conn *conn, uint8_t reason)
 static void remote_capabilities_cb(struct bt_conn *conn, uint8_t status,
 				   struct bt_conn_le_cs_capabilities *params)
 {
+	if (!conn_is_mine(conn)) {
+		return;
+	}
+
 	ARG_UNUSED(conn);
 	ARG_UNUSED(params);
 
@@ -123,6 +158,10 @@ static void remote_capabilities_cb(struct bt_conn *conn, uint8_t status,
 static void config_create_cb(struct bt_conn *conn, uint8_t status,
 			     struct bt_conn_le_cs_config *config)
 {
+	if (!conn_is_mine(conn)) {
+		return;
+	}
+
 	ARG_UNUSED(conn);
 
 	if (status != BT_HCI_ERR_SUCCESS) {
@@ -139,6 +178,10 @@ static void config_create_cb(struct bt_conn *conn, uint8_t status,
 
 static void security_enable_cb(struct bt_conn *conn, uint8_t status)
 {
+	if (!conn_is_mine(conn)) {
+		return;
+	}
+
 	ARG_UNUSED(conn);
 
 	if (status == BT_HCI_ERR_SUCCESS) {
@@ -151,6 +194,10 @@ static void security_enable_cb(struct bt_conn *conn, uint8_t status)
 static void procedure_enable_cb(struct bt_conn *conn, uint8_t status,
 				struct bt_conn_le_cs_procedure_enable_complete *params)
 {
+	if (!conn_is_mine(conn)) {
+		return;
+	}
+
 	ARG_UNUSED(conn);
 
 	if (status != BT_HCI_ERR_SUCCESS) {
@@ -257,10 +304,25 @@ static void cs_reflector_thread(void *p1, void *p2, void *p3)
 	ARG_UNUSED(p3);
 
 	while (true) {
+		cs_dual_wait_turn(CS_DUAL_REFLECT);
+
 		if (advertising_start() != 0) {
 			k_sleep(K_SECONDS(5));
+			cs_dual_turn_done(CS_DUAL_REFLECT);
 			continue;
 		}
+
+#if defined(CONFIG_APP_CS_ROLE_DUAL)
+		/* One bounded window per turn. Nobody came: get off the air and let
+		 * the initiator half go and find them instead.
+		 */
+		if (k_sem_take(&sem_connected, K_MSEC(cs_dual_reflect_window_ms())) != 0) {
+			advertising_drop();
+			cs_dual_turn_done(CS_DUAL_REFLECT);
+			continue;
+		}
+		k_sem_give(&sem_connected); /* consumed again by the wait below */
+#endif
 
 		/* Wait for a peer — but never forever. After a messy disconnect
 		 * (initiator reflashed/rebooted mid-link) the advertiser can die
@@ -351,6 +413,12 @@ wait_disconnect:
 #endif
 		advertising_drop();
 
+		if (IS_ENABLED(CONFIG_APP_CS_ROLE_DUAL)) {
+			/* The initiate turn that follows is the off-air stretch. */
+			cs_dual_turn_done(CS_DUAL_REFLECT);
+			continue;
+		}
+
 		if ((k_uptime_get() - served_from_ms) >= SERVED_MIN_MS) {
 			LOG_INF("served — off the air %d ms so the next reflector is heard",
 				SERVED_BACKOFF_MS);
@@ -359,19 +427,21 @@ wait_disconnect:
 	}
 }
 
-K_THREAD_STACK_DEFINE(cs_thread_stack, CS_THREAD_STACK_SIZE);
+K_THREAD_STACK_DEFINE(reflector_thread_stack, CS_THREAD_STACK_SIZE);
 static struct k_thread cs_thread;
 
 int cs_ranging_start(void)
 {
+#if !defined(CONFIG_APP_CS_ROLE_DUAL) /* cs_dual.c brings Bluetooth up once */
 	int err = bt_enable(NULL);
 
 	if (err) {
 		LOG_ERR("Bluetooth init failed (err %d)", err);
 		return err;
 	}
+#endif
 
-	k_thread_create(&cs_thread, cs_thread_stack, CS_THREAD_STACK_SIZE, cs_reflector_thread,
+	k_thread_create(&cs_thread, reflector_thread_stack, CS_THREAD_STACK_SIZE, cs_reflector_thread,
 			NULL, NULL, NULL, CS_THREAD_PRIORITY, 0, K_NO_WAIT);
 	k_thread_name_set(&cs_thread, "cs_reflector");
 
@@ -383,6 +453,7 @@ bool cs_ranging_connected(void)
 	return atomic_get(&peer_connected) == 1;
 }
 
+#if !defined(CONFIG_APP_CS_ROLE_DUAL)
 bool cs_ranging_distance(struct cs_distance *out)
 {
 	ARG_UNUSED(out);
@@ -407,6 +478,7 @@ bool cs_ranging_best_distance(float *out_m)
 	ARG_UNUSED(out_m);
 	return false;
 }
+#endif /* !CONFIG_APP_CS_ROLE_DUAL */
 
 void cs_ranging_status(char *out, size_t out_sz)
 {
@@ -414,9 +486,11 @@ void cs_ranging_status(char *out, size_t out_sz)
 		 cs_ranging_connected() ? "connected" : "advertising");
 }
 
+#if !defined(CONFIG_APP_CS_ROLE_DUAL)
 void cs_ranging_set_sweep(unsigned int connected_s, unsigned int gap_s)
 {
 	/* The initiator drives the sweep; a reflector just follows. */
 	ARG_UNUSED(connected_s);
 	ARG_UNUSED(gap_s);
 }
+#endif /* !CONFIG_APP_CS_ROLE_DUAL */

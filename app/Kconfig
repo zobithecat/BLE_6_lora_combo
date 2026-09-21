@@ -60,6 +60,15 @@ config APP_CS_ROLE_INITIATOR
 config APP_CS_ROLE_REFLECTOR
 	bool "Reflector — advertises the Ranging Service and answers"
 
+config APP_CS_ROLE_DUAL
+	bool "Dual — takes turns advertising as a reflector and measuring as an initiator"
+	help
+	  Every pair of nodes needs one initiator and one reflector, so a fleet
+	  that wants all pairwise distances cannot fix the role at build time.
+	  A dual node alternates: advertise "CSR-<id>" and serve one visit, then
+	  scan and measure one peer. One link at a time (BT_MAX_CONN=1). Costs
+	  the *_ONLY controller savings.
+
 config APP_CS_ROLE_NONE
 	bool "Disabled — LoRa only, no Bluetooth"
 
@@ -76,7 +85,7 @@ config APP_CS_PEER_NAME
 choice APP_CS_STEP_MODE
 	prompt "Channel Sounding step modes"
 	default APP_CS_STEP_MODE_2_SUB_MODE_1
-	depends on APP_CS_ROLE_INITIATOR
+	depends on APP_CS_ROLE_INITIATOR || APP_CS_ROLE_DUAL
 	help
 	  Which measurement the sounding steps carry. Mode 1 steps yield
 	  round-trip time, mode 2 steps yield phase-based ranging. The default
@@ -104,7 +113,7 @@ endchoice
 config APP_CS_BRIDGE_TO_LORA
 	bool "Announce Channel Sounding distances over LoRa"
 	default y
-	depends on APP_CS_ROLE_INITIATOR
+	depends on APP_CS_ROLE_INITIATOR || APP_CS_ROLE_DUAL
 	help
 	  Attach the latest CS distance estimate to this node's LoRa beacons, so
 	  the wider mesh learns how far apart two locally-paired nodes are. This

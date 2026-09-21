@@ -17,7 +17,22 @@
  */
 
 #include "cs_ranging.h"
+#include "cs_dual.h"
 #include "node_cfg.h"
+
+/* On a dual-role build cs_dual.c owns the cs_ranging_* names and this file is
+ * one of its two halves: same code, its public functions renamed csi_*.
+ */
+#if defined(CONFIG_APP_CS_ROLE_DUAL)
+#define cs_ranging_start         csi_start
+#define cs_ranging_connected     csi_connected
+#define cs_ranging_distance      csi_distance
+#define cs_ranging_best_distance csi_best_distance
+#define cs_ranging_take_result   csi_take_result
+#define cs_ranging_last_result   csi_last_result
+#define cs_ranging_set_sweep     csi_set_sweep
+#define cs_ranging_status        csi_status
+#endif
 
 #include <errno.h>
 #include <math.h>
@@ -84,6 +99,21 @@ static K_MUTEX_DEFINE(distance_estimate_buffer_mutex);
 
 static struct bt_conn *connection;
 static atomic_t peer_connected;
+
+/* Both halves of a dual node register connection callbacks, and the stack
+ * calls all of them for every link. This half owns the links it created.
+ */
+static bool conn_is_mine(struct bt_conn *conn)
+{
+#if defined(CONFIG_APP_CS_ROLE_DUAL)
+	struct bt_conn_info info;
+
+	return bt_conn_get_info(conn, &info) == 0 && info.role == BT_CONN_ROLE_CENTRAL;
+#else
+	ARG_UNUSED(conn);
+	return true;
+#endif
+}
 
 /* Who the current link is to. Reflectors advertise "CSR-<node id>"; the scan
  * match that precedes every connect carries that name, so the id is known
@@ -439,6 +469,10 @@ static void ranging_data_cb(struct bt_conn *conn, uint16_t ranging_counter, int 
 
 static void subevent_result_cb(struct bt_conn *conn, struct bt_conn_le_cs_subevent_result *result)
 {
+	if (!conn_is_mine(conn)) {
+		return;
+	}
+
 	ARG_UNUSED(conn);
 
 	if (dropped_ranging_counter == result->header.procedure_counter) {
@@ -570,6 +604,10 @@ static struct bt_gatt_dm_cb discovery_cb = {
 
 static void security_changed(struct bt_conn *conn, bt_security_t level, enum bt_security_err err)
 {
+	if (!conn_is_mine(conn)) {
+		return;
+	}
+
 	char addr[BT_ADDR_LE_STR_LEN];
 
 	bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
@@ -585,6 +623,10 @@ static void security_changed(struct bt_conn *conn, bt_security_t level, enum bt_
 
 static bool le_param_req(struct bt_conn *conn, struct bt_le_conn_param *param)
 {
+	if (!conn_is_mine(conn)) {
+		return true; /* the other half's link: not ours to veto */
+	}
+
 	/* CS timing is built around the interval we asked for; ignore the peer's
 	 * preferences rather than letting it renegotiate underneath us.
 	 */
@@ -595,6 +637,10 @@ static bool le_param_req(struct bt_conn *conn, struct bt_le_conn_param *param)
 
 static void connected_cb(struct bt_conn *conn, uint8_t err)
 {
+	if (!conn_is_mine(conn)) {
+		return;
+	}
+
 	char addr[BT_ADDR_LE_STR_LEN];
 
 	(void)bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
@@ -611,6 +657,15 @@ static void connected_cb(struct bt_conn *conn, uint8_t err)
 		return;
 	}
 
+	if (!cs_dual_my_turn(CS_DUAL_INITIATE)) {
+		/* The create raced the end of our scan window. The node has one
+		 * link and it is the reflector half's turn now — let go at once.
+		 */
+		LOG_WRN("connected outside the initiate turn — dropping");
+		bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+		return;
+	}
+
 	connection = bt_conn_ref(conn);
 	strcpy(current_peer_id, pending_peer_id);
 	/* Parsed by the edge daemon to attribute the distance lines that
@@ -623,6 +678,10 @@ static void connected_cb(struct bt_conn *conn, uint8_t err)
 
 static void disconnected_cb(struct bt_conn *conn, uint8_t reason)
 {
+	if (!conn_is_mine(conn)) {
+		return;
+	}
+
 	ARG_UNUSED(conn);
 
 	LOG_INF("disconnected (reason 0x%02X)", reason);
@@ -650,6 +709,10 @@ static void disconnected_cb(struct bt_conn *conn, uint8_t reason)
 static void remote_capabilities_cb(struct bt_conn *conn, uint8_t status,
 				   struct bt_conn_le_cs_capabilities *params)
 {
+	if (!conn_is_mine(conn)) {
+		return;
+	}
+
 	ARG_UNUSED(conn);
 	ARG_UNUSED(params);
 
@@ -664,6 +727,10 @@ static void remote_capabilities_cb(struct bt_conn *conn, uint8_t status,
 static void config_create_cb(struct bt_conn *conn, uint8_t status,
 			     struct bt_conn_le_cs_config *config)
 {
+	if (!conn_is_mine(conn)) {
+		return;
+	}
+
 	ARG_UNUSED(conn);
 
 	if (status != BT_HCI_ERR_SUCCESS) {
@@ -684,6 +751,10 @@ static void config_create_cb(struct bt_conn *conn, uint8_t status,
 
 static void security_enable_cb(struct bt_conn *conn, uint8_t status)
 {
+	if (!conn_is_mine(conn)) {
+		return;
+	}
+
 	ARG_UNUSED(conn);
 
 	if (status == BT_HCI_ERR_SUCCESS) {
@@ -697,6 +768,10 @@ static void security_enable_cb(struct bt_conn *conn, uint8_t status)
 static void procedure_enable_cb(struct bt_conn *conn, uint8_t status,
 				struct bt_conn_le_cs_procedure_enable_complete *params)
 {
+	if (!conn_is_mine(conn)) {
+		return;
+	}
+
 	ARG_UNUSED(conn);
 
 	if (status != BT_HCI_ERR_SUCCESS) {
@@ -905,7 +980,19 @@ static int session_run(void)
 	 * reset, so trust them.
 	 */
 	if (!still_connected()) {
+#if defined(CONFIG_APP_CS_ROLE_DUAL)
+		/* A dual node cannot scan forever: nobody can reach us while we
+		 * do, and the neighbours are taking turns too.
+		 */
+		if (k_sem_take(&sem_connected, K_SECONDS(CS_DUAL_SCAN_S)) != 0) {
+			return -ETIMEDOUT;
+		}
+		if (!still_connected()) {
+			return -ENOTCONN;
+		}
+#else
 		AWAIT(&sem_connected);
+#endif
 	}
 
 	err = bt_conn_set_security(connection, BT_SECURITY_L2);
@@ -1117,6 +1204,13 @@ static int session_run(void)
 		bt_conn_disconnect(connection, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
 		k_sem_take(&sem_disconnected, K_SECONDS(5));
 
+		if (IS_ENABLED(CONFIG_APP_CS_ROLE_DUAL)) {
+			/* The reflect turn that follows is this node's mesh-friendly
+			 * stretch; the thread loop hands the scanner back.
+			 */
+			return 0;
+		}
+
 		/* Hand the scanner to mesh for the whole gap. Two traps here,
 		 * both hit on hardware: (a) the scan module's filters hook the
 		 * shared scan callbacks, so the reflector can match inside
@@ -1163,6 +1257,9 @@ static void cs_initiator_thread(void *p1, void *p2, void *p3)
 	}
 
 	while (true) {
+		cs_dual_wait_turn(CS_DUAL_INITIATE);
+		bt_scan_update_connect_if_match(true);
+
 		session_state_reset();
 
 		int err = bt_scan_start(BT_SCAN_TYPE_SCAN_PASSIVE);
@@ -1176,7 +1273,7 @@ static void cs_initiator_thread(void *p1, void *p2, void *p3)
 		LOG_INF("scanning for \"" CS_ADV_NAME_PREFIX "*\" reflectors");
 
 		err = session_run();
-		if (err && err != -ENOTCONN) {
+		if (err && err != -ENOTCONN && err != -ETIMEDOUT) {
 			LOG_WRN("ranging session ended (err %d)", err);
 			if (still_connected()) {
 				bt_conn_disconnect(connection,
@@ -1184,6 +1281,26 @@ static void cs_initiator_thread(void *p1, void *p2, void *p3)
 				k_sem_take(&sem_disconnected, K_SECONDS(5));
 			}
 		}
+
+#if defined(CONFIG_APP_CS_ROLE_DUAL)
+		/* End of the initiate turn: stop matching, stop scanning, and make
+		 * sure the one link is free before the advertiser comes up.
+		 */
+		bt_scan_update_connect_if_match(false);
+		(void)bt_scan_stop();
+		if (still_connected()) {
+			bt_conn_disconnect(connection, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+			k_sem_take(&sem_disconnected, K_SECONDS(5));
+		}
+#if defined(CONFIG_BT_MESH)
+		{
+			int bt_mesh_scan_enable(void);
+
+			(void)bt_mesh_scan_enable();
+		}
+#endif
+		cs_dual_turn_done(CS_DUAL_INITIATE);
+#endif
 
 		/* Let the controller finish tearing the link down before the next
 		 * scan; without this the restart usually returns -EALREADY.
@@ -1199,12 +1316,14 @@ static struct k_thread cs_thread;
 
 int cs_ranging_start(void)
 {
+#if !defined(CONFIG_APP_CS_ROLE_DUAL) /* cs_dual.c brings Bluetooth up once */
 	int err = bt_enable(NULL);
 
 	if (err) {
 		LOG_ERR("Bluetooth init failed (err %d)", err);
 		return err;
 	}
+#endif
 
 	k_thread_create(&cs_thread, cs_thread_stack, CS_THREAD_STACK_SIZE, cs_initiator_thread,
 			NULL, NULL, NULL, CS_THREAD_PRIORITY, 0, K_NO_WAIT);
