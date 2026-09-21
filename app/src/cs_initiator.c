@@ -1101,6 +1101,19 @@ static int session_run(void)
 		}
 
 		LOG_INF("sweep: releasing CS link for a %u s mesh window", gap_s);
+
+		/* No connecting inside the mesh window. The scan module's
+		 * filters ride on the shared scan callbacks, so a reflector
+		 * matched inside MESH's scan used to be auto-connected mid-gap.
+		 * With one reflector that was rare and tolerated (it is silent
+		 * for ~3 s after a visit). With several, somebody else is always
+		 * advertising: measured 2026-09-21, the next link came up 0-1 s
+		 * after every release, the anchor sat in a connection for the
+		 * whole "window", and heard no mesh heartbeat at all — three
+		 * reflectors on CS and LoRa, none on mesh.
+		 */
+		bt_scan_update_connect_if_match(false);
+
 		bt_conn_disconnect(connection, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
 		k_sem_take(&sem_disconnected, K_SECONDS(5));
 
@@ -1128,6 +1141,7 @@ static int session_run(void)
 		}
 		k_sleep(K_SECONDS(gap_s));
 		(void)bt_le_scan_stop();
+		bt_scan_update_connect_if_match(true);
 	}
 	return 0;
 #else
