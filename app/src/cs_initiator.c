@@ -840,6 +840,15 @@ static void scan_filter_match(struct bt_scan_device_info *device_info,
 	ARG_UNUSED(filter_match);
 	char addr[BT_ADDR_LE_STR_LEN];
 
+	/* The filters ride on the shared scan callbacks, so mesh's own scanning
+	 * feeds them too. Outside the initiate turn a match is not ours to act
+	 * on (first dual run, 2026-09-21: dozens of these per reflect window,
+	 * and at boot a connect attempt from inside the reflect turn).
+	 */
+	if (!cs_dual_my_turn(CS_DUAL_INITIATE)) {
+		return;
+	}
+
 	/* Pull the node id out of the advertised name. The scan module hands
 	 * us its own view of the payload, so parse a saved/restored copy and
 	 * leave the buffer exactly as found.
@@ -859,6 +868,11 @@ static void scan_filter_match(struct bt_scan_device_info *device_info,
 static void scan_connecting_error(struct bt_scan_device_info *device_info)
 {
 	ARG_UNUSED(device_info);
+
+	if (!cs_dual_my_turn(CS_DUAL_INITIATE)) {
+		return; /* not our turn: do not restart a scan nobody asked for */
+	}
+
 	LOG_WRN("connect failed, restarting scan");
 
 	int err = bt_scan_start(BT_SCAN_TYPE_SCAN_PASSIVE);
@@ -878,7 +892,10 @@ static int scan_setup(void)
 	struct bt_scan_init_param scan_params = {
 		.scan_param = NULL,
 		.conn_param = conn_param,
-		.connect_if_match = 1,
+		/* A dual node starts in its reflect turn; the worker loop enables
+		 * matching when its initiate turn comes.
+		 */
+		.connect_if_match = IS_ENABLED(CONFIG_APP_CS_ROLE_DUAL) ? 0 : 1,
 	};
 
 	bt_scan_init(&scan_params);
