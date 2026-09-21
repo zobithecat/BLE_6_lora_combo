@@ -166,6 +166,10 @@ class State:
         self.cs_connected = False
         self.cs_peer = None            # reflector of the current sweep visit
         self.cs_peers = {}             # "P12" -> {"ifft","phase_slope","rtt","ts","n"}
+        # Pairwise distances, the point of dual-role nodes: "P12|P13" ->
+        # {"a","b","ifft","ps","rtt","ts","by","n"}. Keyed on the sorted pair
+        # because distance is symmetric and both ends may report it.
+        self.cs_matrix = {}
         self.last_distance = None      # {"ifft":..,"ts":..}
         self.lora_neighbours = {}      # id -> {"rssi":..,"last_seen":..}
         self.mesh_peers = {}           # "0x0011" -> {"id":..,"rssi":..,"last_seen":..}
@@ -241,6 +245,14 @@ class State:
                 self.relay_transit.append(row["ts"])
         self.frames.append(row)
 
+    def note_pair(self, by, peer, ifft, ps, rtt, now):
+        """One measured pair. `by` measured `peer`; metres or None."""
+        if not by or not peer or by == peer or peer in ("?", "P00"):
+            return
+        a, b = sorted((by, peer))
+        m = self.cs_matrix.setdefault(a + "|" + b, {"a": a, "b": b, "n": 0})
+        m.update(ifft=ifft, ps=ps, rtt=rtt, ts=now, by=by, n=m["n"] + 1)
+
     def apply(self, ev):
         now = time.time()
         with self._lock:
@@ -258,6 +270,8 @@ class State:
                     p = self.cs_peers.setdefault(self.cs_peer, {"n": 0})
                     p.update(ifft=ev["ifft"], phase_slope=ev["phase_slope"],
                              rtt=ev["rtt"], ts=now, n=p["n"] + 1)
+                    self.note_pair(self.anchor_id, self.cs_peer, ev["ifft"],
+                                   ev["phase_slope"], ev["rtt"], now)
             elif t == "cs_peer":
                 self.cs_peer = ev["peer"]
             elif t == "ble_connected" and ev.get("err") == 0:
@@ -374,6 +388,13 @@ class State:
                                      "ifft_cm": ev["ifft_cm"],
                                      "ps_cm": ev["ps_cm"],
                                      "rtt_cm": ev["rtt_cm"], "ts": now}
+                # The node id is the address in hex behind a role letter
+                # ("P12" <-> 0x0012, mesh_stub.c own_addr). 0xFFFF = no value.
+                cm = lambda v: None if v in (None, -1, 0xFFFF) else v / 100.0
+                if ev["peer"]:
+                    self.note_pair("P%02X" % ev["addr"], "P%02X" % ev["peer"],
+                                   cm(ev["ifft_cm"]), cm(ev["ps_cm"]),
+                                   cm(ev["rtt_cm"]), now)
 
     def snapshot(self):
         with self._lock:
@@ -395,6 +416,7 @@ class State:
                                if self.relay_transit else None},
                 "mesh_peers": self.mesh_peers,
                 "mesh_cs": self.mesh_cs,
+                "cs_matrix": self.cs_matrix,
                 "gopher": self.gopher,
                 "books": self.books,
                 "alerts": self.alerts,
@@ -1256,7 +1278,9 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
  <div class=card><h2>Channel Sounding 거리</h2>
   <div class=big id=ifft>—<small> m</small></div>
   <div class=sub id=csdetail></div><canvas id=spark width=600 height=96></canvas>
-  <table id=cspeers style="margin-top:8px"></table></div>
+  <table id=cspeers style="margin-top:8px"></table>
+  <div class=sub style="margin-top:10px">노드 간 거리 (ifft, m) — 듀얼롤 노드가 서로 잰 값 포함</div>
+  <table id=csmatrix style="margin-top:4px"></table></div>
  <div class=card><h2>LoRa 이웃</h2><table id=lora><tr><th>ID</th><th>RSSI</th><th>마지막 수신</th></tr></table>
   <div class=sub style="margin-top:6px">릴레이(RAA/RBB)는 설계상 이 표에 나타나지 않습니다 — 자기 id로 송신하지 않음 (PROTOCOL.md §1).</div>
   <div class=sub id=relaytransit style="margin-top:2px"></div>
@@ -1506,6 +1530,16 @@ const cpt=document.getElementById('cspeers');const cps=Object.entries(d.cs.peers
 cpt.innerHTML=cps.length?'<tr><th>리플렉터</th><th>ifft</th><th>ps</th><th>rtt</th><th>측정</th></tr>':'';
 for(const[id,p]of cps.sort())
 cpt.innerHTML+=`<tr><td>${esc(id)}${id===d.cs.peer&&d.cs.connected?' <small>(측정 중)</small>':''}</td><td><b>${p.ifft?.toFixed(2)} m</b></td><td>${p.phase_slope?.toFixed(2)}</td><td>${p.rtt?.toFixed(2)}</td><td>${age(p.ts)}</td></tr>`;
+const mx=Object.values(d.cs_matrix||{});const mt=document.getElementById('csmatrix');
+const ids=[...new Set(mx.flatMap(m=>[m.a,m.b]))].sort();
+mt.innerHTML=ids.length?'<tr><th></th>'+ids.map(i=>`<th>${esc(i)}</th>`).join('')+'</tr>':'';
+for(const r of ids){let row=`<tr><th>${esc(r)}</th>`;
+for(const c of ids){if(r===c){row+='<td style="color:var(--dim)">·</td>';continue}
+const m=mx.find(m=>(m.a===r&&m.b===c)||(m.a===c&&m.b===r));
+if(!m||m.ifft==null){row+='<td style="color:var(--dim)">—</td>';continue}
+const old=(Date.now()/1e3-m.ts)>180;
+row+=`<td title="${esc(m.by)} 측정 · ${age(m.ts)} · n=${m.n}" style="${old?'color:var(--dim)':''}">${m.ifft.toFixed(2)}</td>`}
+mt.innerHTML+=row+'</tr>'}
 const lt=document.getElementById('lora');lt.innerHTML='<tr><th>ID</th><th>RSSI</th><th>마지막 수신</th></tr>';
 for(const[id,n]of Object.entries(d.lora_neighbours))
 lt.innerHTML+=`<tr><td>${id}</td><td>${n.rssi??'—'} dBm</td><td>${age(n.last_seen)}</td></tr>`;
