@@ -1544,7 +1544,7 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
    <a href="/track.csv" style="color:var(--accent)">CSV 내보내기</a>
    <span id=sp_note style="color:var(--dim)"></span></div>
   <div style="display:flex;gap:12px;flex-wrap:wrap">
-   <canvas id=spcv width=900 height=560 style="flex:3 1 520px;max-width:100%;background:#0a0e14;border-radius:8px"></canvas>
+   <canvas id=spcv width=900 height=560 style="flex:3 1 520px;max-width:100%;height:auto;aspect-ratio:900/560;margin-top:0;background:#0a0e14;border-radius:8px"></canvas>
    <div style="flex:1 1 260px;min-width:240px">
     <div id=spstate style="font-weight:600;margin-bottom:6px"></div>
     <table id=sppos></table>
