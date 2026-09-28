@@ -88,5 +88,35 @@ class CarTests(unittest.TestCase):
         self.assertEqual(edged.request_meta(BEACON, "P10"), (True, False, None))
 
 
+
+class BackfillTests(unittest.TestCase):
+    def test_rebuild_from_jsonl(self):
+        import json, os, tempfile
+        rows = [
+            {"type": "lora_message", "text": "!CAR\tP01\tP\t26.6\t44.9\t-\t4009\t100\t1",
+             "ttl": 3, "rssi": -52, "ts": "2026-09-28T17:18:32+0900"},
+            {"type": "lora_beacon", "id": "CAR01", "ts": "2026-09-28T17:18:40+0900"},
+            {"type": "lora_message", "text": "!CAR\tP01\tD\t26.7\t45.1\t-\t4017\t135\t2",
+             "ttl": 2, "rssi": -43, "ts": "2026-09-28T17:19:07+0900"},
+        ]
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as fh:
+            for r in rows:
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        s = edged.State("P10")
+        try:
+            self.assertEqual(edged.cars_backfill(s, fh.name), 2)
+        finally:
+            os.unlink(fh.name)
+        car = s.cars["P01"]
+        self.assertFalse(car["parked"])
+        self.assertEqual(car["beacons"], 2)
+        self.assertEqual(car["hops"], 1)
+        self.assertEqual([x["event"] for x in car["log"]], ["out"])
+        self.assertEqual(s.pending_events, [])   # replay emits nothing
+        import datetime
+        want = datetime.datetime.fromisoformat("2026-09-28T17:19:07+0900").timestamp()
+        self.assertEqual(car["ts"], want)        # the beacon's time, not now
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

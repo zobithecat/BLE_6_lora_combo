@@ -16,6 +16,7 @@ Serial rules (learned the hard way on real hardware, do not "simplify"):
 import argparse
 import base64
 import configparser
+import datetime
 import io
 import json
 import os
@@ -2166,6 +2167,34 @@ def cache_save(state, name, obj):
         print(f"cache: {name} save failed ({e})", flush=True)
 
 
+def cars_backfill(state, events_log, tail_bytes=4 * 1024 * 1024):
+    """Replay the logged !CAR beacons (tail of the JSONL log, oldest first)
+    into state.cars with their original timestamps. Derived events from the
+    replay are dropped — they were already written when they happened."""
+    try:
+        with open(events_log, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - tail_bytes))
+            raw = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return 0
+    n = 0
+    for line in raw.splitlines():
+        if '"!CAR' not in line:
+            continue
+        try:
+            ev = json.loads(line)
+            ts = datetime.datetime.fromisoformat(ev["ts"]).timestamp()
+        except (ValueError, KeyError, TypeError):
+            continue
+        if ev.get("type") == "lora_message" and ev.get("text", "").startswith("!CAR\t"):
+            state.note_car(ev, ts)
+            n += 1
+    state.pending_events = []
+    state.cars_dirty = bool(state.cars)
+    return n
+
+
 def cache_load(state, name):
     """-> (obj, age_hours) or (None, None)."""
     path = os.path.join(getattr(state, "state_dir", "/var/lib/edge-router"),
@@ -2858,6 +2887,15 @@ def main():
         state.cars = _cars["cars"]
         print(f"cars: restored {len(state.cars)} vehicle(s), {_age:.1f} h old",
               flush=True)
+    else:
+        # No cache yet: rebuild from the event log. An awake car sends HB
+        # and no !CAR for long stretches, so without this the card sat on
+        # "no vehicle heard" for as long as the car stayed awake after a
+        # restart, while its beacons from minutes earlier were on disk.
+        _n = cars_backfill(state, cfg["events_log"])
+        if _n:
+            print(f"cars: rebuilt {len(state.cars)} vehicle(s) from {_n} logged "
+                  f"!CAR beacon(s)", flush=True)
     # Router plane (v1.11): alert namespace from a stable host identity.
     state.ns_identity = cfg.get("alert_ns_identity") or socket.gethostname()
     state.ns_salt_path = os.path.join(var, "alert_ns_salt")
