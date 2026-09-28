@@ -1,0 +1,92 @@
+"""Vehicle plane (!CAR, PROTOCOL.md v1.23 §5) on the P10 edge daemon."""
+import unittest
+
+import edged
+
+BEACON = "!CAR\tP01\tPH\t61.2\t48\t-\t3905\t1234\t3"
+MSG = "I: message [-71 dBm / 9 dB / ttl 2]: "
+
+
+def feed(state, text, ttl=2, rssi=-71):
+    ev = edged.parse_line(f"I: message [{rssi} dBm / 9 dB / ttl {ttl}]: {text}")
+    assert ev is not None and ev["type"] == "lora_message", ev
+    state.apply(ev)
+    return ev
+
+
+class CarTests(unittest.TestCase):
+    def test_parse_fields(self):
+        c = edged.parse_car(BEACON)
+        self.assertEqual(c["id"], "P01")
+        self.assertTrue(c["parked"])
+        self.assertTrue(c["hot"])
+        self.assertFalse(c["low"])
+        self.assertEqual(c["temp"], 61.2)
+        self.assertEqual(c["hum"], 48.0)
+        self.assertIsNone(c["hpa"])          # '-' is not measured, never 0
+        self.assertEqual(c["vbat_mv"], 3905)
+        self.assertEqual(c["pct"], 64)        # 3870..3910 -> 60..65
+        self.assertEqual(c["up_s"], 1234)
+        self.assertEqual(c["nbr"], 3)
+
+    def test_lipo_table_edges(self):
+        self.assertEqual(edged.lipo_pct(4300), 100)
+        self.assertEqual(edged.lipo_pct(4200), 100)
+        self.assertEqual(edged.lipo_pct(3270), 0)
+        self.assertEqual(edged.lipo_pct(3000), 0)
+
+    def test_unknown_flag_and_trailing_field(self):
+        c = edged.parse_car("!CAR\tP01\tDXL\t25\t40\t-\t-\t10\t0\tFUTURE\tMORE")
+        self.assertFalse(c["parked"])
+        self.assertTrue(c["low"])
+        self.assertFalse(c["hot"])
+        self.assertIsNone(c["vbat_mv"])
+        self.assertIsNone(c["pct"])
+
+    def test_short_line_rejected(self):
+        self.assertIsNone(edged.parse_car("!CAR\tP01\tP\t25"))
+
+    def test_state_hops_chat_and_neighbour(self):
+        s = edged.State("P10")
+        feed(s, BEACON, ttl=2)
+        snap = s.snapshot()
+        car = snap["cars"]["P01"]
+        self.assertEqual(car["hops"], 1)       # fixed ttl 3 origin, arrived 2
+        self.assertEqual(car["beacons"], 1)
+        self.assertEqual(snap["lora_messages"], [])   # never enters the chat
+        self.assertIn("P01", snap["lora_neighbours"])  # asleep still counts as heard
+        self.assertEqual(edged.hop_label(BEACON, 2), "1hop")
+
+    def test_first_sighting_is_not_an_event(self):
+        s = edged.State("P10")
+        feed(s, BEACON)
+        kinds = [e["type"] for e in s.pending_events]
+        self.assertNotIn("car_in", kinds)
+        self.assertNotIn("car_out", kinds)
+        self.assertIn("car_hot", kinds)       # H seen for the first time
+
+    def test_transitions_and_hot_once(self):
+        s = edged.State("P10")
+        feed(s, BEACON)
+        s.pending_events.clear()
+        feed(s, BEACON)                        # still parked, still hot
+        self.assertEqual([e["type"] for e in s.pending_events], ["car"])
+        s.pending_events.clear()
+        feed(s, "!CAR\tP01\tD\t30\t40\t-\t4150\t20\t2")
+        self.assertIn("car_out", [e["type"] for e in s.pending_events])
+        s.pending_events.clear()
+        feed(s, "!CAR\tP01\tP\t30\t40\t-\t4100\t25\t2")
+        self.assertIn("car_in", [e["type"] for e in s.pending_events])
+        log = s.snapshot()["cars"]["P01"]["log"]
+        self.assertEqual([x["event"] for x in log], ["out", "in"])
+
+    def test_car_is_not_a_stream_announce(self):
+        # §8a: a beacon-class frame must not reserve the channel or look
+        # like an inbound pull / someone else's reply.
+        self.assertEqual(edged.nav_seconds(BEACON, 3), 0.0)
+        self.assertIsNone(edged.overheard_key(BEACON))
+        self.assertEqual(edged.request_meta(BEACON, "P10"), (True, False, None))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
