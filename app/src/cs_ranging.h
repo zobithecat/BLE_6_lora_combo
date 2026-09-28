@@ -63,6 +63,15 @@ bool cs_ranging_target(char *out, size_t out_sz);
  */
 bool cs_ranging_on_target(void);
 
+/* Tag mode (room positioning). The node only measures: it tours the fixed
+ * anchors one short visit at a time, picking the anchor it measured longest
+ * ago, and after each round sends one "!CSA\t<me>\t<anchor>:<m>..." line over
+ * LoRa so the edge router can solve its position. Visits are ~3 s instead of
+ * 10 s; four anchors are refreshed every ~15 s. Evac mode takes precedence.
+ */
+void cs_ranging_set_tag(bool on);
+bool cs_ranging_tag(void);
+
 /* Brings up Bluetooth and starts the configured role. Returns 0, or -errno.
  * On a CONFIG_APP_CS_ROLE_NONE build this succeeds and does nothing.
  */

@@ -110,6 +110,8 @@ static void scheduler_thread(void *p1, void *p2, void *p3)
 
 			role = (!i_am_target && IS_ENABLED(CONFIG_APP_MASK_UI)) ? CS_DUAL_INITIATE
 										 : CS_DUAL_REFLECT;
+		} else if (csi_tag()) {
+			role = CS_DUAL_INITIATE; /* a tag only measures */
 		} else {
 			role = (role == CS_DUAL_INITIATE) ? CS_DUAL_REFLECT : CS_DUAL_INITIATE;
 		}
@@ -188,6 +190,16 @@ bool cs_ranging_target(char *out, size_t out_sz)
 bool cs_ranging_on_target(void)
 {
 	return csi_on_target();
+}
+
+void cs_ranging_set_tag(bool on)
+{
+	csi_set_tag(on);
+}
+
+bool cs_ranging_tag(void)
+{
+	return csi_tag();
 }
 
 void cs_ranging_status(char *out, size_t out_sz)

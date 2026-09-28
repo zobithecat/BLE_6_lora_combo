@@ -474,6 +474,15 @@ static int cmd_evac(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+static int cmd_tag(const struct shell *sh, size_t argc, char **argv)
+{
+	if (argc >= 2) {
+		cs_ranging_set_tag(strcmp(argv[1], "on") == 0 || strcmp(argv[1], "1") == 0);
+	}
+	shell_print(sh, "tag mode %s", cs_ranging_tag() ? "on" : "off");
+	return 0;
+}
+
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_pager,
 	SHELL_CMD_ARG(send, NULL, "Send a message over LoRa", cmd_send, 2, 32),
 	SHELL_COND_CMD_ARG(CONFIG_BASE64, sendb64, NULL,
@@ -497,6 +506,7 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_pager,
 		      cmd_hold, 2, 0),
 	SHELL_CMD(cs, NULL, "Channel Sounding status and distance", cmd_cs),
 	SHELL_CMD_ARG(evac, NULL, "Guide to one node: evac <id> | evac off", cmd_evac, 1, 1),
+	SHELL_CMD_ARG(tag, NULL, "Room positioning tag: tag on | tag off", cmd_tag, 1, 1),
 	SHELL_CMD(channel, NULL, "(Explains why there is no channel setting)", cmd_channel),
 	SHELL_CMD_ARG(radioreg, NULL, "Read a raw SX126x register (bring-up diag)", cmd_radioreg,
 		      1, 1),

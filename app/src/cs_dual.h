@@ -49,6 +49,8 @@ void csi_status(char *out, size_t out_sz);
 void csi_set_target(const char *id);
 bool csi_target(char *out, size_t out_sz);
 bool csi_on_target(void);
+void csi_set_tag(bool on);
+bool csi_tag(void);
 
 int csr_start(void);
 bool csr_connected(void);

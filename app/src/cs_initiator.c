@@ -35,7 +35,11 @@
 #define cs_ranging_set_target    csi_set_target
 #define cs_ranging_target        csi_target
 #define cs_ranging_on_target     csi_on_target
+#define cs_ranging_set_tag       csi_set_tag
+#define cs_ranging_tag           csi_tag
 #endif
+
+#include "lora_link.h"
 
 #include <errno.h>
 #include <math.h>
@@ -148,6 +152,135 @@ static char evac_target[NODE_ID_MAX_BYTES + 1];
  */
 #define EVAC_PROCEDURE_INTERVAL 10
 #define EVAC_SLICE_S            30
+
+/* ── Tag mode ── see cs_ranging.h */
+#define TAG_VISIT_S      3
+#define TAG_SEEN_FRESH_MS 30000
+#define TAG_MAX_ANCHORS  8
+
+struct tag_anchor {
+	char id[NODE_ID_MAX_BYTES + 1];
+	int64_t seen_ms;     /* last heard advertising */
+	int64_t measured_ms; /* last visit that produced a distance */
+	float ifft;
+	bool in_round;       /* measured since the last !CSA line */
+};
+
+static bool tag_mode = IS_ENABLED(CONFIG_APP_CS_TAG_MODE);
+static struct tag_anchor tag_anchors[TAG_MAX_ANCHORS];
+static char tag_target[NODE_ID_MAX_BYTES + 1];
+
+void cs_ranging_set_tag(bool on)
+{
+	tag_mode = on;
+	LOG_INF("tag mode %s", on ? "on" : "off");
+}
+
+bool cs_ranging_tag(void)
+{
+	return tag_mode;
+}
+
+static struct tag_anchor *tag_slot(const char *id, bool create)
+{
+	struct tag_anchor *free_slot = NULL;
+
+	for (int i = 0; i < TAG_MAX_ANCHORS; i++) {
+		if (strcmp(tag_anchors[i].id, id) == 0) {
+			return &tag_anchors[i];
+		}
+		if (free_slot == NULL && tag_anchors[i].id[0] == '\0') {
+			free_slot = &tag_anchors[i];
+		}
+	}
+	if (create && free_slot != NULL) {
+		strncpy(free_slot->id, id, sizeof(free_slot->id) - 1);
+	}
+	return create ? free_slot : NULL;
+}
+
+static void tag_note_seen(const char *id)
+{
+	if (id[0] == '?' || id[0] == '\0' || strcmp(id, node_cfg_node_id()) == 0) {
+		return;
+	}
+	struct tag_anchor *a = tag_slot(id, true);
+
+	if (a != NULL) {
+		a->seen_ms = k_uptime_get();
+	}
+}
+
+/* The anchor heard recently and measured longest ago; "" if none known. */
+static void tag_pick_target(void)
+{
+	int64_t now = k_uptime_get();
+	struct tag_anchor *best = NULL;
+
+	for (int i = 0; i < TAG_MAX_ANCHORS; i++) {
+		struct tag_anchor *a = &tag_anchors[i];
+
+		if (a->id[0] == '\0' || now - a->seen_ms > TAG_SEEN_FRESH_MS) {
+			continue;
+		}
+		if (best == NULL || a->measured_ms < best->measured_ms) {
+			best = a;
+		}
+	}
+	strcpy(tag_target, best ? best->id : "");
+}
+
+/* One LoRa line per round: every fresh anchor measured once since the last
+ * line. "!CSA\t<me>\tP14:4.48\tP15:1.65..." — L1 so pagers drop it
+ * instead of showing it as chat. Fits 60 B for up to four anchors.
+ */
+static void tag_note_result(const char *id, float ifft)
+{
+	struct tag_anchor *a = tag_slot(id, true);
+	int64_t now = k_uptime_get();
+
+	if (a == NULL || ifft != ifft) {
+		return;
+	}
+	a->measured_ms = now;
+	a->ifft = ifft;
+	a->in_round = true;
+
+	int fresh = 0, done = 0;
+
+	for (int i = 0; i < TAG_MAX_ANCHORS; i++) {
+		if (tag_anchors[i].id[0] && now - tag_anchors[i].seen_ms <= TAG_SEEN_FRESH_MS) {
+			fresh++;
+			done += tag_anchors[i].in_round;
+		}
+	}
+	if (done < fresh || done < 3) {
+		return;
+	}
+
+	char line[LORA_MAX_LINE_BYTES + 1];
+	int n = snprintf(line, sizeof(line), "!CSA\t%s", node_cfg_node_id());
+
+	for (int i = 0; i < TAG_MAX_ANCHORS && n > 0 && n < (int)sizeof(line); i++) {
+		struct tag_anchor *t = &tag_anchors[i];
+
+		if (!t->in_round) {
+			continue;
+		}
+		int cm = (int)(t->ifft * 100.0f + 0.5f);
+		int w = snprintf(line + n, sizeof(line) - n, "\t%s:%d.%02d", t->id,
+				 cm / 100, cm % 100);
+
+		if (w <= 0 || w >= (int)sizeof(line) - n) {
+			break; /* out of room: the rest goes in the next round */
+		}
+		n += w;
+		t->in_round = false;
+	}
+	if (lora_link_send_line(line) == 0) {
+		LOG_INF(">>> %s", line);
+	}
+}
 
 void cs_ranging_set_target(const char *id)
 {
@@ -906,6 +1039,8 @@ static void scan_filter_match(struct bt_scan_device_info *device_info,
 	bt_data_parse(device_info->adv_data, adv_name_cb, pending_peer_id);
 	net_buf_simple_restore(device_info->adv_data, &st);
 
+	tag_note_seen(pending_peer_id);
+
 	bt_addr_le_to_str(device_info->recv_info->addr, addr, sizeof(addr));
 	LOG_INF("reflector found: %s id %s (connectable %d)", addr, pending_peer_id,
 		connectable);
@@ -928,7 +1063,25 @@ static void scan_connecting_error(struct bt_scan_device_info *device_info)
 	}
 }
 
-BT_SCAN_CB_INIT(scan_cb, scan_filter_match, NULL, scan_connecting_error, NULL);
+/* With a name filter on, every OTHER anchor fails the filter — that is how
+ * the tag keeps learning who is out there while it waits for its target.
+ */
+static void scan_filter_no_match(struct bt_scan_device_info *device_info, bool connectable)
+{
+	ARG_UNUSED(connectable);
+	if (!tag_mode || !cs_dual_my_turn(CS_DUAL_INITIATE)) {
+		return;
+	}
+	char id[NODE_ID_MAX_BYTES + 1] = "";
+	struct net_buf_simple_state st;
+
+	net_buf_simple_save(device_info->adv_data, &st);
+	bt_data_parse(device_info->adv_data, adv_name_cb, id);
+	net_buf_simple_restore(device_info->adv_data, &st);
+	tag_note_seen(id);
+}
+
+BT_SCAN_CB_INIT(scan_cb, scan_filter_match, scan_filter_no_match, scan_connecting_error, NULL);
 
 static const struct bt_le_conn_param *conn_param =
 	BT_LE_CONN_PARAM(0x10, 0x10, 0, BT_GAP_MS_TO_CONN_TIMEOUT(4000));
@@ -941,8 +1094,14 @@ static const struct bt_le_conn_param *conn_param =
 static int scan_filters_apply(void)
 {
 	char name[sizeof(CS_ADV_NAME_PREFIX) + NODE_ID_MAX_BYTES];
-	bool evac = evac_target[0] != '\0';
+	const char *want = evac_target;
 	int err;
+
+	if (want[0] == '\0' && tag_mode) {
+		tag_pick_target();
+		want = tag_target; /* "" until the first anchors are heard */
+	}
+	bool evac = want[0] != '\0';
 
 	(void)bt_scan_filter_disable();
 	bt_scan_filter_remove_all();
@@ -952,7 +1111,7 @@ static int scan_filters_apply(void)
 		return err;
 	}
 	if (evac) {
-		snprintf(name, sizeof(name), CS_ADV_NAME_PREFIX "%s", evac_target);
+		snprintf(name, sizeof(name), CS_ADV_NAME_PREFIX "%s", want);
 		err = bt_scan_filter_add(BT_SCAN_FILTER_TYPE_NAME, name);
 		if (err) {
 			return err;
@@ -1208,7 +1367,7 @@ static int session_run(void)
 	 * transfers over GATT need extra headroom, hence the doubling.
 	 */
 	const uint16_t base_procedure_interval =
-		(evac_target[0] != '\0') ? EVAC_PROCEDURE_INTERVAL
+		(evac_target[0] != '\0' || tag_mode) ? EVAC_PROCEDURE_INTERVAL
 					 : CONFIG_APP_CS_PROCEDURE_INTERVAL;
 	const uint16_t desired_procedure_interval =
 		realtime_rd ? base_procedure_interval : (2 * base_procedure_interval);
@@ -1267,7 +1426,7 @@ static int session_run(void)
 	 * one connection per node, round robin.
 	 */
 	int bt_mesh_scan_enable(void);
-	uint32_t connected_s = sweep_connected_s;
+	uint32_t connected_s = tag_mode ? TAG_VISIT_S : sweep_connected_s;
 	uint32_t gap_s = sweep_gap_s;
 
 	/* Evac mode: this is the target, so keep it. Hold the link until it
@@ -1302,6 +1461,9 @@ static int session_run(void)
 			atomic_set(&last_result_fresh, 1);
 			LOG_INF("sweep result: peer %s ifft %.2f m", last_result.peer,
 				(double)last_result.d.ifft);
+			if (tag_mode) {
+				tag_note_result(last_result.peer, last_result.d.ifft);
+			}
 		}
 
 		LOG_INF("sweep: releasing CS link for a %u s mesh window", gap_s);

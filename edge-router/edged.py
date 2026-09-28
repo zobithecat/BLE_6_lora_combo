@@ -438,6 +438,16 @@ class State:
                 if ev["text"].startswith("!"):
                     if ev["text"].startswith("!CAR\t"):
                         self.note_car(ev, now)
+                    # !CSA\t<tag>\t<anchor>:<m>... — one round of a tag's
+                    # anchor tour (room positioning). Every item is a pair.
+                    if ev["text"].startswith("!CSA\t"):
+                        p = ev["text"].split("\t")
+                        for item in p[2:]:
+                            aid, _, m = item.strip().partition(":")
+                            try:
+                                self.note_pair(p[1].strip(), aid, float(m), None, None, now)
+                            except ValueError:
+                                pass
                     # !FS\t<id>\t<duty>\t<rpm> — fan status broadcast
                     if ev["text"].startswith("!FS\t"):
                         p = ev["text"].split("\t")
@@ -734,7 +744,7 @@ def hop_label(text, ttl):
         return "direct"
     fixed3 = (head in ("PING", "PONG", "CS", "!CS", "!SYS", "!AL", "!GL",
                        "!GQ", "!GN", "!BL", "!BQ", "!BN", "!FAN", "!FS",
-                       "!FO", "!FH", "!VA", "!VN", "!CAR")
+                       "!FO", "!FH", "!VA", "!VN", "!CAR", "!CSA")
               or (not text.startswith("!")
                   and head not in ("HB", "PING", "PONG")))
     if fixed3:

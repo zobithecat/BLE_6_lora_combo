@@ -91,5 +91,30 @@ class ZoneTests(unittest.TestCase):
         self.assertEqual(s.pos, {})
 
 
+class CsaTests(unittest.TestCase):
+    def test_tag_round_line_places_the_tag(self):
+        s = edged.State("P10")
+        x, y = 4.5, 0.8
+        items = "\t".join(f"{aid}:{slant(ax, ay, x, y):.2f}"
+                          for aid, (ax, ay) in s.space["anchors"].items())
+        line = f"!CSA\tP12\t{items}"
+        self.assertLessEqual(len(line.encode()), 60)
+        ev = edged.parse_line(f"I: message [-40 dBm / 10 dB / ttl 3]: {line}")
+        s.apply(ev)
+        p = s.pos["P12"]
+        self.assertAlmostEqual(p["x"], x, delta=0.05)
+        self.assertAlmostEqual(p["y"], y, delta=0.05)
+        self.assertEqual(p["n"], 4)
+        self.assertEqual(s.snapshot()["lora_messages"], [])   # not chat
+        self.assertEqual(edged.hop_label(line, 3), "direct")
+
+    def test_garbage_items_are_skipped(self):
+        s = edged.State("P10")
+        ev = edged.parse_line("I: message [-40 dBm / 10 dB / ttl 3]: !CSA\tP12\tP14:x\tjunk\tP15:3.1")
+        s.apply(ev)
+        self.assertIn("P12|P15", s.cs_matrix)
+        self.assertNotIn("P12|P14", s.cs_matrix)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

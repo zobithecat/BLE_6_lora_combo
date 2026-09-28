@@ -155,6 +155,14 @@ config APP_CS_SWEEP_GAP_S
 	  This is the anchor's only guaranteed mesh receive window, so keep it
 	  a decent fraction of the peers' heartbeat period.
 
+config APP_CS_TAG_MODE
+	bool "Boot in room-positioning tag mode"
+	default n
+	depends on APP_CS_ROLE_DUAL
+	help
+	  Tour the fixed anchors in short visits and report each round as a
+	  !CSA line over LoRa. Also switchable at runtime: pager tag on|off.
+
 config APP_MASK_UI
 	bool "Mask guidance UI (buzzer + hot/cold LEDs)"
 	default n

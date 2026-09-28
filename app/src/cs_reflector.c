@@ -504,6 +504,16 @@ bool cs_ranging_on_target(void)
 	return false;
 }
 
+void cs_ranging_set_tag(bool on)
+{
+	ARG_UNUSED(on);
+}
+
+bool cs_ranging_tag(void)
+{
+	return false;
+}
+
 void cs_ranging_set_sweep(unsigned int connected_s, unsigned int gap_s)
 {
 	/* The initiator drives the sweep; a reflector just follows. */
