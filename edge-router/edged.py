@@ -177,6 +177,8 @@ class State:
         self.zone_in = {}              # node -> bool
         self.zone_events = deque(maxlen=60)
         self.zone_entries = 0
+        self.sim_on = False
+        self.sim_truth = None
         self.last_distance = None      # {"ifft":..,"ts":..}
         self.lora_neighbours = {}      # id -> {"rssi":..,"last_seen":..}
         self.mesh_peers = {}           # "0x0011" -> {"id":..,"rssi":..,"last_seen":..}
@@ -579,6 +581,7 @@ class State:
                 "trail": list(self.trail)[-600:],
                 "zone_in": self.zone_in,
                 "zone_events": list(self.zone_events),
+                "sim": {"on": self.sim_on, "truth": self.sim_truth, "node": SIM_NODE},
                 "gopher": self.gopher,
                 "books": self.books,
                 "alerts": self.alerts,
@@ -717,6 +720,43 @@ def solve_xy(ranges, w, h, dz=0.0, guess=None):
     rms = (sum(((((x - ax) ** 2 + (y - ay) ** 2) ** 0.5) - dp) ** 2
                for ax, ay, dp in pts) / len(pts)) ** 0.5
     return x, y, rms
+
+
+SIM_NODE = "SIM"
+
+
+def sim_thread(state):
+    """Demo without hardware: a pretend tag walks a loop through the room
+    (passing the danger zone), and every second each anchor 'measures' it
+    with CS-like error — Gaussian 0.25 m plus a 5 % chance of a multipath
+    outlier 1-3 m long. The ranges go through note_pair() like real ones,
+    so the solver, trail, zone events and CSV are all the real code path.
+    Toggled from the dashboard (POST /sim); nothing is transmitted."""
+    import math
+    import random
+    rng = random.Random()
+    t0 = time.time()
+    while True:
+        time.sleep(1.0)
+        if not state.sim_on:
+            t0 = time.time()
+            continue
+        sp = state.space
+        w, h = sp["w"], sp["h"]
+        # Lissajous loop inset 0.8 m from the walls; one lap ~ 90 s.
+        ph = (time.time() - t0) / 90.0 * 2 * math.pi
+        x = w / 2 + (w / 2 - 0.8) * math.sin(ph)
+        y = h / 2 + (h / 2 - 0.8) * math.sin(2 * ph)
+        dz = sp["anchor_z"] - sp["tag_z"]
+        now = time.time()
+        with state._lock:
+            state.sim_truth = {"x": round(x, 2), "y": round(y, 2), "ts": now}
+            for aid, (ax, ay) in sp["anchors"].items():
+                d = math.sqrt((x - ax) ** 2 + (y - ay) ** 2 + dz * dz)
+                d += rng.gauss(0, 0.25)
+                if rng.random() < 0.05:
+                    d += rng.uniform(1.0, 3.0)
+                state.note_pair(SIM_NODE, aid, max(0.1, d), None, None, now)
 
 
 def hop_label(text, ttl):
@@ -1544,14 +1584,21 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
  <span class=pill id=port>port</span><span class=pill id=cs>CS</span>
  <span class=pill bad id=snd style="cursor:pointer">🔕 클릭해서 소리 켜기</span>
  <span class=sub id=up></span></h1>
+<nav id=tabs style="display:flex;gap:6px;margin:0 0 12px">
+ <button type=button data-tab=main class=tabbtn>대시보드</button>
+ <button type=button data-tab=pos class=tabbtn>실내 측위 데모 (P14~P17)</button>
+</nav>
+<style>.tabbtn{background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 14px;cursor:pointer}
+.tabbtn.on{background:var(--accent);color:#0d1117;border-color:var(--accent);font-weight:600}</style>
 <div class=grid>
- <div class=card style="grid-column:1/-1"><h2>📍 실내 측위 (Channel Sounding) <small style="font-weight:400;color:var(--dim)">고정 앵커 4 · 이동 노드 거리로 위치 계산</small></h2>
+ <div class=card id=poscard style="grid-column:1/-1"><h2>📍 실내 측위 (Channel Sounding) <small style="font-weight:400;color:var(--dim)">고정 앵커 4 · 이동 노드 거리로 위치 계산</small></h2>
   <div id=spform style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:12px;margin-bottom:8px">
    방 W <input id=sp_w size=4> H <input id=sp_h size=4>
    · 위험구역 X1 <input id=sp_x1 size=3> Y1 <input id=sp_y1 size=3> X2 <input id=sp_x2 size=3> Y2 <input id=sp_y2 size=3>
    · 앵커 높이 <input id=sp_az size=3> 태그 높이 <input id=sp_tz size=3>
    <button type=button id=sp_apply>적용</button><button type=button id=sp_clear>궤적 지우기</button>
    <a href="/track.csv" style="color:var(--accent)">CSV 내보내기</a>
+   · <label><input type=checkbox id=sp_sim> 시뮬레이션 (하드웨어 없이 데모)</label>
    <span id=sp_note style="color:var(--dim)"></span></div>
   <div style="display:flex;gap:12px;flex-wrap:wrap">
    <canvas id=spcv width=900 height=560 style="flex:3 1 520px;max-width:100%;height:auto;aspect-ratio:900/560;margin-top:0;background:#0a0e14;border-radius:8px"></canvas>
@@ -1653,6 +1700,13 @@ const hist=[];
 let spFilled=false;
 const SP_COL=['#3fb950','#d29922','#f778ba','#a371f7','#58a6ff','#ff7b72'];
 let lastSpace=null;
+function showTab(t){try{localStorage.setItem('tab',t)}catch(e){}
+document.querySelectorAll('.tabbtn').forEach(b=>b.classList.toggle('on',b.dataset.tab===t));
+document.querySelectorAll('.grid > .card').forEach(c=>{c.hidden=(t==='pos')!==(c.id==='poscard')});
+if(t==='pos')setTimeout(()=>{spFilled=false;tick()},0)}
+document.querySelectorAll('.tabbtn').forEach(b=>b.onclick=()=>showTab(b.dataset.tab));
+let _t0='main';try{_t0=localStorage.getItem('tab')||(location.hash==='#pos'?'pos':'main')}catch(e){}
+showTab(location.hash==='#pos'?'pos':_t0);
 function spRender(d){
 const sp=d.space;if(!sp)return;lastSpace=sp;
 const ids=['w','h','x1','y1','x2','y2','az','tz'],vals=[sp.w,sp.h,...sp.zone,sp.anchor_z,sp.tag_z];
@@ -1684,6 +1738,10 @@ g.fillStyle='#8b949e';g.font='10px sans-serif';g.fillText(dist.toFixed(2)+'m',(X
 g.globalAlpha=old?.4:1;g.beginPath();g.arc(X(p.x),Y(p.y),Math.max(6,p.rms*sc),0,6.3);g.strokeStyle=col[n];g.lineWidth=2;g.stroke();
 g.beginPath();g.arc(X(p.x),Y(p.y),5,0,6.3);g.fillStyle=col[n];g.fill();
 g.fillStyle='#e6edf3';g.font='12px sans-serif';g.fillText(`${n} (${p.x.toFixed(2)}, ${p.y.toFixed(2)})m`,X(p.x)+10,Y(p.y)-10);g.globalAlpha=1}
+if(d.sim){document.getElementById('sp_sim').checked=d.sim.on;
+if(d.sim.on&&d.sim.truth){const tr=d.sim.truth;g.strokeStyle='#e6edf3';g.lineWidth=1.5;g.beginPath();
+g.moveTo(X(tr.x)-6,Y(tr.y)-6);g.lineTo(X(tr.x)+6,Y(tr.y)+6);g.moveTo(X(tr.x)+6,Y(tr.y)-6);g.lineTo(X(tr.x)-6,Y(tr.y)+6);g.stroke();
+g.fillStyle='#8b949e';g.font='10px sans-serif';g.fillText('실제 위치',X(tr.x)+8,Y(tr.y)+14)}}
 const st=document.getElementById('spstate');
 st.textContent=anyIn?'위험 · 위험구역 진입':(nodes.length?'정상':'측위 대기 — 이동 노드가 앵커 3개 이상을 재야 위치가 나옵니다');
 st.style.color=anyIn?'#ff7b72':'var(--fg)';
@@ -1699,6 +1757,7 @@ document.getElementById('sp_apply').onclick=()=>{const v=k=>parseFloat(document.
 const w=v('w'),h=v('h');spPost('/space',{w,h,anchor_z:v('az'),tag_z:v('tz'),zone:[v('x1'),v('y1'),v('x2'),v('y2')],
 anchors:Object.fromEntries(Object.keys(lastSpace.anchors).map((a,i)=>[a,[[0,w,w,0][i%4],[0,0,h,h][i%4]]]))})};
 document.getElementById('sp_clear').onclick=()=>spPost('/track_clear');
+document.getElementById('sp_sim').onchange=e=>spPost('/sim',{on:e.target.checked});
 function age(t){const s=Date.now()/1e3-t;return s<60?`${s|0}초 전`:s<3600?`${s/60|0}분 전`:`${s/3600|0}시간 전`}
 function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
 // ---- 수신 차임: chime_webaudio.html의 "FM 합성 (원본 재현)" 프리셋 이식 ----
@@ -2957,6 +3016,16 @@ def make_handler(state, link, cfg):
             # Room demo settings: {"w","h","anchor_z","tag_z","zone":[x1,y1,x2,y2],
             # "anchors":{"P14":[x,y],...}}; any subset. /track_clear empties
             # the trail and the zone log.
+            if self.path == "/sim":
+                n = int(self.headers.get("Content-Length", 0))
+                req = json.loads(self.rfile.read(n)) if n else {}
+                with state._lock:
+                    state.sim_on = bool(req.get("on"))
+                    if not state.sim_on:
+                        state.pos.pop(SIM_NODE, None)
+                        state.zone_in.pop(SIM_NODE, None)
+                        state.sim_truth = None
+                return self._json(200, {"ok": True, "on": state.sim_on})
             if self.path in ("/space", "/track_clear"):
                 try:
                     n = int(self.headers.get("Content-Length", 0))
@@ -3323,6 +3392,7 @@ def main():
     threading.Thread(target=repeat_thread, args=(state, link), daemon=True).start()
     threading.Thread(target=radar_thread, args=(state, cfg), daemon=True).start()
     threading.Thread(target=book_shelf_warm, args=(state,), daemon=True).start()
+    threading.Thread(target=sim_thread, args=(state,), daemon=True).start()
     threading.Thread(target=gopher_news_warm, args=(state, cfg),
                      daemon=True).start()
     if cfg.get("beacon_enabled", "1") == "1":
