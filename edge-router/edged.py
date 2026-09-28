@@ -171,6 +171,12 @@ class State:
         # {"a","b","ifft","ps","rtt","ts","by","n"}. Keyed on the sorted pair
         # because distance is symmetric and both ends may report it.
         self.cs_matrix = {}
+        self.space = json.loads(json.dumps(SPACE_DEFAULT))
+        self.pos = {}                  # node -> {x, y, rms, n, ts, d:{anchor: m}}
+        self.trail = deque(maxlen=4000)   # (ts, node, x, y, rms, n)
+        self.zone_in = {}              # node -> bool
+        self.zone_events = deque(maxlen=60)
+        self.zone_entries = 0
         self.last_distance = None      # {"ifft":..,"ts":..}
         self.lora_neighbours = {}      # id -> {"rssi":..,"last_seen":..}
         self.mesh_peers = {}           # "0x0011" -> {"id":..,"rssi":..,"last_seen":..}
@@ -344,6 +350,46 @@ class State:
         a, b = sorted((by, peer))
         m = self.cs_matrix.setdefault(a + "|" + b, {"a": a, "b": b, "n": 0})
         m.update(ifft=ifft, ps=ps, rtt=rtt, ts=now, by=by, n=m["n"] + 1)
+        anchors = self.space["anchors"]
+        if (by in anchors) != (peer in anchors):
+            self.locate(peer if by in anchors else by, now)
+
+    def locate(self, node, now):
+        """Re-solve one node from its fresh ranges to the anchors."""
+        sp = self.space
+        ranges, used = [], {}
+        for aid, (ax, ay) in sp["anchors"].items():
+            m = self.cs_matrix.get("|".join(sorted((aid, node))))
+            if m and m.get("ifft") is not None and now - m["ts"] <= sp["fresh_s"]:
+                ranges.append((ax, ay, m["ifft"]))
+                used[aid] = round(m["ifft"], 2)
+        prev = self.pos.get(node)
+        fix = solve_xy(ranges, sp["w"], sp["h"], sp["anchor_z"] - sp["tag_z"],
+                       (prev["x"], prev["y"]) if prev else None)
+        if fix is None:
+            if prev is not None:
+                prev["d"] = used
+            return
+        x, y, rms = fix
+        self.pos[node] = {"x": round(x, 2), "y": round(y, 2), "rms": round(rms, 2),
+                          "n": len(ranges), "ts": now, "d": used}
+        self.trail.append((now, node, round(x, 2), round(y, 2), round(rms, 2), len(ranges)))
+        # Danger zone with hysteresis: in when inside, out only when clearly
+        # outside, so a fix jittering on the line does not flicker.
+        x1, y1, x2, y2 = sp["zone"]
+        x1, x2 = min(x1, x2), max(x1, x2)
+        y1, y2 = min(y1, y2), max(y1, y2)
+        was = self.zone_in.get(node, False)
+        m = ZONE_HYST_M if was else 0.0
+        inside = (x1 - m) <= x <= (x2 + m) and (y1 - m) <= y <= (y2 + m)
+        if inside != was:
+            self.zone_in[node] = inside
+            if inside:
+                self.zone_entries += 1
+            e = {"ts": now, "node": node, "event": "enter" if inside else "exit",
+                 "x": round(x, 2), "y": round(y, 2), "n": self.zone_entries}
+            self.zone_events.append(e)
+            self.pending_events.append(dict(e, type="zone_" + e["event"]))
 
     def apply(self, ev):
         now = time.time()
@@ -518,6 +564,11 @@ class State:
                 "mesh_peers": self.mesh_peers,
                 "mesh_cs": self.mesh_cs,
                 "cs_matrix": self.cs_matrix,
+                "space": self.space,
+                "pos": self.pos,
+                "trail": list(self.trail)[-600:],
+                "zone_in": self.zone_in,
+                "zone_events": list(self.zone_events),
                 "gopher": self.gopher,
                 "books": self.books,
                 "alerts": self.alerts,
@@ -597,6 +648,65 @@ def parse_car(text):
             "temp": num(p[3]), "hum": num(p[4]), "hpa": num(p[5]),
             "vbat_mv": mv, "pct": lipo_pct(mv) if mv is not None else None,
             "up_s": num(p[7], int), "nbr": num(p[8], int)}
+
+
+# ── Indoor positioning from CS ranges (room demo) ─────────────────────────
+# Four fixed reflectors in the room corners; any other node that measures
+# them gets a 2-D position. Defaults are the office: 10.8 m deep x 6.58 m
+# wide, anchors at 2.4 m, masks worn at ~1.5 m. Everything is editable from
+# the dashboard and persisted in state_dir/space.json.
+SPACE_DEFAULT = {
+    "w": 10.8, "h": 6.58,
+    "anchor_z": 2.4, "tag_z": 1.5,
+    "anchors": {"P14": [0.0, 0.0], "P15": [10.8, 0.0],
+                "P16": [10.8, 6.58], "P17": [0.0, 6.58]},
+    "zone": [4.4, 2.3, 6.4, 4.3],        # x1 y1 x2 y2, the "danger" area
+    "fresh_s": 90,                        # ranges older than this are ignored
+}
+ZONE_HYST_M = 0.3   # leave only when this far outside — CS jitters ±0.3 m
+
+
+def solve_xy(ranges, w, h, dz=0.0, guess=None):
+    """Least-squares 2-D position from [(ax, ay, d_slant), ...].
+
+    Slant ranges are flattened first (anchor and tag heights differ; at
+    close range that bias is the biggest single error). Gauss-Newton from
+    the anchors' centroid or the last fix, clamped to the room. Returns
+    (x, y, rms_residual_m) or None with fewer than three usable ranges.
+    Pure Python: four anchors, a handful of iterations, cheap on a Pi Zero.
+    """
+    pts = []
+    for ax, ay, d in ranges:
+        if d is None or d != d:
+            continue
+        dp = (d * d - dz * dz) ** 0.5 if d > abs(dz) else 0.05
+        pts.append((ax, ay, dp))
+    if len(pts) < 3:
+        return None
+    x, y = guess if guess else (sum(p[0] for p in pts) / len(pts),
+                                sum(p[1] for p in pts) / len(pts))
+    for _ in range(25):
+        jtj = [[0.0, 0.0], [0.0, 0.0]]
+        jtr = [0.0, 0.0]
+        for ax, ay, dp in pts:
+            dx, dy = x - ax, y - ay
+            r = max(1e-6, (dx * dx + dy * dy) ** 0.5)
+            gx, gy, res = dx / r, dy / r, r - dp
+            jtj[0][0] += gx * gx; jtj[0][1] += gx * gy; jtj[1][1] += gy * gy
+            jtr[0] += gx * res; jtr[1] += gy * res
+        jtj[1][0] = jtj[0][1]
+        det = jtj[0][0] * jtj[1][1] - jtj[0][1] * jtj[1][0]
+        if abs(det) < 1e-9:
+            break
+        sx = (jtj[1][1] * jtr[0] - jtj[0][1] * jtr[1]) / det
+        sy = (jtj[0][0] * jtr[1] - jtj[1][0] * jtr[0]) / det
+        x = min(max(x - sx, 0.0), w)
+        y = min(max(y - sy, 0.0), h)
+        if abs(sx) + abs(sy) < 1e-4:
+            break
+    rms = (sum(((((x - ax) ** 2 + (y - ay) ** 2) ** 0.5) - dp) ** 2
+               for ax, ay, dp in pts) / len(pts)) ** 0.5
+    return x, y, rms
 
 
 def hop_label(text, ttl):
@@ -1425,6 +1535,22 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
  <span class=pill bad id=snd style="cursor:pointer">🔕 클릭해서 소리 켜기</span>
  <span class=sub id=up></span></h1>
 <div class=grid>
+ <div class=card style="grid-column:1/-1"><h2>📍 실내 측위 (Channel Sounding) <small style="font-weight:400;color:var(--dim)">고정 앵커 4 · 이동 노드 거리로 위치 계산</small></h2>
+  <div id=spform style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:12px;margin-bottom:8px">
+   방 W <input id=sp_w size=4> H <input id=sp_h size=4>
+   · 위험구역 X1 <input id=sp_x1 size=3> Y1 <input id=sp_y1 size=3> X2 <input id=sp_x2 size=3> Y2 <input id=sp_y2 size=3>
+   · 앵커 높이 <input id=sp_az size=3> 태그 높이 <input id=sp_tz size=3>
+   <button type=button id=sp_apply>적용</button><button type=button id=sp_clear>궤적 지우기</button>
+   <a href="/track.csv" style="color:var(--accent)">CSV 내보내기</a>
+   <span id=sp_note style="color:var(--dim)"></span></div>
+  <div style="display:flex;gap:12px;flex-wrap:wrap">
+   <canvas id=spcv width=900 height=560 style="flex:3 1 520px;max-width:100%;background:#0a0e14;border-radius:8px"></canvas>
+   <div style="flex:1 1 260px;min-width:240px">
+    <div id=spstate style="font-weight:600;margin-bottom:6px"></div>
+    <table id=sppos></table>
+    <div class=sub style="margin:10px 0 4px">위험구역 이벤트 <span id=spcount></span></div>
+    <pre id=spev style="max-height:260px;overflow:auto;font-size:11px;margin:0"></pre>
+   </div></div></div>
  <div class=card><h2>Channel Sounding 거리</h2>
   <div class=big id=ifft>—<small> m</small></div>
   <div class=sub id=csdetail></div><canvas id=spark width=600 height=96></canvas>
@@ -1514,6 +1640,55 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
 <footer id=counts></footer>
 <script>
 const hist=[];
+let spFilled=false;
+const SP_COL=['#3fb950','#d29922','#f778ba','#a371f7','#58a6ff','#ff7b72'];
+let lastSpace=null;
+function spRender(d){
+const sp=d.space;if(!sp)return;lastSpace=sp;
+const ids=['w','h','x1','y1','x2','y2','az','tz'],vals=[sp.w,sp.h,...sp.zone,sp.anchor_z,sp.tag_z];
+if(!spFilled){ids.forEach((k,i)=>{const e=document.getElementById('sp_'+k);e.value=vals[i]});spFilled=true}
+const cv=document.getElementById('spcv'),g=cv.getContext('2d'),W=cv.width,H=cv.height,pad=36;
+const sc=Math.min((W-2*pad)/sp.w,(H-2*pad)/sp.h),ox=pad,oy=H-pad;
+const X=x=>ox+x*sc,Y=y=>oy-y*sc;
+g.clearRect(0,0,W,H);
+g.strokeStyle='#1f2a36';g.lineWidth=1;g.fillStyle='#6e7681';g.font='11px sans-serif';
+for(let i=0;i<=Math.floor(sp.w);i++){g.beginPath();g.moveTo(X(i),Y(0));g.lineTo(X(i),Y(sp.h));g.stroke();g.fillText(i+'m',X(i)-6,oy+14)}
+for(let j=0;j<=Math.floor(sp.h);j++){g.beginPath();g.moveTo(X(0),Y(j));g.lineTo(X(sp.w),Y(j));g.stroke();if(j)g.fillText(j+'m',4,Y(j)+4)}
+const anyIn=Object.values(d.zone_in||{}).some(v=>v);
+g.strokeStyle=anyIn?'#ff7b72':'#58a6ff';g.lineWidth=3;g.strokeRect(X(0),Y(sp.h),sp.w*sc,sp.h*sc);
+const [zx1,zy1,zx2,zy2]=sp.zone;
+g.fillStyle=anyIn?'rgba(255,123,114,.18)':'rgba(255,123,114,.07)';g.strokeStyle='#ff7b72';g.lineWidth=1.5;
+g.fillRect(X(Math.min(zx1,zx2)),Y(Math.max(zy1,zy2)),Math.abs(zx2-zx1)*sc,Math.abs(zy2-zy1)*sc);
+g.strokeRect(X(Math.min(zx1,zx2)),Y(Math.max(zy1,zy2)),Math.abs(zx2-zx1)*sc,Math.abs(zy2-zy1)*sc);
+g.fillStyle='#ff7b72';g.font='13px sans-serif';g.fillText('위험구역',X((zx1+zx2)/2)-24,Y((zy1+zy2)/2)+4);
+const now=Date.now()/1e3,nodes=Object.keys(d.pos||{}).sort(),col={};nodes.forEach((n,i)=>col[n]=SP_COL[i%SP_COL.length]);
+for(const n of nodes){const pts=(d.trail||[]).filter(t=>t[1]===n);g.strokeStyle=col[n];g.globalAlpha=.55;g.lineWidth=2;g.beginPath();
+pts.forEach((t,i)=>i?g.lineTo(X(t[2]),Y(t[3])):g.moveTo(X(t[2]),Y(t[3])));g.stroke();g.globalAlpha=1}
+const aCol=['#3fb950','#d29922','#a371f7','#f778ba'];let ai=0;
+for(const [aid,[ax,ay]] of Object.entries(sp.anchors)){g.fillStyle=aCol[ai++%4];g.fillRect(X(ax)-8,Y(ay)-8,16,16);
+g.fillStyle='#c9d1d9';g.font='12px sans-serif';g.fillText(aid,X(ax)+(ax>sp.w/2?-34:10),Y(ay)+(ay>sp.h/2?22:-12))}
+for(const n of nodes){const p=d.pos[n],old=now-p.ts>60;
+for(const [aid,dist] of Object.entries(p.d||{})){const a=sp.anchors[aid];if(!a)continue;
+g.strokeStyle=col[n];g.globalAlpha=.35;g.setLineDash([4,4]);g.beginPath();g.moveTo(X(a[0]),Y(a[1]));g.lineTo(X(p.x),Y(p.y));g.stroke();g.setLineDash([]);g.globalAlpha=1;
+g.fillStyle='#8b949e';g.font='10px sans-serif';g.fillText(dist.toFixed(2)+'m',(X(a[0])+X(p.x))/2,(Y(a[1])+Y(p.y))/2)}
+g.globalAlpha=old?.4:1;g.beginPath();g.arc(X(p.x),Y(p.y),Math.max(6,p.rms*sc),0,6.3);g.strokeStyle=col[n];g.lineWidth=2;g.stroke();
+g.beginPath();g.arc(X(p.x),Y(p.y),5,0,6.3);g.fillStyle=col[n];g.fill();
+g.fillStyle='#e6edf3';g.font='12px sans-serif';g.fillText(`${n} (${p.x.toFixed(2)}, ${p.y.toFixed(2)})m`,X(p.x)+10,Y(p.y)-10);g.globalAlpha=1}
+const st=document.getElementById('spstate');
+st.textContent=anyIn?'위험 · 위험구역 진입':(nodes.length?'정상':'측위 대기 — 이동 노드가 앵커 3개 이상을 재야 위치가 나옵니다');
+st.style.color=anyIn?'#ff7b72':'var(--fg)';
+const pt=document.getElementById('sppos');
+pt.innerHTML=nodes.length?'<tr><th>노드</th><th>X</th><th>Y</th><th>잔차</th><th>앵커</th><th>갱신</th></tr>':'';
+for(const n of nodes){const p=d.pos[n];pt.innerHTML+=`<tr><td style="color:${col[n]}">${esc(n)}${d.zone_in&&d.zone_in[n]?' <b style="color:#ff7b72">위험</b>':''}</td><td>${p.x.toFixed(2)}</td><td>${p.y.toFixed(2)}</td><td>${(p.rms*100).toFixed(0)} cm</td><td>${p.n}/4</td><td>${age(p.ts)}</td></tr>`}
+const ev=d.zone_events||[];document.getElementById('spcount').textContent=`· 진입 ${ev.filter(e=>e.event==='enter').length}회`;
+document.getElementById('spev').innerHTML=ev.slice().reverse().map(e=>{const t=new Date(e.ts*1e3).toTimeString().slice(0,8);
+return e.event==='enter'?`<span style="color:#ff7b72">[${t}] 위험 진입 #${e.n} · ${esc(e.node)} (${e.x}, ${e.y})m</span>`:`<span style="color:#3fb950">[${t}] 구역 이탈 · ${esc(e.node)} (${e.x}, ${e.y})m</span>`}).join(String.fromCharCode(10));
+const na=Object.keys(sp.anchors).length;document.getElementById('sp_note').textContent=`앵커 ${na}개: ${Object.keys(sp.anchors).join(', ')}`}
+async function spPost(path,body){try{await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});spFilled=false;tick()}catch(e){alert('실패: '+e)}}
+document.getElementById('sp_apply').onclick=()=>{const v=k=>parseFloat(document.getElementById('sp_'+k).value);
+const w=v('w'),h=v('h');spPost('/space',{w,h,anchor_z:v('az'),tag_z:v('tz'),zone:[v('x1'),v('y1'),v('x2'),v('y2')],
+anchors:Object.fromEntries(Object.keys(lastSpace.anchors).map((a,i)=>[a,[[0,w,w,0][i%4],[0,0,h,h][i%4]]]))})};
+document.getElementById('sp_clear').onclick=()=>spPost('/track_clear');
 function age(t){const s=Date.now()/1e3-t;return s<60?`${s|0}초 전`:s<3600?`${s/60|0}분 전`:`${s/3600|0}시간 전`}
 function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
 // ---- 수신 차임: chime_webaudio.html의 "FM 합성 (원본 재현)" 프리셋 이식 ----
@@ -1693,6 +1868,7 @@ if(!m||m.ifft==null){row+='<td style="color:var(--dim)">—</td>';continue}
 const old=(Date.now()/1e3-m.ts)>180;
 row+=`<td title="${esc(m.by)} 측정 · ${age(m.ts)} · n=${m.n}" style="${old?'color:var(--dim)':''}">${m.ifft.toFixed(2)}</td>`}
 csMt.innerHTML+=row+'</tr>'}
+spRender(d);
 const lt=document.getElementById('lora');lt.innerHTML='<tr><th>ID</th><th>RSSI</th><th>마지막 수신</th></tr>';
 for(const[id,n]of Object.entries(d.lora_neighbours))
 lt.innerHTML+=`<tr><td>${id}</td><td>${n.rssi??'—'} dBm</td><td>${age(n.last_seen)}</td></tr>`;
@@ -2655,6 +2831,22 @@ def make_handler(state, link, cfg):
                     except ValueError:
                         pass
                 return
+            if self.path == "/track.csv":
+                with state._lock:
+                    rows = list(state.trail)
+                out = io.StringIO()
+                out.write("time,node,x_m,y_m,rms_m,anchors\n")
+                for ts, node, x, y, rms, n in rows:
+                    out.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(ts))},"
+                              f"{node},{x},{y},{rms},{n}\n")
+                body = out.getvalue().encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", "attachment; filename=track.csv")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path == "/status":
                 self._json(200, state.snapshot())
             elif self.path in ("/", "/index.html"):
@@ -2752,6 +2944,34 @@ def make_handler(state, link, cfg):
             # Addressed PING (v1.21 <dst>): {"dst": "P01"}. For a parked car
             # this is the wake-up (v1.23 §10) — it PONGs and stays awake
             # 30 min. A broadcast PING does not wake it, so dst is required.
+            # Room demo settings: {"w","h","anchor_z","tag_z","zone":[x1,y1,x2,y2],
+            # "anchors":{"P14":[x,y],...}}; any subset. /track_clear empties
+            # the trail and the zone log.
+            if self.path in ("/space", "/track_clear"):
+                try:
+                    n = int(self.headers.get("Content-Length", 0))
+                    req = json.loads(self.rfile.read(n)) if n else {}
+                    with state._lock:
+                        if self.path == "/track_clear":
+                            state.trail.clear()
+                            state.zone_events.clear()
+                            state.zone_entries = 0
+                        else:
+                            sp = state.space
+                            for k in ("w", "h", "anchor_z", "tag_z", "fresh_s"):
+                                if k in req:
+                                    sp[k] = float(req[k])
+                            if "zone" in req and len(req["zone"]) == 4:
+                                sp["zone"] = [float(v) for v in req["zone"]]
+                            if isinstance(req.get("anchors"), dict):
+                                sp["anchors"] = {str(k).upper(): [float(v[0]), float(v[1])]
+                                                 for k, v in req["anchors"].items()}
+                            snap = dict(sp)
+                    if self.path == "/space":
+                        cache_save(state, "space", snap)
+                    return self._json(200, {"ok": True, "space": state.space})
+                except Exception as e:
+                    return self._json(400, {"error": str(e)})
             if self.path == "/ping":
                 try:
                     n = int(self.headers.get("Content-Length", 0))
@@ -2931,6 +3151,10 @@ def main():
     # What this router advertises must survive the upstream being away
     # (news.json / books.json live here — see cache_save).
     state.state_dir = var
+    _sp, _ = cache_load(state, "space")
+    if _sp:
+        _sp.pop("saved_ts", None)
+        state.space.update({k: v for k, v in _sp.items() if k in SPACE_DEFAULT})
     _cars, _age = cache_load(state, "cars")
     # car_alias = CAR01=P01, CAR02=P02 — only needed until a wake-up PING
     # has been answered once; the learned mapping is kept in cars.json.
