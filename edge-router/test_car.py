@@ -118,5 +118,28 @@ class BackfillTests(unittest.TestCase):
         self.assertEqual(car["ts"], want)        # the beacon's time, not now
 
 
+class AliasTests(unittest.TestCase):
+    def test_pong_teaches_alias_and_hb_keeps_driving_car_fresh(self):
+        import time
+        s = edged.State("P10")
+        feed(s, "!CAR\tP01\tD\t26.7\t45.1\t-\t4017\t135\t2", ttl=3)
+        s.ping_pending[7] = ("P01", time.time())
+        feed(s, "PONG\t7\tCAR01", ttl=3)
+        self.assertEqual(s.car_alias, {"CAR01": "P01"})
+        s.cars["P01"].pop("hb_ts", None)
+        s.apply(edged.parse_line('I: <<< beacon from "CAR01" (reported rssi -16 dBm)'))
+        self.assertIn("hb_ts", s.cars["P01"])
+        self.assertEqual(s.cars["P01"]["hb_rssi"], -16)
+        # a sleeping car's !CAR now refreshes the CAR01 row, not a new P01 row
+        feed(s, BEACON)
+        self.assertIn("CAR01", s.lora_neighbours)
+        self.assertNotIn("P01", s.lora_neighbours)
+
+    def test_unsolicited_pong_teaches_nothing(self):
+        s = edged.State("P10")
+        feed(s, "PONG\t9\tE01", ttl=3)
+        self.assertEqual(s.car_alias, {})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -213,6 +213,11 @@ class State:
         # JSONL/MQTT sinks after apply(); State itself holds no sinks.
         self.pending_events = []
         self.ping_seq = 0
+        # A car beacons as "P01" (!CAR) but its HB and PONG carry a display
+        # name ("CAR01"). hb name -> car id, learned from the PONG that
+        # answers our addressed PING (or set by car_alias in the config).
+        self.car_alias = {}
+        self.ping_pending = {}    # seq -> (dst, ts) for addressed PINGs we sent
         self.repeat = {"text": None, "interval_s": 0, "enabled": False,
                        "sent": 0, "last_ts": None}
         self.radar = None         # {"targets":[{x_mm,y_mm,v_cms,res_mm}],"ts"}
@@ -254,6 +259,33 @@ class State:
         self.frames.append(row)
 
     CAR_LOG_KEEP = 20
+
+    def note_pong(self, text, now):
+        """PONG<tab>seq<tab>name. If it answers an addressed PING we sent in
+        the last 30 s, the answering name belongs to that destination."""
+        p = text.split("\t")
+        if len(p) < 3:
+            return
+        try:
+            seq = int(p[1])
+        except ValueError:
+            return
+        hit = self.ping_pending.pop(seq, None)
+        if not hit or now - hit[1] > 30:
+            return
+        dst, name = hit[0], p[2].strip()
+        if name and self.car_alias.get(name) != dst:
+            self.car_alias[name] = dst
+            self.cars_dirty = True
+            # Before we knew the name, a sleeping car's !CAR kept a row under
+            # its car id. One node, one row: fold it into the HB name's.
+            old = self.lora_neighbours.pop(dst, None)
+            if old:
+                n = self.lora_neighbours.setdefault(name, {})
+                if old.get("last_seen", 0) > n.get("last_seen", 0):
+                    n.update(old)
+            if dst in self.cars:
+                self.cars[dst]["hb_ts"] = now
 
     def note_car(self, ev, now):
         """Observe only: an unauthenticated telemetry beacon triggers nothing.
@@ -298,7 +330,8 @@ class State:
         self.cars[cid] = row
         # A sleeping car sends no HB, only !CAR every 180 s — count that as
         # being heard, or it ages out of the neighbour table while asleep.
-        n = self.lora_neighbours.setdefault(cid, {})
+        hb_name = next((k for k, v in self.car_alias.items() if v == cid), cid)
+        n = self.lora_neighbours.setdefault(hb_name, {})
         n["last_seen"] = now
         n["via"] = "!CAR"
         if ev.get("rssi") is not None:
@@ -338,6 +371,11 @@ class State:
             elif t == "ble_disconnected":
                 self.cs_connected = False
             elif t in ("lora_neighbour", "lora_beacon"):
+                cid = self.car_alias.get(ev["id"])
+                if cid and cid in self.cars:
+                    self.cars[cid]["hb_ts"] = now
+                    if ev.get("rssi") is not None:
+                        self.cars[cid]["hb_rssi"] = ev["rssi"]
                 n = self.lora_neighbours.setdefault(ev["id"], {})
                 n["last_seen"] = now
                 if ev.get("rssi") is not None:
@@ -349,6 +387,8 @@ class State:
                 # still land in the JSONL event log, just not in the chat.
                 # L1 system lines ('!'-prefixed, protocol v1.3) never enter
                 # the chat either; the dashboard is an endpoint too.
+                if ev["text"].startswith("PONG\t"):
+                    self.note_pong(ev["text"], now)
                 if ev["text"].startswith("!"):
                     if ev["text"].startswith("!CAR\t"):
                         self.note_car(ev, now)
@@ -484,6 +524,7 @@ class State:
                 "baro": self.baro,
                 "fans": self.fans,
                 "cars": self.cars,
+                "car_alias": self.car_alias,
                 "repeat": self.repeat,
                 "radar": self.radar,
                 "lora_messages": self.lora_messages,
@@ -1402,7 +1443,7 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
   <div class=sub id=baro_detail>센서 대기 중</div></div>
  <div class=card><h2>🚗 차량 <small style="font-weight:400;color:var(--dim)">!CAR · v1.23</small></h2>
   <table id=cartab></table>
-  <div class=sub style="margin-top:6px">주차 중엔 딥슬립 → 3분마다 비콘. <b>깨우기</b>는 주소지정 PING — 차가 PONG하고 30분간 깨어 있는다.</div></div>
+  <div class=sub style="margin-top:6px">주차 중엔 딥슬립 → 3분마다 비콘. 주행 중엔 비콘 없음(전환 때 1발) — 대신 HB로 살아 있음을 본다. <b>깨우기</b>는 주소지정 PING — 차가 PONG하고 30분간 깨어 있는다.</div></div>
  <div class=card><h2>🌀 팬 제어 (LoRa)</h2>
   <table id=fantab><tr><th>팬</th><th>duty</th><th>RPM</th><th>수신</th><th>OTA</th></tr></table>
   <div class=sub id=fanota style="margin-top:6px"></div>
@@ -1694,8 +1735,12 @@ if(c.parked&&c.parked_since)st+=` <small>(${age(c.parked_since)}부터)</small>`
 const env=(c.temp!=null?c.temp.toFixed(1)+'°C':'—')+' / '+(c.hum!=null?Math.round(c.hum)+'%':'—')+(c.hpa!=null?' / '+c.hpa+' hPa':'');
 const bat=c.vbat_mv!=null?`${c.pct}% <small>(${c.vbat_mv} mV${c.state==='D'?', 충전 중 과대':''})</small>`:'—';
 const lnk=`${c.hops==null?'?':c.hops===0?'직접':c.hops+'홉'} · ${c.rssi??'?'} dBm`;
-const stale=(Date.now()/1e3-c.ts)>400;
-carT.innerHTML+=`<tr${stale?' style="opacity:.55"':''}><td>${esc(cid)}</td><td>${st}</td><td>${env}</td><td>${bat}</td><td>${lnk}</td><td>${age(c.ts)} <small>· ${c.beacons}회</small></td><td><button type=button class=carwake data-id="${esc(cid)}" style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:4px 10px;cursor:pointer">깨우기</button></td></tr>`;}
+const nowS=Date.now()/1e3;const hbFresh=c.hb_ts&&(nowS-c.hb_ts)<180;
+const stale=(nowS-c.ts)>400&&!hbFresh;
+const alias=Object.entries(d.car_alias||{}).find(([k,v])=>v===cid);
+const seen=`!CAR ${age(c.ts)} <small>· ${c.beacons}회</small>`+(c.hb_ts?`<br><small>HB${alias?' '+esc(alias[0]):''} ${age(c.hb_ts)}${c.hb_rssi!=null?' · '+c.hb_rssi+' dBm':''}</small>`:'');
+if(!c.parked&&hbFresh)st+=' <small>(비콘 없음 · HB로 확인)</small>';
+carT.innerHTML+=`<tr${stale?' style="opacity:.55"':''}><td>${esc(cid)}</td><td>${st}</td><td>${env}</td><td>${bat}</td><td>${lnk}</td><td>${seen}</td><td><button type=button class=carwake data-id="${esc(cid)}" style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:4px 10px;cursor:pointer">깨우기</button></td></tr>`;}
 carT.querySelectorAll('button.carwake').forEach(b=>b.onclick=async()=>{
 try{const r=await fetch('/ping',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dst:b.dataset.id})});
 b.textContent=r.ok?'보냄':'실패';}catch(e){b.textContent='실패'}});
@@ -2717,6 +2762,10 @@ def make_handler(state, link, cfg):
                     with state._lock:
                         state.ping_seq = (state.ping_seq + 1) % 1000
                         seq = state.ping_seq
+                        state.ping_pending[seq] = (dst, time.time())
+                        for _old in [k for k, v in state.ping_pending.items()
+                                     if time.time() - v[1] > 60]:
+                            del state.ping_pending[_old]
                     line = f"PING\t{seq}\t{cfg['anchor_id']}\t{dst}"
                     send_l1_line(link, line, 3)
                     return self._json(200, {"ok": True, "sent": line})
@@ -2883,6 +2932,14 @@ def main():
     # (news.json / books.json live here — see cache_save).
     state.state_dir = var
     _cars, _age = cache_load(state, "cars")
+    # car_alias = CAR01=P01, CAR02=P02 — only needed until a wake-up PING
+    # has been answered once; the learned mapping is kept in cars.json.
+    for _pair in (cfg.get("car_alias", "") or "").split(","):
+        if "=" in _pair:
+            _k, _v = _pair.split("=", 1)
+            state.car_alias[_k.strip()] = _v.strip().upper()
+    if _cars and isinstance(_cars.get("alias"), dict):
+        state.car_alias.update(_cars["alias"])
     if _cars and isinstance(_cars.get("cars"), dict):
         state.cars = _cars["cars"]
         print(f"cars: restored {len(state.cars)} vehicle(s), {_age:.1f} h old",
@@ -2925,6 +2982,7 @@ def main():
             save_cars = state.cars_dirty
             state.cars_dirty = False
             cars_copy = json.loads(json.dumps(state.cars)) if save_cars else None
+            alias_copy = dict(state.car_alias)
         for dev in derived:
             dev = dict(dev, ts=ev["ts"])
             jsonl.write(dev)
@@ -2933,7 +2991,7 @@ def main():
             if dev["type"] == "car_hot":
                 print(f"car {dev['car']} cabin {dev['temp_c']} C — overheat flag", flush=True)
         if save_cars:
-            cache_save(state, "cars", {"cars": cars_copy})
+            cache_save(state, "cars", {"cars": cars_copy, "alias": alias_copy})
         # Router plane (v1.11): note reply headers from other routers (a
         # queued `*` reply of ours yields to them), record beacons, and
         # ignore pulls addressed to another router.
