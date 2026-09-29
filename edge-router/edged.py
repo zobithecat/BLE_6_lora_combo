@@ -317,6 +317,24 @@ class State:
                 if old.get("last_seen", 0) > n.get("last_seen", 0):
                     n.update(old)
 
+    # A parked car beacons every 180 s asleep, 300 s awake. Three missed
+    # beacons of the slower kind = it stopped: flat battery, or out of radio
+    # reach (the relay is the only path from the garage). The record keeps
+    # the last voltage and link so the two can be told apart afterwards.
+    CAR_SILENT_S = 3 * 300 + 60
+
+    def check_cars(self, now):
+        for cid, c in self.cars.items():
+            if not c.get("parked") or c.get("silent_since") or now - c["ts"] < self.CAR_SILENT_S:
+                continue
+            c["silent_since"] = c["ts"]
+            d = {"ts": c["ts"], "last_mv": c.get("vbat_mv"), "last_pct": c.get("pct"),
+                 "temp": c.get("temp"), "hops": c.get("hops"), "rssi": c.get("rssi"),
+                 "up_s": c.get("up_s")}
+            c["deaths"] = (c.get("deaths", []) + [d])[-20:]
+            self.pending_events.append(dict({"type": "car_silent", "car": cid}, **d))
+            self.cars_dirty = True
+
     def note_car(self, ev, now):
         """Observe only: an unauthenticated telemetry beacon triggers nothing.
         Firmware dedup (relay_seen_check, src+pktid) hands us one copy per
@@ -333,7 +351,29 @@ class State:
                    log=list(prev.get("log", [])),
                    parked_since=prev.get("parked_since"),
                    left_at=prev.get("left_at"),
-                   hb_ts=prev.get("hb_ts"), hb_rssi=prev.get("hb_rssi"))
+                   hb_ts=prev.get("hb_ts"), hb_rssi=prev.get("hb_rssi"),
+                   vmin=prev.get("vmin"), vmin_ts=prev.get("vmin_ts"),
+                   silent_since=None, deaths=list(prev.get("deaths", [])))
+        # Lowest battery reading while PARKED (driving is charging voltage,
+        # useless for the discharge curve). This is the calibration anchor:
+        # the last number a car sends before it stops is the closest we get
+        # to its brown-out voltage.
+        if row["parked"] and row["vbat_mv"] is not None and (
+                row["vmin"] is None or row["vbat_mv"] < row["vmin"]):
+            row["vmin"], row["vmin_ts"] = row["vbat_mv"], now
+            self.cars_dirty = True
+        if prev.get("silent_since"):
+            gap = now - prev["silent_since"]
+            self.pending_events.append({"type": "car_back", "car": c["id"],
+                                        "silent_s": round(gap), "vbat_mv": row["vbat_mv"]})
+            if row["deaths"]:
+                row["deaths"][-1]["back_ts"] = now
+                row["deaths"][-1]["back_mv"] = row["vbat_mv"]
+            self.cars_dirty = True
+        self.pending_events.append({"type": "car_vbat", "car": c["id"], "state": row["state"],
+                                    "flags": row["flags"], "vbat_mv": row["vbat_mv"],
+                                    "temp_c": row["temp"], "hops": row["hops"],
+                                    "rssi": row["rssi"], "up_s": row["up_s"], "t": now})
         del row["id"]
         # A transition is the event; the first sighting is not one — we
         # know the state, not when it began.
@@ -2003,7 +2043,10 @@ for(const[cid,c]of carE){
 let st=(c.parked?'주차':'주행')+(c.hot?' <b style="color:var(--bad,#e5534b)">과열</b>':'')+(c.low?' <b style="color:var(--warn,#d29922)">저전압</b>':'');
 if(c.parked&&c.parked_since)st+=` <small>(${age(c.parked_since)}부터)</small>`;
 const env=(c.temp!=null?c.temp.toFixed(1)+'°C':'—')+' / '+(c.hum!=null?Math.round(c.hum)+'%':'—')+(c.hpa!=null?' / '+c.hpa+' hPa':'');
-const bat=c.vbat_mv!=null?`${c.pct}% <small>(${c.vbat_mv} mV${c.state==='D'?', 충전 중 과대':''})</small>`:'—';
+let bat=c.vbat_mv!=null?`${c.pct}% <small>(${c.vbat_mv} mV${c.state==='D'?', 충전 중 과대':''})</small>`:'—';
+if(c.vmin!=null)bat+=`<br><small>최저 ${c.vmin} mV (${age(c.vmin_ts)}) · <a href="/car_vbat.csv?id=${esc(cid)}" style="color:var(--accent)">전압 기록 CSV</a></small>`;
+if(c.silent_since)st+=` <b style="color:#ff7b72">무응답 ${age(c.silent_since)}부터</b> <small>(마지막 ${c.vbat_mv??'?'} mV — 방전 또는 전파 두절)</small>`;
+const dd=(c.deaths||[]).filter(x=>x.last_mv!=null);if(dd.length)bat+=`<br><small>끊기기 직전 전압: ${dd.slice(-3).map(x=>x.last_mv+' mV').join(', ')}</small>`;
 const lnk=`${c.hops==null?'?':c.hops===0?'직접':c.hops+'홉'} · ${c.rssi??'?'} dBm`;
 const nowS=Date.now()/1e3;const hbFresh=c.hb_ts&&(nowS-c.hb_ts)<180;
 const stale=(nowS-c.ts)>400&&!hbFresh;
@@ -2482,6 +2525,26 @@ def cache_save(state, name, obj):
         print(f"cache: {name} save failed ({e})", flush=True)
 
 
+def car_vbat_append(state, dev):
+    """One row per !CAR into state_dir/vbat_<car>.csv — the discharge curve
+    for calibrating the percent table against this car's real cut-off."""
+    path = os.path.join(getattr(state, "state_dir", "/var/lib/edge-router"),
+                        f"vbat_{dev['car']}.csv")
+    try:
+        new = not os.path.exists(path)
+        with open(path, "a") as fh:
+            if new:
+                fh.write("time,state,flags,vbat_mv,temp_c,hops,rssi,up_s\n")
+            fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(dev['t']))},"
+                     f"{dev['state']},{dev['flags'] or ''},{dev['vbat_mv'] if dev['vbat_mv'] is not None else ''},"
+                     f"{dev['temp_c'] if dev['temp_c'] is not None else ''},"
+                     f"{dev['hops'] if dev['hops'] is not None else ''},"
+                     f"{dev['rssi'] if dev['rssi'] is not None else ''},"
+                     f"{dev['up_s'] if dev['up_s'] is not None else ''}\n")
+    except OSError as e:
+        print(f"cars: vbat log failed ({e})", flush=True)
+
+
 def cars_backfill(state, events_log, tail_bytes=4 * 1024 * 1024):
     """Replay the logged !CAR beacons (tail of the JSONL log, oldest first)
     into state.cars with their original timestamps. Derived events from the
@@ -2925,6 +2988,22 @@ def make_handler(state, link, cfg):
                     except ValueError:
                         pass
                 return
+            if self.path.startswith("/car_vbat.csv"):
+                cid = (self.path.split("id=", 1)[1] if "id=" in self.path else "P01").split("&")[0]
+                if not re.fullmatch(r"[A-Z][0-9A-F]{2}", cid):
+                    return self._json(400, {"error": "id"})
+                path = os.path.join(state.state_dir, f"vbat_{cid}.csv")
+                try:
+                    body = open(path, "rb").read()
+                except OSError:
+                    return self._json(404, {"error": "no data yet"})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", f"attachment; filename=vbat_{cid}.csv")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path == "/track.csv":
                 with state._lock:
                     rows = list(state.trail)
@@ -3303,12 +3382,16 @@ def main():
             mqtt.write(ev)
         # Events State derived while applying (car_in / car_out / car_hot).
         with state._lock:
+            state.check_cars(time.time())
             derived, state.pending_events = state.pending_events, []
             save_cars = state.cars_dirty
             state.cars_dirty = False
             cars_copy = json.loads(json.dumps(state.cars)) if save_cars else None
             alias_copy = dict(state.car_alias)
         for dev in derived:
+            if dev["type"] == "car_vbat":
+                car_vbat_append(state, dev)
+                continue
             dev = dict(dev, ts=ev["ts"])
             jsonl.write(dev)
             if mqtt:

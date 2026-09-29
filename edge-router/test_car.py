@@ -70,7 +70,7 @@ class CarTests(unittest.TestCase):
         feed(s, BEACON)
         s.pending_events.clear()
         feed(s, BEACON)                        # still parked, still hot
-        self.assertEqual([e["type"] for e in s.pending_events], ["car"])
+        self.assertEqual(sorted(e["type"] for e in s.pending_events), ["car", "car_vbat"])
         s.pending_events.clear()
         feed(s, "!CAR\tP01\tD\t30\t40\t-\t4150\t20\t2")
         self.assertIn("car_out", [e["type"] for e in s.pending_events])
@@ -163,6 +163,35 @@ class AliasTests(unittest.TestCase):
         feed(s, "PONG\t4\tFAN1", ttl=3)
         s.resolve_pongs(time.time() + 20)
         self.assertEqual(s.car_alias, {"CAR01": "P01"})
+
+
+class BatteryTests(unittest.TestCase):
+    def test_min_voltage_parked_only_and_silence_record(self):
+        s = edged.State("P10")
+        s.note_car({"text": "!CAR\tP01\tP\t20\t40\t-\t3700\t10\t1", "ttl": 2, "rssi": -84}, 1000.0)
+        s.note_car({"text": "!CAR\tP01\tD\t20\t40\t-\t3500\t20\t1", "ttl": 2, "rssi": -84}, 1100.0)
+        s.note_car({"text": "!CAR\tP01\tP\t20\t40\t-\t3590\t30\t1", "ttl": 2, "rssi": -84}, 1200.0)
+        c = s.cars["P01"]
+        self.assertEqual(c["vmin"], 3590)                  # the D reading is ignored
+        s.check_cars(1200.0 + 500)
+        self.assertNotIn("silent_since", [k for k, v in c.items() if v])  # not yet
+        s.check_cars(1200.0 + s.CAR_SILENT_S + 1)
+        c = s.cars["P01"]
+        self.assertEqual(c["silent_since"], 1200.0)
+        self.assertEqual(c["deaths"][-1]["last_mv"], 3590)
+        self.assertIn("car_silent", [e["type"] for e in s.pending_events])
+        s.pending_events.clear()
+        s.note_car({"text": "!CAR\tP01\tP\t20\t40\t-\t3900\t5\t1", "ttl": 3, "rssi": -50}, 9000.0)
+        self.assertIn("car_back", [e["type"] for e in s.pending_events])
+        self.assertIsNone(s.cars["P01"]["silent_since"])
+        self.assertEqual(s.cars["P01"]["deaths"][-1]["back_mv"], 3900)
+
+    def test_driving_car_is_never_silent(self):
+        s = edged.State("P10")
+        s.note_car({"text": "!CAR\tP01\tD\t20\t40\t-\t4100\t10\t1", "ttl": 3, "rssi": -50}, 0.0)
+        s.check_cars(100000.0)
+        self.assertFalse(s.cars["P01"].get("silent_since"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
