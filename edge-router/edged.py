@@ -268,9 +268,19 @@ class State:
 
     CAR_LOG_KEEP = 20
 
+    PONG_WINDOW_S = 12
+
     def note_pong(self, text, now):
-        """PONG<tab>seq<tab>name. If it answers an addressed PING we sent in
-        the last 30 s, the answering name belongs to that destination."""
+        """PONG<tab>seq<tab>name answering an addressed PING we sent: collect
+        every name that answers within PONG_WINDOW_S; resolve_pongs() learns
+        the alias only if exactly ONE name answered.
+
+        Taking the first answer was wrong. Nodes that ignore the <dst> field
+        (v1.21 defect — P10's own firmware and the fan both have it) answer
+        a PING meant for someone else with the same seq. 2026-09-29: the fan
+        answered a wake-up for P01 and was learned as the car, so the car
+        card showed the fan's HB as "car alive" while the car itself was out
+        of direct range."""
         p = text.split("\t")
         if len(p) < 3:
             return
@@ -278,11 +288,25 @@ class State:
             seq = int(p[1])
         except ValueError:
             return
-        hit = self.ping_pending.pop(seq, None)
-        if not hit or now - hit[1] > 30:
+        hit = self.ping_pending.get(seq)
+        if not hit or now - hit[1] > self.PONG_WINDOW_S:
             return
-        dst, name = hit[0], p[2].strip()
-        if name and self.car_alias.get(name) != dst:
+        hit[2].add(p[2].strip())
+
+    def resolve_pongs(self, now):
+        for seq, (dst, sent, names) in list(self.ping_pending.items()):
+            if now - sent <= self.PONG_WINDOW_S:
+                continue
+            del self.ping_pending[seq]
+            names.discard("")
+            if len(names) != 1:
+                continue            # nobody, or ambiguous: learn nothing
+            name = names.pop()
+            # A single answer is still not proof: with the car out of range,
+            # the fan alone answered. So a car keeps the first name it was
+            # learned under; only the config (car_alias) can change it.
+            if any(v == dst for v in self.car_alias.values()):
+                continue
             self.car_alias[name] = dst
             self.cars_dirty = True
             # Before we knew the name, a sleeping car's !CAR kept a row under
@@ -292,8 +316,6 @@ class State:
                 n = self.lora_neighbours.setdefault(name, {})
                 if old.get("last_seen", 0) > n.get("last_seen", 0):
                     n.update(old)
-            if dst in self.cars:
-                self.cars[dst]["hb_ts"] = now
 
     def note_car(self, ev, now):
         """Observe only: an unauthenticated telemetry beacon triggers nothing.
@@ -310,7 +332,8 @@ class State:
                    beacons=prev.get("beacons", 0) + 1,
                    log=list(prev.get("log", [])),
                    parked_since=prev.get("parked_since"),
-                   left_at=prev.get("left_at"))
+                   left_at=prev.get("left_at"),
+                   hb_ts=prev.get("hb_ts"), hb_rssi=prev.get("hb_rssi"))
         del row["id"]
         # A transition is the event; the first sighting is not one — we
         # know the state, not when it began.
@@ -396,6 +419,8 @@ class State:
     def apply(self, ev):
         now = time.time()
         with self._lock:
+            if self.ping_pending:
+                self.resolve_pongs(now)
             self.counters[ev["type"]] = self.counters.get(ev["type"], 0) + 1
             t = ev["type"]
             if t == "boot":
@@ -3061,10 +3086,7 @@ def make_handler(state, link, cfg):
                     with state._lock:
                         state.ping_seq = (state.ping_seq + 1) % 1000
                         seq = state.ping_seq
-                        state.ping_pending[seq] = (dst, time.time())
-                        for _old in [k for k, v in state.ping_pending.items()
-                                     if time.time() - v[1] > 60]:
-                            del state.ping_pending[_old]
+                        state.ping_pending[seq] = (dst, time.time(), set())
                     line = f"PING\t{seq}\t{cfg['anchor_id']}\t{dst}"
                     send_l1_line(link, line, 3)
                     return self._json(200, {"ok": True, "sent": line})

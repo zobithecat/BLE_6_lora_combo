@@ -123,8 +123,9 @@ class AliasTests(unittest.TestCase):
         import time
         s = edged.State("P10")
         feed(s, "!CAR\tP01\tD\t26.7\t45.1\t-\t4017\t135\t2", ttl=3)
-        s.ping_pending[7] = ("P01", time.time())
+        s.ping_pending[7] = ("P01", time.time(), set())
         feed(s, "PONG\t7\tCAR01", ttl=3)
+        s.resolve_pongs(time.time() + 20)
         self.assertEqual(s.car_alias, {"CAR01": "P01"})
         s.cars["P01"].pop("hb_ts", None)
         s.apply(edged.parse_line('I: <<< beacon from "CAR01" (reported rssi -16 dBm)'))
@@ -140,6 +141,28 @@ class AliasTests(unittest.TestCase):
         feed(s, "PONG\t9\tE01", ttl=3)
         self.assertEqual(s.car_alias, {})
 
+    def test_two_answers_teach_nothing(self):
+        # 2026-09-29: the fan (FAN1) answered a wake-up meant for P01 with
+        # the same seq, and was learned as the car.
+        import time
+        s = edged.State("P10")
+        s.car_alias = {"CAR01": "P01"}
+        s.ping_pending[3] = ("P01", time.time(), set())
+        feed(s, "PONG\t3\tFAN1", ttl=3)
+        feed(s, "PONG\t3\tCAR01", ttl=3)
+        s.resolve_pongs(time.time() + 20)
+        self.assertEqual(s.car_alias, {"CAR01": "P01"})
+
+    def test_lone_wrong_answer_does_not_replace_the_car(self):
+        # The car is out of range and only the fan answers: one answer, but
+        # the wrong one. A car keeps the name it was first learned under.
+        import time
+        s = edged.State("P10")
+        s.car_alias = {"CAR01": "P01"}
+        s.ping_pending[4] = ("P01", time.time(), set())
+        feed(s, "PONG\t4\tFAN1", ttl=3)
+        s.resolve_pongs(time.time() + 20)
+        self.assertEqual(s.car_alias, {"CAR01": "P01"})
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
