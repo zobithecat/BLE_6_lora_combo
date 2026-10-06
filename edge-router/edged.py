@@ -685,8 +685,12 @@ class JsonlSink:
 # millivolts; percent is the receiver's derivation, same table as E01).
 _LIPO = [(4200, 100), (4150, 95), (4110, 90), (4080, 85), (4020, 80), (3980, 75),
          (3950, 70), (3910, 65), (3870, 60), (3850, 55), (3840, 50), (3820, 45),
-         (3800, 40), (3790, 35), (3770, 30), (3750, 25), (3730, 20), (3710, 15),
-         (3690, 10), (3610, 5), (3270, 0)]
+         (3800, 40), (3790, 35), (3770, 30), (3750, 25), (3730, 20),
+         # Below 3.7 V re-fitted from CAR01's death on 2026-10-06: it sat near
+         # 3.37 V for hours, then fell from 3200 to 2806 mV in 25 minutes and
+         # went quiet before the next beacon. 0 % sits just above that
+         # cut-off; the 3.3-3.4 V plateau means 'under an hour left'.
+         (3610, 15), (3450, 10), (3300, 5), (2850, 0)]
 
 
 def lipo_pct(mv):

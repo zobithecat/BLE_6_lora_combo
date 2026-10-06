@@ -32,8 +32,15 @@ class CarTests(unittest.TestCase):
     def test_lipo_table_edges(self):
         self.assertEqual(edged.lipo_pct(4300), 100)
         self.assertEqual(edged.lipo_pct(4200), 100)
-        self.assertEqual(edged.lipo_pct(3270), 0)
-        self.assertEqual(edged.lipo_pct(3000), 0)
+        self.assertEqual(edged.lipo_pct(2850), 0)
+        self.assertEqual(edged.lipo_pct(2500), 0)
+        # CAR01's measured end: hours near 3.37 V, dead 25 min after 3.2 V
+        self.assertLessEqual(edged.lipo_pct(3371), 8)
+        self.assertLessEqual(edged.lipo_pct(3200), 4)
+        self.assertEqual(edged.lipo_pct(2806), 0)
+        # monotonic, no step up on the way down
+        pcts = [edged.lipo_pct(mv) for mv in range(4200, 2800, -10)]
+        self.assertEqual(pcts, sorted(pcts, reverse=True))
 
     def test_unknown_flag_and_trailing_field(self):
         c = edged.parse_car("!CAR\tP01\tDXL\t25\t40\t-\t-\t10\t0\tFUTURE\tMORE")
