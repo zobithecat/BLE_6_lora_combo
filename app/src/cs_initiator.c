@@ -1221,6 +1221,46 @@ static bool still_connected(void)
 		}                                                                                  \
 	} while (0)
 
+#if defined(CONFIG_BT_MESH) && !defined(CONFIG_APP_CS_ROLE_DUAL)
+/* Hand the scanner to Bluetooth Mesh for gap_s. This is the single-role
+ * anchor's ONLY mesh receive window (the SDC gives the mesh scanner no air
+ * while we scan for reflectors or hold a CS link), so it runs both after a
+ * CS visit and after a scan that found nobody — measured 2026-10-07: over
+ * three days every remote heartbeat P10 heard sat 1 s into a post-visit
+ * gap, and with no reflector around it heard nothing at all, chat included.
+ *
+ * Two traps here, both hit on hardware: (a) the scan module's filters hook
+ * the shared scan callbacks, so the reflector can match inside MESH's scan
+ * and auto-reconnect mid-gap — tolerated, session_run's entry re-checks
+ * still_connected() so the early connect is picked up instead of
+ * deadlocking; (b) disabling the filters instead is WORSE: no filters means
+ * everything matches, and connect_if_match then latches onto whatever
+ * random neighbour advertises first.
+ */
+static void mesh_window(uint32_t gap_s)
+{
+	int bt_mesh_scan_enable(void);
+
+	bt_scan_update_connect_if_match(false);
+	/* Whatever scan is active (the scan module auto-resumes after a
+	 * disconnect) must stop FIRST, or bt_mesh_scan_enable() returns
+	 * -EALREADY and the whole gap is silently deaf. Log the result —
+	 * a swallowed error here cost half an evening.
+	 */
+	(void)bt_le_scan_stop();
+	int err = bt_mesh_scan_enable();
+
+	if (err) {
+		LOG_WRN("mesh scan enable failed (err %d)", err);
+	} else {
+		LOG_INF("sweep: mesh listening");
+	}
+	k_sleep(K_SECONDS(gap_s));
+	(void)bt_le_scan_stop();
+	bt_scan_update_connect_if_match(true);
+}
+#endif
+
 static int session_run(void)
 {
 	int err;
@@ -1238,6 +1278,17 @@ static int session_run(void)
 		 */
 		if (k_sem_take(&sem_connected,
 			       K_SECONDS(evac_target[0] ? CS_DUAL_EVAC_SCAN_S : CS_DUAL_SCAN_S)) != 0) {
+			return -ETIMEDOUT;
+		}
+		if (!still_connected()) {
+			return -ENOTCONN;
+		}
+#elif defined(CONFIG_BT_MESH)
+		/* Scan in sweep-sized slices: the thread loop opens a mesh window
+		 * after each empty one, so an anchor with no reflector in range
+		 * is not mesh-deaf forever.
+		 */
+		if (k_sem_take(&sem_connected, K_SECONDS(sweep_connected_s)) != 0) {
 			return -ETIMEDOUT;
 		}
 		if (!still_connected()) {
@@ -1490,31 +1541,7 @@ static int session_run(void)
 			return 0;
 		}
 
-		/* Hand the scanner to mesh for the whole gap. Two traps here,
-		 * both hit on hardware: (a) the scan module's filters hook the
-		 * shared scan callbacks, so the reflector can match inside
-		 * MESH's scan and auto-reconnect mid-gap — that is tolerated,
-		 * session_run's entry re-checks still_connected() so the early
-		 * connect is picked up instead of deadlocking; (b) disabling
-		 * the filters instead is WORSE: no filters means everything
-		 * matches, and connect_if_match then latches onto whatever
-		 * random neighbour advertises first.
-		 */
-		/* Whatever scan is active (the scan module auto-resumes after a
-		 * disconnect) must stop FIRST, or bt_mesh_scan_enable() returns
-		 * -EALREADY and the whole gap is silently deaf. Log the result —
-		 * a swallowed error here cost half an evening.
-		 */
-		(void)bt_le_scan_stop();
-		err = bt_mesh_scan_enable();
-		if (err) {
-			LOG_WRN("mesh scan enable failed (err %d)", err);
-		} else {
-			LOG_INF("sweep: mesh listening");
-		}
-		k_sleep(K_SECONDS(gap_s));
-		(void)bt_le_scan_stop();
-		bt_scan_update_connect_if_match(true);
+		mesh_window(gap_s);
 	}
 	return 0;
 #else
@@ -1578,6 +1605,12 @@ static void cs_initiator_thread(void *p1, void *p2, void *p3)
 				k_sem_take(&sem_disconnected, K_SECONDS(5));
 			}
 		}
+#if defined(CONFIG_BT_MESH) && !defined(CONFIG_APP_CS_ROLE_DUAL)
+		if (err == -ETIMEDOUT) {
+			/* Nobody to measure: still give the mesh its turn. */
+			mesh_window(sweep_gap_s);
+		}
+#endif
 
 #if defined(CONFIG_APP_CS_ROLE_DUAL)
 		/* End of the initiate turn: stop matching, stop scanning, and make
