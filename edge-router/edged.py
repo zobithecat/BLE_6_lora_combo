@@ -108,6 +108,13 @@ PATTERNS = [
     ("sys_applied",
      re.compile(r"I: sweep retuned: (\d+) s connected / (\d+) s mesh gap"),
      lambda m: {"connected_s": int(m[1]), "gap_s": int(m[2])}),
+    # Last: any warning or error the rules above did not claim. The board's
+    # "mesh MSG send starved" / "send failed" lines live here - without them
+    # a chat message that never left the board looks exactly like one the
+    # far side missed.
+    ("console_warn",
+     re.compile(r"^([WE]): (.+)$"),
+     lambda m: {"level": m[1], "text": m[2].strip()}),
 ]
 
 # Text payloads of lora_message that are themselves structured.
