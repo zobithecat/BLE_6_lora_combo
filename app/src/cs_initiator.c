@@ -1255,6 +1255,14 @@ static void mesh_window(uint32_t gap_s)
 	} else {
 		LOG_INF("sweep: mesh listening");
 	}
+#if defined(CONFIG_APP_MESH_STUB)
+	/* Our receipts, chat resends and heartbeat go out now, while the
+	 * reflector we just released is between links and listening too.
+	 */
+	extern void mesh_stub_kick(void);
+
+	mesh_stub_kick();
+#endif
 	k_sleep(K_SECONDS(gap_s));
 	(void)bt_le_scan_stop();
 	bt_scan_update_connect_if_match(true);

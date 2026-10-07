@@ -116,6 +116,45 @@ K_MSGQ_DEFINE(ack_q, sizeof(struct msg_ack), 8, 4);
 
 static K_SEM_DEFINE(mhb_kick_sem, 0, 1);
 
+/* The one chat message in flight. A group send gets no transport retry,
+ * and every node on this bench listens to the mesh in short windows (the
+ * anchor: 8 s in every 18, measured 2026-10-07), so a single send lands
+ * less than half the time. The heartbeat thread resends it in each of its
+ * windows until an OP_ACK for that id arrives or the tries run out.
+ */
+#define CHAT_TRIES 4
+
+static struct {
+	uint16_t id;
+	char text[MSG_MAX_BYTES + 1];
+	size_t len;
+	uint8_t tries;
+	bool acked;
+} chat;
+static K_MUTEX_DEFINE(chat_lock);
+
+/* (sender, id) pairs already delivered, so a peer's resend is receipted
+ * again (its first receipt is what got lost) but not shown twice.
+ */
+static struct {
+	uint16_t addr;
+	uint16_t id;
+} seen[8];
+static uint8_t seen_next;
+
+static bool seen_before(uint16_t addr, uint16_t id)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(seen); i++) {
+		if (seen[i].addr == addr && seen[i].id == id) {
+			return true;
+		}
+	}
+	seen[seen_next].addr = addr;
+	seen[seen_next].id = id;
+	seen_next = (seen_next + 1) % ARRAY_SIZE(seen);
+	return false;
+}
+
 static int msg_recv(const struct bt_mesh_model *model, struct bt_mesh_msg_ctx *ctx,
 		    struct net_buf_simple *buf)
 {
@@ -132,8 +171,16 @@ static int msg_recv(const struct bt_mesh_model *model, struct bt_mesh_msg_ctx *c
 
 	memcpy(text, buf->data, n);
 	text[n] = '\0';
-	LOG_INF("<<< mesh MSG #%u from 0x%04X (ttl %u, rssi %d): %s", id, ctx->addr,
-		ctx->recv_ttl, ctx->recv_rssi, text);
+	if (ctx->addr != own_addr() && seen_before(ctx->addr, id)) {
+		/* Not the "<<< mesh MSG ... (ttl" shape on purpose: the daemon
+		 * must not show it as a new message.
+		 */
+		LOG_INF("<<< mesh MSG #%u from 0x%04X again - our receipt was lost, re-acking",
+			id, ctx->addr);
+	} else {
+		LOG_INF("<<< mesh MSG #%u from 0x%04X (ttl %u, rssi %d): %s", id, ctx->addr,
+			ctx->recv_ttl, ctx->recv_rssi, text);
+	}
 
 	if (ctx->addr != own_addr()) { /* no receipts for our own loopback */
 		struct msg_ack ack = { .id = id, .dst = ctx->addr, .tries = 0 };
@@ -162,6 +209,9 @@ static int ack_recv(const struct bt_mesh_model *model, struct bt_mesh_msg_ctx *c
 	uint16_t id = net_buf_simple_pull_le16(buf);
 
 	LOG_INF("<<< mesh ACK #%u from 0x%04X (rssi %d)", id, ctx->addr, ctx->recv_rssi);
+	if (id == chat.id) {
+		chat.acked = true; /* one receipt is enough: stop resending */
+	}
 	return 0;
 }
 
@@ -349,6 +399,18 @@ int mesh_stub_send_text(const char *text)
 	uint16_t id = ++msg_id_counter;
 	int err = 0;
 
+	/* Arm the resend slot first; a new message replaces whatever was
+	 * still in flight (the dashboard shows the receipts, so the sender
+	 * knows what did not get through).
+	 */
+	k_mutex_lock(&chat_lock, K_FOREVER);
+	chat.id = id;
+	memcpy(chat.text, text, len);
+	chat.len = len;
+	chat.tries = 0;
+	chat.acked = false;
+	k_mutex_unlock(&chat_lock);
+
 	/* Retry through starvation, but do NOT run adv recovery from here: the
 	 * heartbeat watchdog is the single recovery agent. Two threads racing
 	 * bt_mesh_suspend/resume left the advertiser half-enabled on hardware
@@ -370,8 +432,46 @@ int mesh_stub_send_text(const char *text)
 	} else {
 		LOG_INF(">>> mesh MSG #%u -> 0x%04X (%u bytes)", id, MHB_GROUP_ADDR,
 			(unsigned int)len);
+		k_mutex_lock(&chat_lock, K_FOREVER);
+		if (chat.id == id) {
+			chat.tries = 1;
+		}
+		k_mutex_unlock(&chat_lock);
 	}
 	return err;
+}
+
+/* Resend the chat message in flight, once per heartbeat window, until a
+ * receipt arrives or CHAT_TRIES sends have gone out.
+ */
+static void chat_resend(void)
+{
+	k_mutex_lock(&chat_lock, K_FOREVER);
+	if (chat.len == 0) {
+		goto out;
+	}
+	if (chat.acked) {
+		chat.len = 0;
+		goto out;
+	}
+	if (chat.tries >= CHAT_TRIES) {
+		LOG_WRN("mesh MSG #%u: no receipt after %u sends, giving up", chat.id,
+			CHAT_TRIES);
+		chat.len = 0;
+		goto out;
+	}
+
+	int err = msg_send_once(chat.id, chat.text, chat.len);
+
+	if (err == 0) {
+		chat.tries++;
+		LOG_INF(">>> mesh MSG #%u resent (%u/%u)", chat.id, chat.tries, CHAT_TRIES);
+	} else if (err != -ENOBUFS && err != -ENOMEM) {
+		LOG_WRN("mesh MSG #%u resend failed (err %d)", chat.id, err);
+		chat.len = 0;
+	} /* starved: try again next window */
+out:
+	k_mutex_unlock(&chat_lock);
 }
 
 /* TX-starvation watchdog. The SDC can eat an advertising-completion event
@@ -443,6 +543,8 @@ static void mhb_thread(void *p1, void *p2, void *p3)
 				LOG_INF(">>> mesh ACK #%u -> 0x%04X", ack.id, ack.dst);
 			}
 		}
+
+		chat_resend();
 
 		const char *id = node_cfg_node_id();
 
