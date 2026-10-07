@@ -78,6 +78,12 @@ PATTERNS = [
     ("mesh_tx",
      re.compile(r'I: >>> mesh MHB "(.+?)" -> 0x([0-9A-Fa-f]{1,4})'),
      lambda m: {"id": m[1], "group": int(m[2], 16)}),
+    # The anchor's only mesh receive window opening (8 s). Logged so the
+    # cadence can be checked from the event log - it must keep coming with
+    # no reflector in range (fixed 2026-10-07).
+    ("mesh_window",
+     re.compile(r"I: sweep: mesh listening"),
+     lambda m: {}),
     ("ble_connected",
      re.compile(r"I: connected to (\S+ \(\w+\)) \(err 0x([0-9A-Fa-f]{2})\)"),
      lambda m: {"peer": m[1], "err": int(m[2], 16)}),
