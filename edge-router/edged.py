@@ -113,7 +113,7 @@ PATTERNS = [
     # a chat message that never left the board looks exactly like one the
     # far side missed.
     ("console_warn",
-     re.compile(r"^([WE]): (.+)$"),
+     re.compile(r"^([WE]): (?!all subevents in ranging counter)(.+)$"),
      lambda m: {"level": m[1], "text": m[2].strip()}),
 ]
 
