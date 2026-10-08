@@ -70,6 +70,37 @@ west build ... -- "-DEXTRA_CONF_FILE=reflector.conf;mesh-test.conf"
 
 ---
 
+## 폰 대시보드 (BLE_LINK.md Profile B) — 2026-10-08
+
+네이티브 앱 **[v-mesh-coordinator](https://github.com/zobithecat/v-mesh-coordinator)**(iOS/Android)가
+이 노드에도 붙는다. 전송층은 [BLE_6_lora_combo-seeeed](../BLE_6_lora_combo-seeeed)의
+`ble_dash.c`를 그대로 가져왔고(Nordic UART Service, JSON 라인, **별도 Bluetooth identity**로
+`PAGER-<id>` 광고), 프로토콜층 `dash.c`는 이 저장소의 구형 `lora_link` API에 맞춰 다시 썼다.
+CS 링크와 폰 링크는 identity와 역할로 구분한다 — initiator 쪽은 central 링크만, reflector 쪽은
+기본 identity의 peripheral 링크만 자기 것으로 본다 (`conn_is_mine`). `lora-only` 빌드엔 들어가지 않는다.
+
+| 역할 | 추가된 BT 설정 |
+| --- | --- |
+| initiator | `BT_PERIPHERAL`, `BT_MAX_CONN=2`, `BT_ID_MAX=2`, `BT_EXT_ADV` |
+| reflector | `BT_MAX_CONN=2`, `BT_ID_MAX=2`, `BT_EXT_ADV` |
+| dual | `BT_MAX_CONN=3`, `BT_CTLR_SDC_PERIPHERAL_COUNT=2`(reflect 턴에 CS 피어 + 폰), `BT_ID_MAX=2` |
+| mesh-test | 광고 세트 3 → 4 (대시보드 identity 몫) |
+
+`hello.kind = "anchor"`로 앱이 이 노드를 알아보고 CS 카드를 그린다. 구형 `lora_link`는 봉투
+정보를 콜백에 안 넘기므로 수신 채팅의 `from`은 `?`, RSSI/SNR은 링크의 마지막 값, 홉은 마지막 ttl에서
+계산한 값이다. 노드 테이블은 HB 이웃만(`prssi` = 상대가 우리를 들은 세기).
+
+| 명령 (폰 → 노드) | |
+| --- | --- |
+| `GET` `MSG <text>` `ID <name>` `BCN` | Profile B 그대로 (`BCN` = HB 즉시, `MSG`는 `[이름] ` 접두 후 송신) |
+| **`CSCAL <true_m>` / `CSCAL clear`** | **CS 거리 보정.** 두 노드를 아는 거리(1 m)에 두고 방문이 2회 이상 끝난 뒤 보내면, 최근 120 s 동안 그 피어에게 잰 raw ifft의 중앙값 − 참값을 cm로 settings(ZMS)에 저장하고 이후 모든 ifft/phase-slope에서 뺀다(rtt는 그대로). `t:"cfg"`로 `cs_cal_cm`·`samples`·`peer` 응답. reflector는 재지 않으므로 `err` — 셸은 `pager cscal <m>|clear|show` |
+| **`TIME <epoch_s>`** | 폰의 시계. `epoch − uptime`으로 기억해 `st.time`에 보이고 `!TM`(PROTOCOL v1.25)으로 600 s마다 + 설정 직후 1회 방송 (`src=P`) |
+| **`NODEID <id>`** | 라우팅 id 저장 (`[A-Z][0-9A-F]{2}`, 재부팅 후 BLE 이름·메시 주소 반영) |
+| **`EVAC <id>` / `EVAC off`**, **`TAG on|off`** | 셸의 `pager evac` / `pager tag`와 같음 |
+
+`t:"cs"` 이벤트(방문 하나: `peer` `ifft` `ps` `rtt` **`raw`**)는 폰이 켜져 있는 동안 CS 보정 화면의
+재료가 된다. 보정값은 `pager cs`에도 `(raw … m, offset … cm)`로 찍힌다.
+
 ## 하드웨어
 
 핀 매핑, 데이터시트가 자기모순인 지점, 크리스털 구성은 전부

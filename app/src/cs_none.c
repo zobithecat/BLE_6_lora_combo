@@ -8,6 +8,7 @@
 
 #include "cs_ranging.h"
 
+#include <errno.h>
 #include <stdio.h>
 
 #include <zephyr/kernel.h>
@@ -44,6 +45,22 @@ bool cs_ranging_best_distance(float *out_m)
 {
 	ARG_UNUSED(out_m);
 	return false;
+}
+
+int cs_ranging_calibrate(float true_m, char *peer_out, size_t peer_sz, int *samples_out,
+			 int *offset_cm_out)
+{
+	ARG_UNUSED(true_m);
+	ARG_UNUSED(peer_out);
+	ARG_UNUSED(peer_sz);
+	ARG_UNUSED(samples_out);
+	ARG_UNUSED(offset_cm_out);
+	return -ENOTSUP;
+}
+
+int cs_ranging_cal_cm(void)
+{
+	return 0;
 }
 
 void cs_ranging_status(char *out, size_t out_sz)

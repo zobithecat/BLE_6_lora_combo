@@ -51,14 +51,13 @@ static atomic_t peer_connected;
 /* See cs_initiator.c: on a dual node both halves hear about every link. */
 static bool conn_is_mine(struct bt_conn *conn)
 {
-#if defined(CONFIG_APP_CS_ROLE_DUAL)
+	/* A phone on the BLE dashboard is a peripheral link too; it arrives on
+	 * the dashboard's own identity, ranging peers on the default one.
+	 */
 	struct bt_conn_info info;
 
-	return bt_conn_get_info(conn, &info) == 0 && info.role == BT_CONN_ROLE_PERIPHERAL;
-#else
-	ARG_UNUSED(conn);
-	return true;
-#endif
+	return bt_conn_get_info(conn, &info) == 0 && info.role == BT_CONN_ROLE_PERIPHERAL &&
+	       info.id == BT_ID_DEFAULT;
 }
 
 /* The advertised name carries this node's id — "CSR-P12" — because with more
@@ -459,6 +458,22 @@ bool cs_ranging_distance(struct cs_distance *out)
 	ARG_UNUSED(out);
 	/* Only the initiator runs the distance engine. */
 	return false;
+}
+
+int cs_ranging_calibrate(float true_m, char *peer_out, size_t peer_sz, int *samples_out,
+			 int *offset_cm_out)
+{
+	ARG_UNUSED(true_m);
+	ARG_UNUSED(peer_out);
+	ARG_UNUSED(peer_sz);
+	ARG_UNUSED(samples_out);
+	ARG_UNUSED(offset_cm_out);
+	return -ENOTSUP; /* a reflector measures nothing; calibrate the initiator */
+}
+
+int cs_ranging_cal_cm(void)
+{
+	return 0;
 }
 
 bool cs_ranging_take_result(struct cs_sweep_result *out)

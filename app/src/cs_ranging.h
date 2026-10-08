@@ -33,9 +33,27 @@ struct cs_distance {
  * whose firmware predates "CSR-<id>" advertising).
  */
 struct cs_sweep_result {
-	struct cs_distance d;
+	struct cs_distance d;   /* calibrated: ifft/phase_slope minus the stored offset */
+	struct cs_distance raw; /* as the engine produced them */
 	char peer[8];
 };
+
+/* Distance calibration. Two nodes are placed at a known distance (1 m), a
+ * few visits are measured, and the node that measures stores
+ *   offset_cm = median(raw ifft of the recent visits to that peer) − true
+ * and subtracts it from every ifft / phase-slope estimate it reports from
+ * then on (rtt is left alone — different physics, different bias). Uses the
+ * visits of the last 120 s to the most recently measured peer; needs at
+ * least two. Persisted via node_cfg. true_m < 0 clears the offset.
+ *   0        stored; *peer_out / *samples_out / *offset_cm_out filled
+ *   -ENODATA no finished visit yet      -EAGAIN   only one visit so far
+ *   -EINVAL  true_m outside 0.1..100 m  -ENOTSUP  this build cannot measure
+ */
+int cs_ranging_calibrate(float true_m, char *peer_out, size_t peer_sz, int *samples_out,
+			 int *offset_cm_out);
+
+/* The stored offset in centimetres (0 = none). */
+int cs_ranging_cal_cm(void);
 
 /* Hands out each finished visit exactly once — the uplinks report per visit,
  * not per timer tick. False when nothing new, and always on non-initiator
