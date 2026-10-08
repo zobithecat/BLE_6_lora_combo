@@ -925,7 +925,15 @@ static void security_changed(struct bt_conn *conn, bt_security_t level, enum bt_
 	bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
 
 	if (err) {
-		LOG_ERR("security failed: %s level %u err %d", addr, level, err);
+		/* The link stays up after a failed pairing, and the worker is
+		 * parked in AWAIT(&sem_security) with no timeout: P10 sat in
+		 * exactly that for an hour on 2026-10-08 (P50 refused pairing,
+		 * reason 0x8), deaf to CS and mesh alike. Drop the link; the
+		 * disconnect callback releases the worker and it rescans.
+		 */
+		LOG_ERR("security failed: %s level %u err %d - dropping the link", addr, level,
+			err);
+		(void)bt_conn_disconnect(conn, BT_HCI_ERR_AUTH_FAIL);
 		return;
 	}
 
