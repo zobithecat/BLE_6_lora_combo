@@ -244,6 +244,39 @@ bool ble_dash_owns(struct bt_conn *conn)
 	return info.role == BT_CONN_ROLE_PERIPHERAL && info.id == dash_id;
 }
 
+/* A phone connects at its own 15-30 ms interval, and that steals the radio
+ * from Channel Sounding: with a phone on each node every CS procedure died
+ * ("all subevents aborted", 2026-10-08, three phones attached, zero
+ * distances for an hour). The dashboard needs no bandwidth to speak of, so
+ * ask the phone for a 200-300 ms interval a moment after it connects; the
+ * CS link's 20 ms events and 16 ms subevents then fit between its slots.
+ * Within iOS's rules (min >= 15 ms, max >= min + 15, timeout >= 6 s).
+ */
+static void param_work_fn(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	k_spinlock_key_t key = k_spin_lock(&conn_lock);
+	struct bt_conn *c = (dash_conn != NULL) ? bt_conn_ref(dash_conn) : NULL;
+
+	k_spin_unlock(&conn_lock, key);
+	if (c == NULL) {
+		return;
+	}
+
+	int err = bt_conn_le_param_update(
+		c, BT_LE_CONN_PARAM(160, 240, 0, BT_GAP_MS_TO_CONN_TIMEOUT(6000)));
+
+	if (err && err != -EALREADY) {
+		LOG_WRN("phone link interval update failed (err %d)", err);
+	} else {
+		LOG_INF("phone link asked for a 200-300 ms interval");
+	}
+	bt_conn_unref(c);
+}
+
+static K_WORK_DELAYABLE_DEFINE(param_work, param_work_fn);
+
 static void connected(struct bt_conn *conn, uint8_t err)
 {
 	if (err || !ble_dash_owns(conn)) {
@@ -265,6 +298,7 @@ static void connected(struct bt_conn *conn, uint8_t err)
 	dash_conn = bt_conn_ref(conn);
 	k_spin_unlock(&conn_lock, key);
 	LOG_INF("phone connected");
+	k_work_schedule(&param_work, K_SECONDS(1));
 }
 
 static void disconnected(struct bt_conn *conn, uint8_t reason)
