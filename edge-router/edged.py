@@ -84,6 +84,14 @@ PATTERNS = [
     ("mesh_window",
      re.compile(r"I: sweep: mesh listening"),
      lambda m: {}),
+    # The steps of a CS visit between 'cs peer' and the first distance, so a
+    # visit that yields no distance shows where it stalled (2026-10-08).
+    ("cs_setup",
+     re.compile(r"I: ((?:security changed|MTU exchange success|Ranging Service discovered|"
+                r"RAS feature bits|CS capability exchange completed|CS config \d+ created|"
+                r"CS security enabled|CS procedures (?:enabled|disabled)|reflector found|"
+                r"sweep result|sweep: releasing|tag mode|cs calibrated).*)"),
+     lambda m: {"text": m[1].strip()}),
     ("ble_connected",
      re.compile(r"I: connected to (\S+ \(\w+\)) \(err 0x([0-9A-Fa-f]{2})\)"),
      lambda m: {"peer": m[1], "err": int(m[2], 16)}),
