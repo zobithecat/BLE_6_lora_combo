@@ -108,6 +108,20 @@ static void connected_cb(struct bt_conn *conn, uint8_t err)
 		return;
 	}
 
+	if (connection != NULL) {
+		/* A second initiator while one ranging link is up (three dual
+		 * nodes, 2026-10-08): overwriting `connection` leaked the first
+		 * link's reference, and its disconnect then unreffed the SECOND
+		 * link - whose refcount hit zero under the RAS responder and
+		 * panicked the node ("BT RAS RRSP WQ", bt_conn_ref assert).
+		 * One link at a time; the other initiator retries after its
+		 * own backoff.
+		 */
+		LOG_WRN("second ranging link from %s while one is up - dropping it", addr);
+		(void)bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+		return;
+	}
+
 	connection = bt_conn_ref(conn);
 	atomic_set(&peer_connected, 1);
 	k_sem_give(&sem_connected);
@@ -119,7 +133,13 @@ static void disconnected_cb(struct bt_conn *conn, uint8_t reason)
 		return;
 	}
 
-	ARG_UNUSED(conn);
+	if (conn != connection) {
+		/* A link we never took - the dropped second initiator above, or
+		 * one that failed to establish. Nothing of ours to release.
+		 */
+		LOG_INF("other ranging link gone (reason 0x%02X)", reason);
+		return;
+	}
 
 	LOG_INF("disconnected (reason 0x%02X)", reason);
 
