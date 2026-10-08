@@ -37,9 +37,13 @@
 #define cs_ranging_on_target     csi_on_target
 #define cs_ranging_set_tag       csi_set_tag
 #define cs_ranging_tag           csi_tag
+#define cs_ranging_calibrate     csi_calibrate
+#define cs_ranging_cal_cm        csi_cal_cm
 #endif
 
 #include "lora_link.h"
+
+static bool raw_distance(struct cs_distance *out);
 
 #include <errno.h>
 #include <math.h>
@@ -112,14 +116,14 @@ static atomic_t peer_connected;
  */
 static bool conn_is_mine(struct bt_conn *conn)
 {
-#if defined(CONFIG_APP_CS_ROLE_DUAL)
+	/* Every module that registers connection callbacks hears about every
+	 * link: the reflector half of a dual node AND the BLE dashboard's
+	 * phone (a peripheral link). This half owns the links it created — the
+	 * central ones.
+	 */
 	struct bt_conn_info info;
 
 	return bt_conn_get_info(conn, &info) == 0 && info.role == BT_CONN_ROLE_CENTRAL;
-#else
-	ARG_UNUSED(conn);
-	return true;
-#endif
 }
 
 /* Who the current link is to. Reflectors advertise "CSR-<node id>"; the scan
@@ -139,6 +143,135 @@ static char current_peer_id[NODE_ID_MAX_BYTES + 1] = "?";
  */
 static struct cs_sweep_result last_result;
 static atomic_t last_result_fresh;
+
+/* ── Calibration (cs_ranging.h) ─────────────────────────────────────────── */
+
+/* Raw ifft of the last few finished visits, for cs_ranging_calibrate(). */
+#define CAL_RING 8
+#define CAL_WINDOW_MS 120000
+struct cal_sample {
+	float raw_ifft;
+	char peer[8];
+	int64_t at_ms;
+};
+static struct cal_sample cal_ring[CAL_RING];
+static uint8_t cal_head, cal_count;
+static K_MUTEX_DEFINE(cal_mtx);
+
+static void cal_apply(struct cs_distance *d)
+{
+	float off = (float)node_cfg_cs_cal_cm() / 100.0f;
+
+	if (off == 0.0f) {
+		return;
+	}
+	if (isfinite(d->ifft)) {
+		d->ifft -= off;
+	}
+	if (isfinite(d->phase_slope)) {
+		d->phase_slope -= off;
+	}
+}
+
+static void cal_note(const char *peer, float raw_ifft)
+{
+	if (!isfinite(raw_ifft)) {
+		return;
+	}
+	k_mutex_lock(&cal_mtx, K_FOREVER);
+	struct cal_sample *s = &cal_ring[(cal_head + cal_count) % CAL_RING];
+
+	s->raw_ifft = raw_ifft;
+	strncpy(s->peer, peer, sizeof(s->peer) - 1);
+	s->peer[sizeof(s->peer) - 1] = '\0';
+	s->at_ms = k_uptime_get();
+	if (cal_count < CAL_RING) {
+		cal_count++;
+	} else {
+		cal_head = (cal_head + 1) % CAL_RING;
+	}
+	k_mutex_unlock(&cal_mtx);
+}
+
+static int cmp_float(const void *a, const void *b)
+{
+	float x = *(const float *)a, y = *(const float *)b;
+
+	return (x > y) - (x < y);
+}
+
+int cs_ranging_calibrate(float true_m, char *peer_out, size_t peer_sz, int *samples_out,
+			 int *offset_cm_out)
+{
+	if (true_m < 0.0f) {
+		int err = node_cfg_set_cs_cal_cm(0);
+
+		if (offset_cm_out) {
+			*offset_cm_out = 0;
+		}
+		if (samples_out) {
+			*samples_out = 0;
+		}
+		if (peer_out && peer_sz) {
+			peer_out[0] = '\0';
+		}
+		return err;
+	}
+	if (!(true_m >= 0.1f && true_m <= 100.0f)) {
+		return -EINVAL;
+	}
+
+	float v[CAL_RING];
+	int n = 0;
+	char peer[8] = "";
+	int64_t now = k_uptime_get();
+
+	k_mutex_lock(&cal_mtx, K_FOREVER);
+	if (cal_count == 0) {
+		k_mutex_unlock(&cal_mtx);
+		return -ENODATA;
+	}
+	/* the peer of the newest sample is the one being calibrated against */
+	strcpy(peer, cal_ring[(cal_head + cal_count - 1) % CAL_RING].peer);
+	for (uint8_t i = 0; i < cal_count; i++) {
+		const struct cal_sample *s = &cal_ring[(cal_head + i) % CAL_RING];
+
+		if (now - s->at_ms <= CAL_WINDOW_MS && strcmp(s->peer, peer) == 0) {
+			v[n++] = s->raw_ifft;
+		}
+	}
+	k_mutex_unlock(&cal_mtx);
+
+	if (n < 2) {
+		return -EAGAIN;
+	}
+	qsort(v, n, sizeof(v[0]), cmp_float);
+	float med = (n % 2) ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2.0f;
+	int cm = (int)lroundf((med - true_m) * 100.0f);
+	int err = node_cfg_set_cs_cal_cm(cm);
+
+	if (err) {
+		return err;
+	}
+	if (peer_out && peer_sz) {
+		strncpy(peer_out, peer, peer_sz - 1);
+		peer_out[peer_sz - 1] = '\0';
+	}
+	if (samples_out) {
+		*samples_out = n;
+	}
+	if (offset_cm_out) {
+		*offset_cm_out = cm;
+	}
+	LOG_INF("cs calibrated against %s: %d samples, median %.2f m, true %.2f m -> offset %d cm",
+		peer, n, (double)med, (double)true_m, cm);
+	return 0;
+}
+
+int cs_ranging_cal_cm(void)
+{
+	return node_cfg_cs_cal_cm();
+}
 
 /* Evac target ("" = touring). Written from the shell / LoRa thread, read by
  * the worker at the top of a turn and once a second inside a held link; a
@@ -1515,11 +1648,14 @@ static int session_run(void)
 		 * session resets the median window, and the uplinks must
 		 * report a distance together with the peer it belongs to.
 		 */
-		if (cs_ranging_distance(&last_result.d)) {
+		if (raw_distance(&last_result.raw)) {
+			last_result.d = last_result.raw;
+			cal_apply(&last_result.d);
 			strcpy(last_result.peer, current_peer_id);
+			cal_note(last_result.peer, last_result.raw.ifft);
 			atomic_set(&last_result_fresh, 1);
-			LOG_INF("sweep result: peer %s ifft %.2f m", last_result.peer,
-				(double)last_result.d.ifft);
+			LOG_INF("sweep result: peer %s ifft %.2f m (raw %.2f)", last_result.peer,
+				(double)last_result.d.ifft, (double)last_result.raw.ifft);
 			if (tag_mode) {
 				tag_note_result(last_result.peer, last_result.d.ifft);
 			}
@@ -1542,14 +1678,16 @@ static int session_run(void)
 		bt_conn_disconnect(connection, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
 		k_sem_take(&sem_disconnected, K_SECONDS(5));
 
-		if (IS_ENABLED(CONFIG_APP_CS_ROLE_DUAL)) {
-			/* The reflect turn that follows is this node's mesh-friendly
-			 * stretch; the thread loop hands the scanner back.
-			 */
-			return 0;
-		}
-
+#if defined(CONFIG_APP_CS_ROLE_DUAL)
+		/* The reflect turn that follows is this node's mesh-friendly
+		 * stretch; the thread loop hands the scanner back. (mesh_window()
+		 * only exists on single-role anchors — a runtime IS_ENABLED here
+		 * left the call in the dual image and broke dual+mesh builds.)
+		 */
+		return 0;
+#else
 		mesh_window(gap_s);
+#endif
 	}
 	return 0;
 #else
@@ -1675,7 +1813,7 @@ bool cs_ranging_connected(void)
 	return atomic_get(&peer_connected) == 1;
 }
 
-bool cs_ranging_distance(struct cs_distance *out)
+static bool raw_distance(struct cs_distance *out)
 {
 	if (distance_estimate_buffers[0].num_valid == 0) {
 		return false;
@@ -1686,6 +1824,15 @@ bool cs_ranging_distance(struct cs_distance *out)
 	out->ifft = d.ifft;
 	out->phase_slope = d.phase_slope;
 	out->rtt = d.rtt;
+	return true;
+}
+
+bool cs_ranging_distance(struct cs_distance *out)
+{
+	if (!raw_distance(out)) {
+		return false;
+	}
+	cal_apply(out);
 	return true;
 }
 

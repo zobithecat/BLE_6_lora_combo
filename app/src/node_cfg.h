@@ -27,3 +27,11 @@ const char *node_cfg_sender_id(void);
 /* Both persist immediately. Return -EINVAL on an empty or oversized value. */
 int node_cfg_set_node_id(const char *id);
 int node_cfg_set_sender_id(const char *id);
+
+/* Channel Sounding distance calibration: centimetres to SUBTRACT from the
+ * phase-based estimates (ifft, phase slope) — measured minus true, taken with
+ * two nodes at a known distance (BLE_LINK v1.3 CSCAL / `pager cscal`).
+ * 0 = uncalibrated. Persisted like the ids.
+ */
+int node_cfg_cs_cal_cm(void);
+int node_cfg_set_cs_cal_cm(int cm);

@@ -184,6 +184,41 @@ config APP_MESH_STUB
 	  honestly. Not the production mesh application. Enable together with
 	  mesh-test.conf.
 
+# ── Phone dashboard (gopher-over-lora BLE_LINK.md Profile B) ───────────────
+
+config APP_DASH
+	bool "Phone dashboard over BLE (Nordic UART Service, JSON lines)"
+	default y
+	depends on BT_PERIPHERAL
+	help
+	  Advertises "PAGER-<id>" with the NUS UUID on its own Bluetooth
+	  identity; the native app (v-mesh-coordinator) and the pager-vehicle
+	  web dashboard attach to it. Port of BLE_6_lora_combo-seeeed's
+	  ble_dash.c / dash.c onto this repo's lora_link.
+
+config APP_DASH_PASSKEY
+	int "Passkey for phone writes (0 = open)"
+	default 0
+	range 0 999999
+	depends on APP_DASH
+
+config APP_DASH_FIFO_BYTES
+	int "Phone-bound FIFO (bytes)"
+	default 6144
+	depends on APP_DASH
+
+config APP_DASH_HISTORY
+	int "Chat/alert lines kept for the next phone"
+	default 16
+	depends on APP_DASH
+
+config APP_TM_BEACON_S
+	int "!TM time beacon period (seconds, 0 = off)"
+	default 600
+	help
+	  PROTOCOL.md §5 v1.25. Sent only once the phone has set the clock
+	  (dashboard TIME verb, BLE_LINK v1.3). Beacon-class under §8a, ttl 3.
+
 config APP_CS_LORA_REPORT_INTERVAL_S
 	int "CS measurement report interval over LoRa (seconds, 0 = off)"
 	default 30

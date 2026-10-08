@@ -172,6 +172,17 @@ bool cs_ranging_last_result(struct cs_sweep_result *out)
 	return csi_last_result(out);
 }
 
+int cs_ranging_calibrate(float true_m, char *peer_out, size_t peer_sz, int *samples_out,
+			 int *offset_cm_out)
+{
+	return csi_calibrate(true_m, peer_out, peer_sz, samples_out, offset_cm_out);
+}
+
+int cs_ranging_cal_cm(void)
+{
+	return csi_cal_cm();
+}
+
 void cs_ranging_set_sweep(unsigned int connected_s, unsigned int gap_s)
 {
 	csi_set_sweep(connected_s, gap_s);

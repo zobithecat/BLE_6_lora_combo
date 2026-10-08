@@ -10,14 +10,18 @@
  * nodes actually are.
  */
 
+#include "app_time.h"
 #include "cs_ranging.h"
+#include "dash.h"
 #include "lora_link.h"
 #include "node_cfg.h"
+#include "relay.h"
 
 #include <stdio.h>
 
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/random/random.h>
 
 LOG_MODULE_REGISTER(main, CONFIG_APP_LOG_LEVEL);
 
@@ -42,6 +46,7 @@ static void on_lora_message(const char *text)
 	} else {
 		LOG_INF("message: %s", text);
 	}
+	dash_on_lora_msg(text);
 
 	/* System broadcasts: operational commands carried as ordinary LoRa
 	 * messages, so the dashboard (or any pager) can retune the whole fleet
@@ -116,12 +121,23 @@ static void cs_bridge_thread(void *p1, void *p2, void *p3)
 		 * is superseded if the next visit finishes meanwhile.
 		 */
 		struct cs_sweep_result r;
+		static struct cs_sweep_result pending;
+		static bool have_pending;
 
-		if (CONFIG_APP_CS_LORA_REPORT_INTERVAL_S > 0 &&
+		/* Take each visit once: the phone gets it at once, the LoRa
+		 * report when the channel allows (a deferred one waits, and is
+		 * superseded if the next visit finishes meanwhile).
+		 */
+		if (cs_ranging_take_result(&r)) {
+			dash_on_cs_result(&r);
+			pending = r;
+			have_pending = true;
+		}
+		if (have_pending && CONFIG_APP_CS_LORA_REPORT_INTERVAL_S > 0 &&
 		    !lora_link_beacon_deferred(
 			    k_uptime_get(), last_report_ms,
 			    (int32_t)CONFIG_APP_CS_LORA_REPORT_INTERVAL_S * 1000) &&
-		    cs_ranging_take_result(&r)) {
+		    (r = pending, have_pending = false, true)) {
 			char ifft[16], ps[16], rtt[16];
 			char line[LORA_MAX_LINE_BYTES + 1];
 
@@ -136,6 +152,13 @@ static void cs_bridge_thread(void *p1, void *p2, void *p3)
 			}
 		}
 #else
+		{
+			struct cs_sweep_result dr;
+
+			if (cs_ranging_take_result(&dr)) {
+				dash_on_cs_result(&dr);
+			}
+		}
 		if (CONFIG_APP_CS_LORA_REPORT_INTERVAL_S > 0 && have_fix &&
 		    (k_uptime_get() - last_report_ms) >=
 			    (int64_t)CONFIG_APP_CS_LORA_REPORT_INTERVAL_S * 1000 &&
@@ -166,6 +189,63 @@ static void cs_bridge_thread(void *p1, void *p2, void *p3)
 K_THREAD_DEFINE(cs_bridge_tid, 2048, cs_bridge_thread, NULL, NULL, NULL, 9, 0, 0);
 #endif /* CONFIG_APP_CS_BRIDGE_TO_LORA */
 
+/* ── Time plane: !TM (PROTOCOL.md §5 v1.25) ────────────────────────────── */
+
+static void tm_thread(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	int64_t last_tx_ms = -300000;
+	int64_t next_ms = INT64_MAX;
+
+	while (true) {
+		k_sleep(K_SECONDS(1));
+
+		int64_t now = k_uptime_get();
+		bool due = false;
+
+		if (app_time_consume_beacon_now()) {
+			if (now - last_tx_ms >= 60000) {
+				due = true;
+			} else {
+				next_ms = MIN(next_ms, last_tx_ms + 60000);
+			}
+		} else if (CONFIG_APP_TM_BEACON_S > 0 && now >= next_ms) {
+			due = true;
+		}
+		if (!due) {
+			continue;
+		}
+		/* §8a: a beacon yields to announced streams, at most one own period. */
+		if (lora_link_beacon_deferred(now, last_tx_ms,
+					      (int32_t)MAX(CONFIG_APP_TM_BEACON_S, 60) * 1000)) {
+			next_ms = now + 5000;
+			continue;
+		}
+
+		char line[LORA_MAX_LINE_BYTES + 1];
+
+		if (!app_time_tm_line(line, sizeof(line), node_cfg_node_id())) {
+			next_ms = INT64_MAX;
+			continue;
+		}
+		if (lora_link_send_line_ttl(line, RELAY_TTL_MESH) == 0) {
+			last_tx_ms = k_uptime_get();
+			next_ms = CONFIG_APP_TM_BEACON_S > 0
+					  ? last_tx_ms + (int64_t)CONFIG_APP_TM_BEACON_S * 1000 +
+						    sys_rand32_get() % 10000
+					  : INT64_MAX;
+			LOG_INF("sent %s", line);
+		} else {
+			next_ms = now + 10000;
+		}
+	}
+}
+
+K_THREAD_DEFINE(tm_tid, 1536, tm_thread, NULL, NULL, NULL, 10, 0, 0);
+
 int main(void)
 {
 	LOG_INF("ME25LS02 LoRa pager starting");
@@ -186,6 +266,14 @@ int main(void)
 	err = cs_ranging_start();
 	if (err) {
 		LOG_ERR("Channel Sounding start failed (err %d)", err);
+	}
+
+	/* Phone dashboard (BLE_LINK Profile B) — needs the Bluetooth stack
+	 * cs_ranging_start brought up; on a lora-only build it is compiled out.
+	 */
+	err = dash_start();
+	if (err) {
+		LOG_ERR("dashboard start failed (err %d)", err);
 	}
 
 #if defined(CONFIG_APP_MESH_STUB)

@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <zephyr/kernel.h>
@@ -16,6 +17,7 @@ LOG_MODULE_REGISTER(node_cfg, CONFIG_APP_LOG_LEVEL);
 
 static char node_id[NODE_ID_MAX_BYTES + 1] = CONFIG_APP_NODE_ID;
 static char sender_id[SENDER_ID_MAX_BYTES + 1] = CONFIG_APP_SENDER_ID;
+static char cs_cal_str[12] = "0"; /* decimal cm, stored as text like the ids */
 
 static int cfg_set(const char *name, size_t len, settings_read_cb read_cb, void *cb_arg)
 {
@@ -29,6 +31,9 @@ static int cfg_set(const char *name, size_t len, settings_read_cb read_cb, void 
 	} else if (settings_name_steq(name, "sender_id", &next) && next == NULL) {
 		dst = sender_id;
 		dst_sz = sizeof(sender_id);
+	} else if (settings_name_steq(name, "cs_cal_cm", &next) && next == NULL) {
+		dst = cs_cal_str;
+		dst_sz = sizeof(cs_cal_str);
 	} else {
 		return -ENOENT;
 	}
@@ -102,4 +107,20 @@ int node_cfg_set_node_id(const char *id)
 int node_cfg_set_sender_id(const char *id)
 {
 	return cfg_store("sender_id", sender_id, sizeof(sender_id), id);
+}
+
+int node_cfg_cs_cal_cm(void)
+{
+	return atoi(cs_cal_str);
+}
+
+int node_cfg_set_cs_cal_cm(int cm)
+{
+	char v[12];
+
+	if (cm < -2000 || cm > 2000) {
+		return -EINVAL;
+	}
+	snprintf(v, sizeof(v), "%d", cm);
+	return cfg_store("cs_cal_cm", cs_cal_str, sizeof(cs_cal_str), v);
 }

@@ -9,7 +9,8 @@
 #   - the NCS source tree at ~/ncs/v3.4.0 (copied out of the ncs-v3.4.0
 #     docker volume, west workspace included)
 #
-#   ./build-native.sh initiator | reflector | lora-only
+#   ./build-native.sh initiator | reflector | dual | lora-only
+#   ./build-native.sh reflector -DEXTRA_CONF_FILE="reflector.conf;mesh-test.conf"   (mask node)
 #
 # Output lands in build-<role>/ exactly like the docker script, so probe-rs
 # paths do not change.
@@ -24,9 +25,10 @@ NRFUTIL="${NRFUTIL:-$HOME/bin/nrfutil}"
 case "${ROLE}" in
 	initiator) EXTRA_ARGS=(-DEXTRA_CONF_FILE=initiator.conf) ;;
 	reflector) EXTRA_ARGS=(-DEXTRA_CONF_FILE=reflector.conf) ;;
+	dual)      EXTRA_ARGS=(-DEXTRA_CONF_FILE=dual.conf) ;;
 	lora-only) EXTRA_ARGS=(-DCONFIG_APP_CS_ROLE_NONE=y) ;;
 	*)
-		echo "Unknown role '${ROLE}'. Use: initiator | reflector | lora-only" >&2
+		echo "Unknown role '${ROLE}'. Use: initiator | reflector | dual | lora-only" >&2
 		exit 1
 		;;
 esac

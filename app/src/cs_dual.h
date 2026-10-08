@@ -51,6 +51,9 @@ bool csi_target(char *out, size_t out_sz);
 bool csi_on_target(void);
 void csi_set_tag(bool on);
 bool csi_tag(void);
+int csi_calibrate(float true_m, char *peer_out, size_t peer_sz, int *samples_out,
+		  int *offset_cm_out);
+int csi_cal_cm(void);
 
 int csr_start(void);
 bool csr_connected(void);

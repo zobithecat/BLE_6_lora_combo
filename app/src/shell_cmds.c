@@ -319,6 +319,51 @@ static int cmd_beacon(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+static int cmd_cscal(const struct shell *sh, size_t argc, char **argv)
+{
+	if (argc < 2 || strcmp(argv[1], "show") == 0) {
+		shell_print(sh, "cs calibration offset: %d cm (subtracted from ifft / phase slope)",
+			    cs_ranging_cal_cm());
+		return 0;
+	}
+
+	float true_m = -1.0f;
+
+	if (strcmp(argv[1], "clear") != 0) {
+		true_m = strtof(argv[1], NULL);
+	}
+
+	char peer[8];
+	int n = 0, cm = 0;
+	int err = cs_ranging_calibrate(true_m, peer, sizeof(peer), &n, &cm);
+
+	switch (err) {
+	case 0:
+		if (true_m < 0.0f) {
+			shell_print(sh, "cs calibration cleared");
+		} else {
+			shell_print(sh, "cs calibrated against %s: %d visits, offset %d cm stored",
+				    peer, n, cm);
+		}
+		return 0;
+	case -ENODATA:
+		shell_error(sh, "no finished CS visit yet — pair the two nodes at the known distance first");
+		break;
+	case -EAGAIN:
+		shell_error(sh, "only one visit in the last 120 s — wait for another");
+		break;
+	case -EINVAL:
+		shell_error(sh, "true distance must be 0.1..100 m");
+		break;
+	case -ENOTSUP:
+		shell_error(sh, "this build does not measure (reflector / lora-only); calibrate the initiator");
+		break;
+	default:
+		shell_error(sh, "calibration failed (%d)", err);
+	}
+	return err;
+}
+
 static int cmd_cs(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
@@ -505,6 +550,9 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_pager,
 	SHELL_CMD_ARG(hold, NULL, "Defer HB/CS beacons <ms> (v1.15 §8a stream yield)",
 		      cmd_hold, 2, 0),
 	SHELL_CMD(cs, NULL, "Channel Sounding status and distance", cmd_cs),
+	SHELL_CMD_ARG(cscal, NULL,
+		      "CS distance calibration: cscal <true_m> (after 2+ visits at that distance) | clear | show",
+		      cmd_cscal, 1, 1),
 	SHELL_CMD_ARG(evac, NULL, "Guide to one node: evac <id> | evac off", cmd_evac, 1, 1),
 	SHELL_CMD_ARG(tag, NULL, "Room positioning tag: tag on | tag off", cmd_tag, 1, 1),
 	SHELL_CMD(channel, NULL, "(Explains why there is no channel setting)", cmd_channel),
