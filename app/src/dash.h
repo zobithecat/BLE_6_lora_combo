@@ -29,6 +29,12 @@ int dash_start(void);
 void dash_on_lora_msg(const char *text);
 void dash_on_cs_result(const struct cs_sweep_result *r);
 void dash_on_mesh_msg(uint16_t from, const char *text);
+/* A peer's receipt for our mesh chat #id, and the give-up after the last
+ * resend (mesh_stub.c) - the phone turns "awaiting receipt" into delivered
+ * or failed on these.
+ */
+void dash_on_mesh_ack(uint16_t from, uint16_t id);
+void dash_on_mesh_fail(uint16_t id);
 
 #else
 
@@ -48,6 +54,15 @@ static inline void dash_on_mesh_msg(uint16_t from, const char *text)
 {
 	(void)from;
 	(void)text;
+}
+static inline void dash_on_mesh_ack(uint16_t from, uint16_t id)
+{
+	(void)from;
+	(void)id;
+}
+static inline void dash_on_mesh_fail(uint16_t id)
+{
+	(void)id;
 }
 
 #endif

@@ -16,6 +16,7 @@
  */
 
 #include "cs_ranging.h"
+#include "dash.h"
 #include "node_cfg.h"
 
 #include <math.h>
@@ -180,6 +181,9 @@ static int msg_recv(const struct bt_mesh_model *model, struct bt_mesh_msg_ctx *c
 	} else {
 		LOG_INF("<<< mesh MSG #%u from 0x%04X (ttl %u, rssi %d): %s", id, ctx->addr,
 			ctx->recv_ttl, ctx->recv_rssi, text);
+		if (ctx->addr != own_addr()) {
+			dash_on_mesh_msg(ctx->addr, text);
+		}
 	}
 
 	if (ctx->addr != own_addr()) { /* no receipts for our own loopback */
@@ -212,6 +216,7 @@ static int ack_recv(const struct bt_mesh_model *model, struct bt_mesh_msg_ctx *c
 	if (id == chat.id) {
 		chat.acked = true; /* one receipt is enough: stop resending */
 	}
+	dash_on_mesh_ack(ctx->addr, id);
 	return 0;
 }
 
@@ -441,6 +446,52 @@ int mesh_stub_send_text(const char *text)
 	return err;
 }
 
+/* Queued variant for the phone dashboard: its thread must not sit through
+ * the starvation retries above. Two slots - a chat, not a stream.
+ */
+struct mesh_tx_item {
+	char text[MSG_MAX_BYTES + 1];
+};
+
+K_MSGQ_DEFINE(mesh_tx_q, sizeof(struct mesh_tx_item), 2, 4);
+
+int mesh_stub_send_text_async(const char *text)
+{
+	size_t len = strlen(text);
+
+	if (len == 0) {
+		return -EINVAL;
+	}
+	if (len > MSG_MAX_BYTES) {
+		return -EMSGSIZE;
+	}
+	if (!bt_mesh_is_provisioned()) {
+		return -ENOTCONN;
+	}
+
+	struct mesh_tx_item item;
+
+	memcpy(item.text, text, len + 1);
+	return k_msgq_put(&mesh_tx_q, &item, K_NO_WAIT) == 0 ? 0 : -ENOMSG;
+}
+
+static void mesh_tx_thread(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	static struct mesh_tx_item item;
+
+	while (true) {
+		k_msgq_get(&mesh_tx_q, &item, K_FOREVER);
+		(void)mesh_stub_send_text(item.text);
+	}
+}
+
+/* Segmented sends run AES-CCM on the caller's thread: size it like the shell. */
+K_THREAD_DEFINE(mesh_tx_tid, 5120, mesh_tx_thread, NULL, NULL, NULL, 10, 0, 0);
+
 /* Resend the chat message in flight, once per heartbeat window, until a
  * receipt arrives or CHAT_TRIES sends have gone out.
  */
@@ -457,6 +508,7 @@ static void chat_resend(void)
 	if (chat.tries >= CHAT_TRIES) {
 		LOG_WRN("mesh MSG #%u: no receipt after %u sends, giving up", chat.id,
 			CHAT_TRIES);
+		dash_on_mesh_fail(chat.id);
 		chat.len = 0;
 		goto out;
 	}

@@ -359,6 +359,23 @@ void dash_on_mesh_msg(uint16_t from, const char *text)
 	k_mutex_unlock(&fmt_mtx);
 }
 
+void dash_on_mesh_ack(uint16_t from, uint16_t id)
+{
+	k_mutex_lock(&fmt_mtx, K_FOREVER);
+	snprintf(line, sizeof(line), "\"t\":\"mesh\",\"dir\":\"ack\",\"from\":\"0x%04X\",\"id\":%u",
+		 from, id);
+	event(line);
+	k_mutex_unlock(&fmt_mtx);
+}
+
+void dash_on_mesh_fail(uint16_t id)
+{
+	k_mutex_lock(&fmt_mtx, K_FOREVER);
+	snprintf(line, sizeof(line), "\"t\":\"mesh\",\"dir\":\"fail\",\"id\":%u", id);
+	event(line);
+	k_mutex_unlock(&fmt_mtx);
+}
+
 /* ── Commands (BLE_LINK §3.3 + ours) ────────────────────────────────────── */
 
 static void send_err(const char *s)
@@ -444,6 +461,31 @@ static void handle_command(const char *cmd)
 		k_mutex_unlock(&fmt_mtx);
 		/* the old link reports no completion; the queue accepting it is the ack */
 		(void)ble_dash_send_line("{\"t\":\"txdone\"}");
+	} else if (strncmp(cmd, "MMSG ", 5) == 0) {
+		/* Bluetooth Mesh group chat. Queued: the send itself can block
+		 * on TX starvation, and mesh_stub.c then resends it each
+		 * window until a peer's receipt (dir "ack") or a give-up
+		 * (dir "fail") comes back through dash_on_mesh_*.
+		 */
+#if defined(CONFIG_APP_MESH_STUB)
+		int mesh_stub_send_text_async(const char *text);
+		int err = mesh_stub_send_text_async(cmd + 5);
+#else
+		int err = -ENOSYS;
+#endif
+
+		if (err) {
+			send_err(err == -EMSGSIZE   ? "mesh text > 87 B"
+				 : err == -ENOTCONN ? "mesh not provisioned"
+				 : err == -ENOMSG   ? "mesh queue full"
+						    : "mesh not built");
+			return;
+		}
+		k_mutex_lock(&fmt_mtx, K_FOREVER);
+		(void)json_esc(esc, TEXT_ESC_MAX, cmd + 5);
+		snprintf(line, sizeof(line), "\"t\":\"mesh\",\"dir\":\"tx\",\"text\":\"%s\"", esc);
+		event(line);
+		k_mutex_unlock(&fmt_mtx);
 	} else if (strncmp(cmd, "ID ", 3) == 0) {
 		set_display_id(cmd + 3);
 		send_hello();
