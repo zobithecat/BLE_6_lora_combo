@@ -268,17 +268,15 @@ int main(void)
 		LOG_ERR("Channel Sounding start failed (err %d)", err);
 	}
 
-	/* Phone dashboard (BLE_LINK Profile B) — needs the Bluetooth stack
-	 * cs_ranging_start brought up; on a lora-only build it is compiled out.
-	 */
-	err = dash_start();
-	if (err) {
-		LOG_ERR("dashboard start failed (err %d)", err);
-	}
-
 #if defined(CONFIG_APP_MESH_STUB)
 	{
-		/* Needs the Bluetooth stack, which cs_ranging_start brought up. */
+		/* Needs the Bluetooth stack, which cs_ranging_start brought up.
+		 * Must run BEFORE the dashboard: mesh-test builds carry
+		 * BT_SETTINGS, and the host does not flag itself ready until
+		 * settings_load() - which this does - so an advertiser created
+		 * earlier fails with -EAGAIN (P10 dual, 2026-10-08: "adv set
+		 * create failed (err -11)", no PAGER-P10 on the phone).
+		 */
 		extern int mesh_stub_start(void);
 
 		err = mesh_stub_start();
@@ -287,6 +285,14 @@ int main(void)
 		}
 	}
 #endif
+
+	/* Phone dashboard (BLE_LINK Profile B) — needs the Bluetooth stack
+	 * cs_ranging_start brought up; on a lora-only build it is compiled out.
+	 */
+	err = dash_start();
+	if (err) {
+		LOG_ERR("dashboard start failed (err %d)", err);
+	}
 
 	LOG_INF("node \"%s\" ready", node_cfg_node_id());
 
