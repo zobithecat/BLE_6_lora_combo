@@ -359,6 +359,22 @@ void dash_on_mesh_msg(uint16_t from, const char *text)
 	k_mutex_unlock(&fmt_mtx);
 }
 
+/* {"t":"mesh","dir":"ack","id":7,"from":"0x0011"} per receipt,
+ * {"t":"mesh","dir":"fail","id":7} when the resends gave up. Live only.
+ */
+void dash_on_mesh_receipt(uint16_t id, uint16_t from, bool delivered)
+{
+	char out[80];
+
+	if (delivered) {
+		snprintf(out, sizeof(out), "{\"t\":\"mesh\",\"dir\":\"ack\",\"id\":%u,\"from\":\"0x%04X\"}",
+			 id, from);
+	} else {
+		snprintf(out, sizeof(out), "{\"t\":\"mesh\",\"dir\":\"fail\",\"id\":%u}", id);
+	}
+	(void)ble_dash_send_line(out);
+}
+
 /* ── Commands (BLE_LINK §3.3 + ours) ────────────────────────────────────── */
 
 static void send_err(const char *s)

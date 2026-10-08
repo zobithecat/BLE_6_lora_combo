@@ -29,6 +29,10 @@ int dash_start(void);
 void dash_on_lora_msg(const char *text);
 void dash_on_cs_result(const struct cs_sweep_result *r);
 void dash_on_mesh_msg(uint16_t from, const char *text);
+/* Our MMSG's fate: one per receipt (delivered, from = receiver), or once
+ * when the resends give up (!delivered).
+ */
+void dash_on_mesh_receipt(uint16_t id, uint16_t from, bool delivered);
 
 #else
 
@@ -48,6 +52,12 @@ static inline void dash_on_mesh_msg(uint16_t from, const char *text)
 {
 	(void)from;
 	(void)text;
+}
+static inline void dash_on_mesh_receipt(uint16_t id, uint16_t from, bool delivered)
+{
+	(void)id;
+	(void)from;
+	(void)delivered;
 }
 
 #endif

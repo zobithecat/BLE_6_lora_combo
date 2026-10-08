@@ -16,6 +16,7 @@
  */
 
 #include "cs_ranging.h"
+#include "dash.h"
 #include "node_cfg.h"
 
 #include <math.h>
@@ -180,6 +181,9 @@ static int msg_recv(const struct bt_mesh_model *model, struct bt_mesh_msg_ctx *c
 	} else {
 		LOG_INF("<<< mesh MSG #%u from 0x%04X (ttl %u, rssi %d): %s", id, ctx->addr,
 			ctx->recv_ttl, ctx->recv_rssi, text);
+		if (ctx->addr != own_addr()) {
+			dash_on_mesh_msg(ctx->addr, text); /* the phone sees mesh chat too */
+		}
 	}
 
 	if (ctx->addr != own_addr()) { /* no receipts for our own loopback */
@@ -211,6 +215,10 @@ static int ack_recv(const struct bt_mesh_model *model, struct bt_mesh_msg_ctx *c
 	LOG_INF("<<< mesh ACK #%u from 0x%04X (rssi %d)", id, ctx->addr, ctx->recv_rssi);
 	if (id == chat.id) {
 		chat.acked = true; /* one receipt is enough: stop resending */
+		/* Every receiver's receipt goes to the phone, not only the
+		 * first: "which masks heard me" is what the receipts are for.
+		 */
+		dash_on_mesh_receipt(id, ctx->addr, true);
 	}
 	return 0;
 }
@@ -458,6 +466,7 @@ static void chat_resend(void)
 		LOG_WRN("mesh MSG #%u: no receipt after %u sends, giving up", chat.id,
 			CHAT_TRIES);
 		chat.len = 0;
+		dash_on_mesh_receipt(chat.id, 0, false);
 		goto out;
 	}
 
