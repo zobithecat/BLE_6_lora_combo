@@ -120,6 +120,13 @@ PATTERNS = [
     # "mesh MSG send starved" / "send failed" lines live here - without them
     # a chat message that never left the board looks exactly like one the
     # far side missed.
+    # Once a second during a visit whose CS procedures all die: too loud for
+    # console_warn, but the ONLY sign of a radio-scheduling conflict (every
+    # setup step succeeds and no distance ever comes, 2026-10-08 with a
+    # phone attached to each node), so it keeps its own type.
+    ("cs_abort",
+     re.compile(r"W: all subevents in ranging counter (\d+) were aborted"),
+     lambda m: {"counter": int(m[1])}),
     ("console_warn",
      re.compile(r"^([WE]): (?!all subevents in ranging counter)(.+)$"),
      lambda m: {"level": m[1], "text": m[2].strip()}),
