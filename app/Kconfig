@@ -29,6 +29,25 @@ config APP_LORA_TX_POWER
 	  front end and give you worse packet loss than they would across a
 	  parking lot.
 
+config APP_LORA_RELAY_DEFAULT
+	bool "Relay role on by default"
+	default n
+	help
+	  PROTOCOL.md §6: forward other nodes' frames that arrive with
+	  ttl > 1, at ttl - 1, src and pktid kept. Endpoints normally do not
+	  relay; a mask node can, to extend the mesh it is carried through.
+	  Only the default for a board with nothing stored - RELAY 1/0 from
+	  the phone or `pager relay on|off` sets it and it persists.
+
+config APP_LORA_MESH_TTL
+	int "ttl of the frames this node originates (default for a blank board)"
+	default 3
+	range 1 3
+	help
+	  3 = RELAY_TTL_MESH (origin + two relay hops); 1 = heard directly
+	  only. Receivers drop ttl > 3 as damage (§4). Set at runtime with
+	  TTL <n> from the phone or `pager ttl n`; persisted.
+
 config APP_LORA_HB_INTERVAL_S
 	int "Beacon interval (seconds)"
 	default 60

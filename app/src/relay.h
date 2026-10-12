@@ -24,14 +24,17 @@
 #define RELAY_TTL_MESH  3
 
 /* Recent (src,pktid) keys kept for dedup. */
-#define RELAY_SEEN_N    48
+/* §7 v1.8: >= 256 for anything that forwards (the relay role, below), >= 128
+ * for a leaf. 48 wrapped after one article plus a menu refresh.
+ */
+#define RELAY_SEEN_N    256
 
 /* Longest src field we will accept, excluding the terminator. */
 #define RELAY_SRC_MAX   7
 
 struct relay_seen {
 	uint32_t key[RELAY_SEEN_N];
-	uint8_t head;
+	uint16_t head;
 	bool full;
 };
 
@@ -63,6 +66,12 @@ int relay_wrap(char *out, size_t out_sz, const char *line, uint8_t ttl);
  * false = untagged legacy line, process it as-is
  */
 bool relay_parse(const char *line, struct relay_hdr *hdr);
+
+/* §4 v1.8 grammar: ttl 1..RELAY_TTL_MESH and src [A-Z][0-9A-F]{2}. This node
+ * forwards only frames that pass it - a one-character hit that turns ttl
+ * "3" into "83" must not be flooded on (audit H1).
+ */
+bool relay_hdr_valid(const struct relay_hdr *hdr);
 
 /* Re-wraps a parsed line for forwarding: same src and pktid, ttl - 1.
  * Returns the written length, or -ENOBUFS. Caller must have checked ttl > 1.

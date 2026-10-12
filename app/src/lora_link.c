@@ -82,6 +82,23 @@ struct rx_item {
 K_MSGQ_DEFINE(tx_q, sizeof(struct tx_item), TX_QUEUE_DEPTH, 4);
 K_MSGQ_DEFINE(rx_q, sizeof(struct rx_item), RX_QUEUE_DEPTH, 4);
 
+/* Relay role: frames waiting to be forwarded, already re-wrapped at ttl - 1.
+ * One that waited longer than FWD_MAX_AGE_MS (behind our own chat frame) is
+ * dropped - the sender has moved on, and a late copy only adds a collision.
+ */
+#define FWD_QUEUE_DEPTH 6
+#define FWD_MAX_AGE_MS  5000
+
+struct fwd_item {
+	int64_t at_ms;
+	char data[LINE_BUF_SZ];
+};
+
+K_MSGQ_DEFINE(fwd_q, sizeof(struct fwd_item), FWD_QUEUE_DEPTH, 4);
+static atomic_t relay_on;
+static atomic_t mesh_ttl = ATOMIC_INIT(RELAY_TTL_MESH);
+static uint32_t fwd_count, fwd_drops, lbt_defer_count;
+
 /* Serialises every radio operation. The RX callback deliberately does NOT take
  * it — it runs in the driver's context and only copies bytes into rx_q.
  */
@@ -269,6 +286,62 @@ static int rx_arm(void)
  */
 void SX126xClearIrqStatus(uint16_t irq);
 
+/* CAD, for the relay role's listen-before-talk (§8: a relay senses before
+ * every forward). Same SX126x HAL route as the IRQ latch above; neither LoRa
+ * backend in NCS v3.4 implements the API's CAD. Port of
+ * BLE_6_lora_combo-seeeed's lbt_busy_locked().
+ */
+uint16_t SX126xGetIrqStatus(void);
+void SX126xSetDioIrqParams(uint16_t irq_mask, uint16_t dio1_mask, uint16_t dio2_mask,
+			   uint16_t dio3_mask);
+void SX126xSetCadParams(uint8_t symbols, uint8_t det_peak, uint8_t det_min, uint8_t exit_mode,
+			uint32_t timeout);
+void SX126xSetCad(void);
+void SX126xSetStandby(uint8_t mode);
+
+#define SX_IRQ_CAD_DONE     0x0080
+#define SX_IRQ_CAD_DETECTED 0x0100
+#define SX_CAD_04_SYMBOL    0x02
+#define SX_CAD_ONLY         0x00
+#define SX_STDBY_RC         0x00
+
+#define LBT_BACKOFF_MIN_MS  15
+#define LBT_BACKOFF_SPAN_MS 85
+#define LBT_MAX_DEFERS      20 /* a busy (or broken) CAD must not mute us */
+
+/* One CAD on the RX parameter set; RX must be disarmed and radio_mtx held.
+ * True = activity. DIO1 stays unmapped for the CAD IRQs and the status is
+ * polled (4 symbols at SF9 is ~16 ms). A CAD that never reports done counts
+ * as clear. Any command after the driver's sleep turns the antenna switch
+ * back on (SX126xCheckDeviceReady), so P0.03 is up for the CAD too.
+ */
+static bool lbt_busy_locked(void)
+{
+	if (lora_config(lora_dev, &rx_cfg) != 0) {
+		return false;
+	}
+
+	SX126xSetDioIrqParams(SX_IRQ_CAD_DONE | SX_IRQ_CAD_DETECTED, 0, 0, 0);
+	SX126xClearIrqStatus(0xFFFF);
+	SX126xSetCadParams(SX_CAD_04_SYMBOL, RF_SF + 14, 10, SX_CAD_ONLY, 0);
+	SX126xSetCad();
+
+	uint16_t irq = 0;
+
+	for (int i = 0; i < 30; i++) {
+		k_sleep(K_MSEC(2));
+		irq = SX126xGetIrqStatus();
+		if (irq & SX_IRQ_CAD_DONE) {
+			break;
+		}
+	}
+
+	SX126xClearIrqStatus(0xFFFF);
+	SX126xSetStandby(SX_STDBY_RC);
+
+	return (irq & SX_IRQ_CAD_DONE) && (irq & SX_IRQ_CAD_DETECTED);
+}
+
 static void radio_unwedge(void)
 {
 	SX126xClearIrqStatus(0xFFFF);
@@ -329,21 +402,45 @@ static int emit_raw(const char *line, bool pace)
  * whole listen → transmit → listen cycle, so it is safe to call from any
  * thread that is not already holding radio_mtx.
  */
+static int emit_wrapped(const char *wrapped, bool pace, bool lbt);
+
 static int emit_line(const char *line, uint8_t ttl, bool pace)
 {
 	char wrapped[LINE_BUF_SZ];
+
+	ttl = MIN(ttl, (uint8_t)atomic_get(&mesh_ttl));
 
 	k_mutex_lock(&radio_mtx, K_FOREVER);
 
 	int err = relay_wrap(wrapped, sizeof(wrapped), line, ttl);
 
+	k_mutex_unlock(&radio_mtx);
+
 	if (err < 0) {
 		LOG_ERR("line too long to wrap: %s", line);
-		k_mutex_unlock(&radio_mtx);
 		return err;
 	}
+	return emit_wrapped(wrapped, pace, false);
+}
+
+/* Transmits one already-enveloped frame: our own (from emit_line) or a
+ * forward. `lbt` runs a CAD first, with non-persistent backoff - the relay
+ * role's §8 rule; this firmware's own lines keep their old no-CAD path.
+ */
+static int emit_wrapped(const char *wrapped, bool pace, bool lbt)
+{
+	int err;
+
+	k_mutex_lock(&radio_mtx, K_FOREVER);
 
 	rx_disarm();
+
+	for (int defers = 0; lbt && defers < LBT_MAX_DEFERS && lbt_busy_locked(); defers++) {
+		lbt_defer_count++;
+		rx_arm(); /* the backoff listens */
+		k_sleep(K_MSEC(LBT_BACKOFF_MIN_MS + sys_rand32_get() % LBT_BACKOFF_SPAN_MS));
+		rx_disarm();
+	}
 
 	/* A packet that finished arriving between disarm and here leaves its IRQ
 	 * latched with nobody listening; clear it so TxDone starts from a clean
@@ -1050,6 +1147,24 @@ static void rx_dispatch(const char *line)
 	last_rx_ttl = hdr.ttl;
 	last_rx_len = (uint16_t)strlen(line);
 
+	/* §6 relay loop, fourth step (grammar, own echo, dedup are above):
+	 * forward first, then consume. Only frames that pass the §4 grammar.
+	 */
+	if (atomic_get(&relay_on) && hdr.ttl > 1 && relay_hdr_valid(&hdr)) {
+		static struct fwd_item f;
+		int n = snprintf(f.data, sizeof(f.data), "R|%s|%u|%u|%s", hdr.src,
+				 (unsigned int)hdr.pktid, (unsigned int)(hdr.ttl - 1), hdr.orig);
+
+		if (n > 0 && (size_t)n < sizeof(f.data)) {
+			f.at_ms = k_uptime_get();
+			if (k_msgq_put(&fwd_q, &f, K_NO_WAIT) != 0) {
+				fwd_drops++;
+			}
+		} else {
+			fwd_drops++;
+		}
+	}
+
 	nav_observe(hdr.orig, hdr.ttl);
 	process_rx_line(hdr.orig);
 }
@@ -1180,6 +1295,25 @@ static void housekeeping_thread(void *p1, void *p2, void *p3)
 
 		int64_t now = k_uptime_get();
 
+		/* Relay forwards first and never yield (§8a is for beacons), but
+		 * not inside our own [SOF]..[EOF] (§5 v1.19): one per tick.
+		 */
+		if (!lora_link_frame_open()) {
+			static struct fwd_item f;
+
+			while (k_msgq_get(&fwd_q, &f, K_NO_WAIT) == 0) {
+				if (now - f.at_ms > FWD_MAX_AGE_MS) {
+					fwd_drops++;
+					continue;
+				}
+				if (emit_wrapped(f.data, false, true) == 0) {
+					fwd_count++;
+					LOG_INF(">>> fwd %.60s", f.data);
+				}
+				break;
+			}
+		}
+
 		/* Deferred range PONG. §5 (v1.19): a reply is no more entitled
 		 * to our own open frame than a beacon is, so slide it rather
 		 * than dropping it — the requester's window is seconds wide.
@@ -1233,6 +1367,38 @@ static void housekeeping_thread(void *p1, void *p2, void *p3)
 			}
 		}
 	}
+}
+
+void lora_link_set_relay(bool on)
+{
+	atomic_set(&relay_on, on ? 1 : 0);
+	if (!on) {
+		k_msgq_purge(&fwd_q);
+	}
+	LOG_INF("LoRa relay %s", on ? "ON - forwarding ttl > 1 at ttl - 1" : "off");
+}
+
+bool lora_link_relay(void)
+{
+	return atomic_get(&relay_on) != 0;
+}
+
+void lora_link_relay_stats(uint32_t *fwd, uint32_t *dropped, uint32_t *lbt_defers)
+{
+	*fwd = fwd_count;
+	*dropped = fwd_drops;
+	*lbt_defers = lbt_defer_count;
+}
+
+void lora_link_set_mesh_ttl(uint8_t ttl)
+{
+	atomic_set(&mesh_ttl, CLAMP(ttl, 1, RELAY_TTL_MESH));
+	LOG_INF("originated frames: ttl <= %u", (unsigned int)atomic_get(&mesh_ttl));
+}
+
+uint8_t lora_link_mesh_ttl(void)
+{
+	return (uint8_t)atomic_get(&mesh_ttl);
 }
 
 void lora_link_beacon_now(void)

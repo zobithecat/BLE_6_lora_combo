@@ -10,7 +10,9 @@
  *              text, UTF-8, purely cosmetic.
  * ─────────────────────────────────────────────────────────────────────────── */
 
+#include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 /* Byte counts, not character counts — one Hangul syllable costs 3 bytes. */
 #define NODE_ID_MAX_BYTES   7
@@ -35,3 +37,15 @@ int node_cfg_set_sender_id(const char *id);
  */
 int node_cfg_cs_cal_cm(void);
 int node_cfg_set_cs_cal_cm(int cm);
+
+/* LoRa relay role (PROTOCOL.md §6), persisted; default
+ * CONFIG_APP_LORA_RELAY_DEFAULT.
+ */
+bool node_cfg_relay(void);
+int node_cfg_set_relay(bool on);
+
+/* ttl this node originates its relayable frames with, 1..3 (receivers drop
+ * ttl > 3 as damage, §4). Persisted; default CONFIG_APP_LORA_MESH_TTL.
+ */
+uint8_t node_cfg_mesh_ttl(void);
+int node_cfg_set_mesh_ttl(uint8_t ttl);

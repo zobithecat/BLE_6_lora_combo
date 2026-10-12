@@ -104,3 +104,15 @@ int relay_forward(char *out, size_t out_sz, const struct relay_hdr *hdr)
 	}
 	return n;
 }
+
+static bool hex_upper(char c)
+{
+	return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F');
+}
+
+bool relay_hdr_valid(const struct relay_hdr *hdr)
+{
+	return hdr->ttl >= 1 && hdr->ttl <= RELAY_TTL_MESH && strlen(hdr->src) == 3 &&
+	       hdr->src[0] >= 'A' && hdr->src[0] <= 'Z' && hex_upper(hdr->src[1]) &&
+	       hex_upper(hdr->src[2]);
+}
