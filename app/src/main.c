@@ -256,6 +256,8 @@ int main(void)
 	(void)node_cfg_init();
 
 	lora_link_set_callbacks(on_lora_message, on_lora_connection);
+	lora_link_set_relay(node_cfg_relay());
+	lora_link_set_mesh_ttl(node_cfg_mesh_ttl());
 
 	int err = lora_link_init();
 

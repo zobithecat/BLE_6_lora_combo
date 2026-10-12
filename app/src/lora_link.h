@@ -135,3 +135,21 @@ bool lora_link_beacon_deferred(int64_t now, int64_t last_ms, int32_t period_ms);
  * after the EOF (returning 0 — accepted, not yet sent); check it directly
  * only for a TX path that uses neither. */
 bool lora_link_frame_open(void);
+
+/* Relay role (PROTOCOL.md §6): when on, every new frame from another node
+ * that passed the §4 grammar and arrived with ttl > 1 is forwarded at
+ * ttl - 1, src and pktid kept, after a CAD (§8 "relay LBT") and without a
+ * pre-forward hold. It waits out our own [SOF]..[EOF] (§5 v1.19). Off = a
+ * plain endpoint.
+ */
+void lora_link_set_relay(bool on);
+bool lora_link_relay(void);
+void lora_link_relay_stats(uint32_t *fwd, uint32_t *dropped, uint32_t *lbt_defers);
+
+/* Cap on the ttl of every frame this node originates (1..3): a line asked
+ * for at ttl t goes out at min(t, cap). HB (ttl 1) and lower hop-adaptive
+ * reply ttls are unaffected; forwards are always ttl - 1 of what arrived.
+ * Below 3, receivers' §10 hop arithmetic reads our direct frames as relayed.
+ */
+void lora_link_set_mesh_ttl(uint8_t ttl);
+uint8_t lora_link_mesh_ttl(void);

@@ -187,12 +187,13 @@ static void send_hello(void)
 		 "\",\"proto\":\"" DASH_PROTO "\",\"freq\":%u.%u,\"sf\":%d,\"dbm\":%d"
 		 ",\"bcn_s\":%d,\"warn_c\":null,\"sleep_s\":0"
 		 ",\"kind\":\"anchor\",\"pos\":false,\"time\":true,\"cs_cal_cm\":%d"
-		 ",\"board\":\"me25ls02\",\"cs\":\"%s\",\"mesh\":%s,\"evac\":%s}",
+		 ",\"board\":\"me25ls02\",\"cs\":\"%s\",\"mesh\":%s,\"evac\":%s,\"relay\":%s,\"ttl\":%u}",
 		 node_cfg_node_id(), desc, (unsigned int)(RF_FREQ_HZ / 1000000),
 		 (unsigned int)(RF_FREQ_HZ / 100000 % 10), RF_SF, CONFIG_APP_LORA_TX_POWER,
 		 CONFIG_APP_LORA_HB_INTERVAL_S, cs_ranging_cal_cm(), cs_role(),
 		 IS_ENABLED(CONFIG_APP_MESH_STUB) ? "true" : "false",
-		 IS_ENABLED(CONFIG_APP_CS_ROLE_NONE) ? "false" : "true");
+		 IS_ENABLED(CONFIG_APP_CS_ROLE_NONE) ? "false" : "true",
+		 lora_link_relay() ? "true" : "false", (unsigned int)lora_link_mesh_ttl());
 	emit(dline);
 }
 
@@ -220,6 +221,9 @@ static void send_status(void)
 	char tsrc;
 	uint32_t tage;
 	bool have_rssi = lora_link_last_signal(&rssi, &snr);
+	uint32_t fwd, fwd_drop, lbt;
+
+	lora_link_relay_stats(&fwd, &fwd_drop, &lbt);
 
 	if (app_time_get(&tep, &tsrc, &tage)) {
 		snprintf(time_json, sizeof(time_json), "{\"epoch\":%lld,\"src\":\"%c\",\"age\":%u}",
@@ -237,7 +241,8 @@ static void send_status(void)
 		 ",\"up\":%u,\"awake\":null,\"nodes\":%d,\"link\":%s,\"radio\":0,\"rssi\":%s"
 		 ",\"rx\":0,\"dup\":0,\"bad\":0,\"tx\":0,\"lbt\":0,\"bcn_n\":0,\"bcn_in\":null"
 		 ",\"cs\":\"%.160s\",\"cslink\":%s,\"cspeer\":%s%s%s,\"csd\":%s,\"cscal\":%d"
-		 ",\"evac\":%s%s%s,\"tag\":%s,\"mesh\":%s,\"phone_mtu\":%u,\"pos\":null,\"time\":%s}",
+		 ",\"evac\":%s%s%s,\"tag\":%s,\"mesh\":%s,\"phone_mtu\":%u,\"pos\":null,\"time\":%s"
+		 ",\"relay\":%s,\"fwd\":%u,\"ttl\":%u}",
 		 (unsigned int)(k_uptime_get() / 1000), neighbour_count(),
 		 lora_link_connected() ? "true" : "false",
 		 have_rssi ? (snprintf(b1, sizeof(b1), "%d", rssi), b1) : "null", desc,
@@ -246,7 +251,8 @@ static void send_status(void)
 		 num(b2, sizeof(b2), have_cs ? cs.d.ifft : NAN, 2), cs_ranging_cal_cm(),
 		 have_tgt ? "\"" : "", have_tgt ? tgt : "null", have_tgt ? "\"" : "",
 		 cs_ranging_tag() ? "true" : "false",
-		 IS_ENABLED(CONFIG_APP_MESH_STUB) ? "true" : "false", ble_dash_mtu(), time_json);
+		 IS_ENABLED(CONFIG_APP_MESH_STUB) ? "true" : "false", ble_dash_mtu(), time_json,
+		 lora_link_relay() ? "true" : "false", fwd, (unsigned int)lora_link_mesh_ttl());
 	emit(dline);
 }
 
@@ -531,6 +537,44 @@ static void handle_command(const char *cmd)
 		emit(line);
 		k_mutex_unlock(&fmt_mtx);
 		send_hello();
+	} else if (strncmp(cmd, "RELAY ", 6) == 0) {
+		/* RELAY 1 | RELAY 0 - the §6 relay role, persisted, applied at once. */
+		const char *v = cmd + 6;
+		bool on = strcmp(v, "1") == 0 || strcmp(v, "on") == 0;
+
+		if (!on && strcmp(v, "0") != 0 && strcmp(v, "off") != 0) {
+			send_err("RELAY 1 | RELAY 0");
+			return;
+		}
+		if (node_cfg_set_relay(on) != 0) {
+			send_err("RELAY not saved");
+			return;
+		}
+		lora_link_set_relay(on);
+		k_mutex_lock(&fmt_mtx, K_FOREVER);
+		snprintf(line, sizeof(line), "{\"t\":\"cfg\",\"relay\":%s,\"applied\":\"now\"}",
+			 on ? "true" : "false");
+		emit(line);
+		k_mutex_unlock(&fmt_mtx);
+	} else if (strncmp(cmd, "TTL ", 4) == 0) {
+		/* TTL <1-3> - ttl of the frames this node originates, persisted.
+		 * 3 is the ceiling: receivers drop ttl > 3 as damage (§4).
+		 */
+		int t = cmd[4] - '0';
+
+		if (t < 1 || t > 3 || cmd[5] != '\0') {
+			send_err("TTL <1-3>");
+			return;
+		}
+		if (node_cfg_set_mesh_ttl((uint8_t)t) != 0) {
+			send_err("TTL not saved");
+			return;
+		}
+		lora_link_set_mesh_ttl((uint8_t)t);
+		k_mutex_lock(&fmt_mtx, K_FOREVER);
+		snprintf(line, sizeof(line), "{\"t\":\"cfg\",\"ttl\":%d,\"applied\":\"now\"}", t);
+		emit(line);
+		k_mutex_unlock(&fmt_mtx);
 	} else if (strncmp(cmd, "NODEID ", 7) == 0) {
 		const char *id = cmd + 7;
 		bool ok = strlen(id) == 3 && id[0] >= 'A' && id[0] <= 'Z';

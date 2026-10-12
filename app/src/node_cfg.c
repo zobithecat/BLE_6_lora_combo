@@ -18,6 +18,12 @@ LOG_MODULE_REGISTER(node_cfg, CONFIG_APP_LOG_LEVEL);
 static char node_id[NODE_ID_MAX_BYTES + 1] = CONFIG_APP_NODE_ID;
 static char sender_id[SENDER_ID_MAX_BYTES + 1] = CONFIG_APP_SENDER_ID;
 static char cs_cal_str[12] = "0"; /* decimal cm, stored as text like the ids */
+#if defined(CONFIG_APP_LORA_RELAY_DEFAULT)
+static char relay_str[2] = "1";
+#else
+static char relay_str[2] = "0";
+#endif
+static char ttl_str[2] = { '0' + CONFIG_APP_LORA_MESH_TTL, '\0' };
 
 static int cfg_set(const char *name, size_t len, settings_read_cb read_cb, void *cb_arg)
 {
@@ -31,6 +37,12 @@ static int cfg_set(const char *name, size_t len, settings_read_cb read_cb, void 
 	} else if (settings_name_steq(name, "sender_id", &next) && next == NULL) {
 		dst = sender_id;
 		dst_sz = sizeof(sender_id);
+	} else if (settings_name_steq(name, "relay", &next) && next == NULL) {
+		dst = relay_str;
+		dst_sz = sizeof(relay_str);
+	} else if (settings_name_steq(name, "ttl", &next) && next == NULL) {
+		dst = ttl_str;
+		dst_sz = sizeof(ttl_str);
 	} else if (settings_name_steq(name, "cs_cal_cm", &next) && next == NULL) {
 		dst = cs_cal_str;
 		dst_sz = sizeof(cs_cal_str);
@@ -123,4 +135,31 @@ int node_cfg_set_cs_cal_cm(int cm)
 	}
 	snprintf(v, sizeof(v), "%d", cm);
 	return cfg_store("cs_cal_cm", cs_cal_str, sizeof(cs_cal_str), v);
+}
+
+bool node_cfg_relay(void)
+{
+	return relay_str[0] == '1';
+}
+
+int node_cfg_set_relay(bool on)
+{
+	return cfg_store("relay", relay_str, sizeof(relay_str), on ? "1" : "0");
+}
+
+uint8_t node_cfg_mesh_ttl(void)
+{
+	int v = ttl_str[0] - '0';
+
+	return (v >= 1 && v <= 3) ? (uint8_t)v : 3;
+}
+
+int node_cfg_set_mesh_ttl(uint8_t ttl)
+{
+	char v[2] = { (char)('0' + ttl), '\0' };
+
+	if (ttl < 1 || ttl > 3) {
+		return -EINVAL;
+	}
+	return cfg_store("ttl", ttl_str, sizeof(ttl_str), v);
 }

@@ -503,6 +503,54 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_cfg,
 			   cmd_cfg_mesh_reset, 1, 0),
 	SHELL_SUBCMD_SET_END);
 
+static int cmd_relay(const struct shell *sh, size_t argc, char **argv)
+{
+	if (argc >= 2) {
+		bool on = strcmp(argv[1], "on") == 0 || strcmp(argv[1], "1") == 0;
+
+		if (!on && strcmp(argv[1], "off") != 0 && strcmp(argv[1], "0") != 0) {
+			shell_error(sh, "relay on | relay off");
+			return -EINVAL;
+		}
+		int err = node_cfg_set_relay(on);
+
+		if (err) {
+			shell_error(sh, "not saved (err %d)", err);
+			return err;
+		}
+		lora_link_set_relay(on);
+	}
+
+	uint32_t fwd, dropped, lbt;
+
+	lora_link_relay_stats(&fwd, &dropped, &lbt);
+	shell_print(sh, "relay %s (persisted) - forwarded %u, dropped %u, lbt defers %u",
+		    lora_link_relay() ? "ON" : "off", fwd, dropped, lbt);
+	return 0;
+}
+
+static int cmd_ttl(const struct shell *sh, size_t argc, char **argv)
+{
+	if (argc >= 2) {
+		int t = atoi(argv[1]);
+
+		if (t < 1 || t > 3) {
+			shell_error(sh, "ttl 1..3 (receivers drop ttl > 3 as damage, PROTOCOL.md §4)");
+			return -EINVAL;
+		}
+		int err = node_cfg_set_mesh_ttl((uint8_t)t);
+
+		if (err) {
+			shell_error(sh, "not saved (err %d)", err);
+			return err;
+		}
+		lora_link_set_mesh_ttl((uint8_t)t);
+	}
+	shell_print(sh, "originated frames go out at ttl <= %u (persisted; HB stays 1)",
+		    lora_link_mesh_ttl());
+	return 0;
+}
+
 static int cmd_evac(const struct shell *sh, size_t argc, char **argv)
 {
 	char t[8];
@@ -553,6 +601,9 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_pager,
 	SHELL_CMD_ARG(cscal, NULL,
 		      "CS distance calibration: cscal <true_m> (after 2+ visits at that distance) | clear | show",
 		      cmd_cscal, 1, 1),
+	SHELL_CMD_ARG(relay, NULL, "LoRa relay role: relay on | relay off (persisted)", cmd_relay,
+		      1, 1),
+	SHELL_CMD_ARG(ttl, NULL, "ttl of originated frames: ttl 1..3 (persisted)", cmd_ttl, 1, 1),
 	SHELL_CMD_ARG(evac, NULL, "Guide to one node: evac <id> | evac off", cmd_evac, 1, 1),
 	SHELL_CMD_ARG(tag, NULL, "Room positioning tag: tag on | tag off", cmd_tag, 1, 1),
 	SHELL_CMD(channel, NULL, "(Explains why there is no channel setting)", cmd_channel),
