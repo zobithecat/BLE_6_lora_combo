@@ -42,9 +42,13 @@ PATTERNS = [
     ("lora_message",
      # ttl is optional: firmware before 2026-08-14 omits it, and the reply
      # sizing falls back to mesh-wide when it is absent.
-     re.compile(r"I: message \[(-?\d+) dBm / (-?\d+) dB(?: / ttl (\d+))?\]: (.*)"),
+     # 'from <src>' (2026-10-19) is the envelope origin: the only sender a
+     # !TX / !MSG / !ACK line has. Optional too.
+     re.compile(r"I: message \[(-?\d+) dBm / (-?\d+) dB(?: / ttl (\d+))?"
+                r"(?: / from (\S+))?\]: (.*)"),
      lambda m: {"rssi": int(m[1]), "snr": int(m[2]),
-                "ttl": int(m[3]) if m[3] else None, "text": m[4].strip()}),
+                "ttl": int(m[3]) if m[3] else None,
+                "src": m[4] if m[4] else None, "text": m[5].strip()}),
     ("lora_neighbour",
      re.compile(r'I: new neighbour "(.+?)"(?: \(reported rssi (-?\d+) dBm\))?'),
      lambda m: {"id": m[1], "rssi": int(m[2]) if m[2] else None}),
