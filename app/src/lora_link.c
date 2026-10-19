@@ -148,6 +148,7 @@ K_MSGQ_DEFINE(line_q, sizeof(struct line_item), 8, 4);
 
 static int16_t last_rssi;
 static int8_t last_snr;
+static char last_rx_src[8]; /* envelope src of the last frame dispatched */
 static bool signal_valid;
 
 static float cs_distance_m;
@@ -1195,6 +1196,12 @@ static void rx_dispatch(const char *line)
 	 */
 	last_rx_ttl = hdr.ttl;
 	last_rx_len = (uint16_t)strlen(line);
+	/* And the origin: the envelope keeps it across relay hops (§4), and
+	 * the v1.26/v1.27 planes (!TX, !MSG/!ACK) name no sender inside the
+	 * line - the edge daemon needs it from here.
+	 */
+	strncpy(last_rx_src, hdr.src, sizeof(last_rx_src) - 1);
+	last_rx_src[sizeof(last_rx_src) - 1] = '\0';
 
 	/* §6 relay loop, fourth step (grammar, own echo, dedup are above):
 	 * forward first, then consume. Only frames that pass the §4 grammar.
@@ -1216,6 +1223,11 @@ static void rx_dispatch(const char *line)
 
 	nav_observe(hdr.orig, hdr.ttl);
 	process_rx_line(hdr.orig);
+}
+
+const char *lora_link_last_src(void)
+{
+	return last_rx_src;
 }
 
 static void rx_thread(void *p1, void *p2, void *p3)

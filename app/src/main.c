@@ -41,8 +41,11 @@ static void on_lora_message(const char *text)
 		 * inside the bracket — the daemon's pattern takes it as
 		 * optional, so an older board still parses.
 		 */
-		LOG_INF("message [%d dBm / %d dB / ttl %u]: %s", rssi, snr,
-			lora_link_last_ttl(), text);
+		/* ... and the origin id (v1.26/v1.27 planes carry none in the
+		 * line). Also optional in the daemon's pattern.
+		 */
+		LOG_INF("message [%d dBm / %d dB / ttl %u / from %s]: %s", rssi, snr,
+			lora_link_last_ttl(), lora_link_last_src(), text);
 	} else {
 		LOG_INF("message: %s", text);
 	}
