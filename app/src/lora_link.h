@@ -75,6 +75,8 @@ int lora_link_send_line_ttl(const char *line, uint8_t ttl);
  * sizing replies. 0 until something has been received.
  */
 uint8_t lora_link_last_ttl(void);
+/* Envelope src (origin id) of the last frame delivered; "" before the first. */
+const char *lora_link_last_src(void);
 
 /* True while beacons from at least one peer are arriving. */
 bool lora_link_connected(void);
