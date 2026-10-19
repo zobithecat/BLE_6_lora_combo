@@ -155,3 +155,11 @@ void lora_link_relay_stats(uint32_t *fwd, uint32_t *dropped, uint32_t *lbt_defer
  */
 void lora_link_set_mesh_ttl(uint8_t ttl);
 uint8_t lora_link_mesh_ttl(void);
+
+/* TX power, 0..LORA_PWR_MAX dBm (BLE_LINK v1.5 PWR): programmed into the
+ * modem before every transmit, so a change takes effect on the next frame.
+ * Boot value from node_cfg_tx_power(). hello.pwr_max = LORA_PWR_MAX.
+ */
+#define LORA_PWR_MAX 22 /* LLCC68 */
+void lora_link_set_tx_power(int8_t dbm);
+int8_t lora_link_tx_power(void);

@@ -49,3 +49,10 @@ int node_cfg_set_relay(bool on);
  */
 uint8_t node_cfg_mesh_ttl(void);
 int node_cfg_set_mesh_ttl(uint8_t ttl);
+
+/* LoRa TX power in dBm, 0..NODE_CFG_PWR_MAX (BLE_LINK v1.5 PWR). Persisted;
+ * default CONFIG_APP_LORA_TX_POWER. Applies from the next frame.
+ */
+#define NODE_CFG_PWR_MAX 22 /* LLCC68 maximum */
+int8_t node_cfg_tx_power(void);
+int node_cfg_set_tx_power(int dbm);
