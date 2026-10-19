@@ -252,6 +252,17 @@ class State:
         # Events derived here (car_in/out/hot) that the pump writes to the
         # JSONL/MQTT sinks after apply(); State itself holds no sinks.
         self.pending_events = []
+        # PROTOCOL v1.24-v1.27 planes (2026-10-19)
+        self.positions = {}        # id -> !POS row + arrival
+        self.clocks = {}           # id -> !TM row + arrival
+        self.probes = deque(maxlen=400)   # !TX rows heard (CSV export)
+        self.sos = {}              # "id/alarm" -> !SOS row, copies counted
+        self.amsgs = []            # ring: addressed messages heard / sent
+        self.amsg_out = {}         # mid -> our !MSG in flight (resends)
+        self.amsg_ack_q = []       # receipts we owe, each after a 4 x ToA hold
+        self.amsg_shown = deque(maxlen=32)   # (src, mid) displayed once
+        self.amsg_mid = 0          # per-sender counter, persisted (base36 on air)
+        self.pongs = deque(maxlen=40)        # PING results, 4-field PONGs
         self.ping_seq = 0
         # A car beacons as "P01" (!CAR) but its HB and PONG carry a display
         # name ("CAR01"). hb name -> car id, learned from the PONG that
@@ -302,7 +313,7 @@ class State:
 
     PONG_WINDOW_S = 12
 
-    def note_pong(self, text, now):
+    def note_pong(self, text, now, rssi=None, snr=None):
         """PONG<tab>seq<tab>name answering an addressed PING we sent: collect
         every name that answers within PONG_WINDOW_S; resolve_pongs() learns
         the alias only if exactly ONE name answered.
@@ -324,6 +335,145 @@ class State:
         if not hit or now - hit[1] > self.PONG_WINDOW_S:
             return
         hit[2].add(p[2].strip())
+        # §10 v1.26: a four-field PONG carries how our PING reached them.
+        self.pongs.append({"seq": seq, "dst": hit[0], "from": p[2].strip(),
+                           "rtt_s": round(now - hit[1], 1),
+                           "rssi": rssi, "snr": snr,
+                           "prssi": _i(p[3]) if len(p) >= 5 else None,
+                           "psnr": _i(p[4]) if len(p) >= 5 else None, "ts": now})
+
+    # ── v1.24-v1.27 planes ────────────────────────────────────────────────
+    def _sys_line(self, text, ev, now):
+        self.lora_messages.append({"dir": "sys", "text": text, "rssi": ev.get("rssi"),
+                                   "snr": ev.get("snr"), "ts": now})
+        del self.lora_messages[:-50]
+
+    def note_plane(self, ev, now):
+        """Position, time, field probe, SOS, addressed messages. Read-only
+        telemetry except !MSG / !ACK, where this router is an endpoint
+        (anchor_id) and owes receipts. 'src' is the envelope origin the
+        board logs; older boards give None."""
+        text, src = ev["text"], ev.get("src")
+        hops = None if ev.get("ttl") is None else max(0, 3 - ev["ttl"])
+        link = {"rssi": ev.get("rssi"), "snr": ev.get("snr"), "hops": hops, "ts": now}
+        if text.startswith("!POS\t"):
+            r = parse_pos(text)
+            if r:
+                self.positions[r["id"]] = dict(r, **link)
+                self.pending_events.append(dict({"type": "pos"}, **r, **link))
+        elif text.startswith("!TM\t"):
+            r = parse_tm(text)
+            if r and r["epoch"]:
+                # offset = sender's clock minus ours at arrival; cosmetic
+                self.clocks[r["id"]] = dict(r, **link, offset_s=round(r["epoch"] - now))
+                self.pending_events.append(dict({"type": "tm"}, **r, **link))
+        elif text.startswith("!TX\t"):
+            r = parse_tx(text)
+            if r:
+                row = dict(r, **link, src=src or "?", ttl=ev.get("ttl"))
+                self.probes.append(row)
+                self.pending_events.append(dict({"type": "probe"}, **row))
+        elif text.startswith("!SOS\t"):
+            r = parse_sos(text)
+            if r:
+                key = f"{r['id']}/{r['alarm']}"
+                s = self.sos.get(key)
+                if s is None:
+                    s = dict(r, first=now, copies=0)
+                    self.sos[key] = s
+                    self.pending_events.append(dict({"type": "sos"}, **r, **link))
+                    self._sys_line(f"[SOS] {r['id']} alarm {r['alarm']}: {r['text']}", ev, now)
+                s.update(r, copies=s["copies"] + 1, **link)
+        elif text.startswith("!EM\t"):
+            # §2 v1.26 SOS-profile announce. This router's radio (LLCC68)
+            # cannot follow to SF12: logged, shown, not acted on.
+            self._sys_line("[EM] " + text[4:64] + " - SOS 프로파일 전환 공지, 이 라우터(LLCC68)는 못 따라감", ev, now)
+            self.pending_events.append(dict({"type": "em", "text": text}, **link))
+        elif text.startswith("!MSG\t"):
+            r = parse_msg(text)
+            if not r:
+                return
+            for_us = r["dst"] == self.anchor_id
+            if for_us and src:
+                # §5 v1.27: every copy gets a receipt after 4 x ToA_rx, ttl
+                # per §8 v1.22 - hops + 1, >= 2 when the message came in weak.
+                weak = ((ev.get("rssi") is not None and ev["rssi"] < -95)
+                        or (ev.get("snr") is not None and ev["snr"] < 5))
+                ttl = min(3, max((hops or 0) + 1, 2 if weak else 1))
+                hold = 4 * toa_ms(len(text.encode()) + 16) / 1000.0
+                self.amsg_ack_q.append({"dst": src, "mid": r["mid"], "due": now + hold, "ttl": ttl})
+            key = (src, r["mid"])
+            if key in self.amsg_shown:
+                return  # a resend: receipted again above, shown once
+            self.amsg_shown.append(key)
+            row = dict({"dir": "rx" if for_us else "heard", "src": src or "?",
+                        "dst": r["dst"], "mid": r["mid"], "text": r["text"]}, **link)
+            self.amsgs.append(row)
+            del self.amsgs[:-50]
+            self.pending_events.append(dict({"type": "amsg"}, **row))
+        elif text.startswith("!ACK\t"):
+            r = parse_ack(text)
+            if r and r["dst"] == self.anchor_id:
+                o = self.amsg_out.get(r["mid"])
+                if o is not None:
+                    o["state"] = "acked"
+                    self._amsg_row(r["mid"], state="acked", ack_from=src or "?", acked_ts=now)
+                    self.pending_events.append({"type": "amsg_acked", "mid": r["mid"],
+                                                "dst": o["dst"], "from": src, "tries": o["tries"],
+                                                "ts": now})
+
+    def _amsg_row(self, mid, **kw):
+        for m in reversed(self.amsgs):
+            if m["dir"] == "tx" and m["mid"] == mid:
+                m.update(kw)
+                return
+
+    def amsg_send(self, dst, text, now):
+        """Queue one addressed message (v1.27): the sender thread transmits
+        it up to AMSG_SENDS times, one rtt_max apart, until an !ACK."""
+        if len(text.encode("utf-8")) > AMSG_TEXT_MAX:
+            raise ValueError("amsg > 40 B")
+        self.amsg_mid = (self.amsg_mid % (36 ** 4 - 1)) + 1
+        mid = b36(self.amsg_mid)
+        line = f"!MSG\t{dst}\t{mid}\t{text}"
+        toa = toa_ms(len(line.encode("utf-8")) + 16) / 1000.0
+        # there and back over two hops on the 2R-slot directed grid + the ACK hold
+        rtt = 2 * (2 + 4.5 * (2 * AMSG_GRID_R - 1)) * toa + 4 * toa
+        self.amsg_out[mid] = {"mid": mid, "dst": dst, "line": line, "tries": 0,
+                              "next": now, "rtt": rtt, "toa": toa, "state": "sending"}
+        self.amsgs.append({"dir": "tx", "src": self.anchor_id, "dst": dst, "mid": mid,
+                           "text": text, "ts": now, "state": "sending", "tries": 0})
+        del self.amsgs[:-50]
+        return mid
+
+    def amsg_tick(self, now):
+        """What the sender thread must put on air now: receipts whose hold
+        elapsed, and messages due for a (re)send. Also times messages out."""
+        out = []
+        due, self.amsg_ack_q = [a for a in self.amsg_ack_q if a["due"] <= now], \
+            [a for a in self.amsg_ack_q if a["due"] > now]
+        for a in due:
+            out.append((f"!ACK\t{a['dst']}\t{a['mid']}", a["ttl"]))
+        for mid, o in list(self.amsg_out.items()):
+            if o["state"] != "sending":
+                if now - o.get("done", now) > 600:
+                    del self.amsg_out[mid]   # late ACKs still land within this
+                continue
+            if now < o["next"]:
+                continue
+            if o["tries"] >= AMSG_SENDS:
+                o["state"], o["done"] = "undelivered", now
+                self._amsg_row(mid, state="undelivered")
+                self.pending_events.append({"type": "amsg_undelivered", "mid": mid,
+                                            "dst": o["dst"], "tries": o["tries"], "ts": now})
+                continue
+            o["tries"] += 1
+            # backoff: FNV1a(src) mod 8 x ToA + random(0 .. ToA)
+            import random
+            o["next"] = now + o["rtt"] + (fnv1a(self.anchor_id) % 8) * o["toa"] + random.random() * o["toa"]
+            self._amsg_row(mid, tries=o["tries"], last_tx=now)
+            out.append((o["line"], 3))
+        return out
 
     def resolve_pongs(self, now):
         for seq, (dst, sent, names) in list(self.ping_pending.items()):
@@ -533,10 +683,13 @@ class State:
                 # L1 system lines ('!'-prefixed, protocol v1.3) never enter
                 # the chat either; the dashboard is an endpoint too.
                 if ev["text"].startswith("PONG\t"):
-                    self.note_pong(ev["text"], now)
+                    self.note_pong(ev["text"], now, ev.get("rssi"), ev.get("snr"))
                 if ev["text"].startswith("!"):
                     if ev["text"].startswith("!CAR\t"):
                         self.note_car(ev, now)
+                    if ev["text"].startswith(("!POS\t", "!TM\t", "!TX\t", "!SOS\t",
+                                              "!MSG\t", "!ACK\t", "!EM\t")):
+                        self.note_plane(ev, now)
                     # !CSA\t<tag>\t<anchor>:<m>... — one round of a tag's
                     # anchor tour (room positioning). Every item is a pair.
                     if ev["text"].startswith("!CSA\t"):
@@ -689,6 +842,14 @@ class State:
                 "repeat": self.repeat,
                 "radar": self.radar,
                 "lora_messages": self.lora_messages,
+                "positions": self.positions,
+                "clocks": self.clocks,
+                "probes": list(self.probes)[-60:],
+                "probe_count": len(self.probes),
+                "sos": self.sos,
+                "amsgs": self.amsgs,
+                "pongs": list(self.pongs),
+                "node_classes": {i: node_class(i) for i in self.lora_neighbours},
                 "mesh_messages": self.mesh_messages,
                 "event_counts": self.counters,
             }
@@ -860,6 +1021,112 @@ def sim_thread(state):
                 state.note_pair(SIM_NODE, aid, max(0.1, d), None, None, now)
 
 
+# ── PROTOCOL v1.24-v1.27 planes (2026-10-19) ───────────────────────────────
+# Position (!POS), time (!TM), field probe (!TX), SOS (!SOS), addressed
+# messages (!MSG / !ACK). Parsers only; the State methods below keep them.
+
+AMSG_TEXT_MAX = 40     # §5 v1.27: one frame, always
+AMSG_SENDS = 3         # three sends in all, then undelivered
+AMSG_GRID_R = 2        # relays on the §6 grid, for the rtt bound
+
+
+def node_class(nid):
+    """§3 v1.25 node class from the id — a FALLBACK: hello.kind / the status
+    plane name the class when the node has one. P01-P09 vehicle pagers,
+    P0A-P4F and P50-P5F mask nodes (every nRF54L15 board)."""
+    if not nid or len(nid) < 2:
+        return ""
+    head, tail = nid[0].upper(), nid[1:].upper()
+    if head == "P":
+        try:
+            v = int(tail, 16)
+        except ValueError:
+            return ""
+        if 0x01 <= v <= 0x09:
+            return "vehicle"
+        if 0x0A <= v <= 0x4F or 0x50 <= v <= 0x5F:
+            return "mask"
+        return ""
+    return {"R": "relay", "F": "fan", "E": "router"}.get(head, "")
+
+
+def _f(s):
+    """'-' -> None, else float; a bad field is None too, never a crash on air."""
+    s = (s or "").strip()
+    if s in ("", "-"):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _i(s):
+    v = _f(s)
+    return int(v) if v is not None else None
+
+
+def parse_pos(text):
+    """!POS\t<id>\t<lat>\t<lon>\t<acc_m>\t<src>\t<age_s>\t<floor> (v1.24).
+    Reads the first eight fields, ignores the rest."""
+    p = text.split("\t")
+    if p[0] != "!POS" or len(p) < 8:
+        return None
+    return {"id": p[1].strip(), "lat": _f(p[2]), "lon": _f(p[3]), "acc_m": _i(p[4]),
+            "src": p[5].strip() or "-", "age_s": _i(p[6]), "floor": p[7].strip() or "-"}
+
+
+def parse_tm(text):
+    """!TM\t<id>\t<epoch_s>\t<src>\t<age_s>\t<tz> (v1.25)."""
+    p = text.split("\t")
+    if p[0] != "!TM" or len(p) < 6:
+        return None
+    return {"id": p[1].strip(), "epoch": _i(p[2]), "src": p[3].strip() or "-",
+            "age_s": _i(p[4]), "tz": p[5].strip() or "-"}
+
+
+def parse_tx(text):
+    """!TX\t<run>\t<seq>\t<ts>\t<lat>\t<lon>\t<pwr> (v1.26), the field probe.
+    No id inside: the sender is the envelope src the board logs as 'from'."""
+    p = text.split("\t")
+    if p[0] != "!TX" or len(p) < 7:
+        return None
+    run = p[1].strip()
+    if not re.fullmatch(r"[A-Za-z0-9]{1,8}", run):
+        return None
+    return {"run": run, "seq": _i(p[2]), "sender_ts": _i(p[3]), "lat": _f(p[4]),
+            "lon": _f(p[5]), "pwr": _i(p[6])}
+
+
+def parse_sos(text):
+    """!SOS\t<id>\t<alarm>\t<lat>\t<lon>\t<batt>\t<text> (v1.26); text is the
+    last field and may contain tabs."""
+    p = text.split("\t", 6)
+    if p[0] != "!SOS" or len(p) < 6:
+        return None
+    return {"id": p[1].strip(), "alarm": (p[2].strip() or "?")[:1], "lat": _f(p[3]),
+            "lon": _f(p[4]), "batt": _i(p[5]), "text": p[6] if len(p) > 6 else ""}
+
+
+def parse_msg(text):
+    """!MSG\t<dst>\t<mid>\t<text> (v1.27); text last, may contain tabs."""
+    p = text.split("\t", 3)
+    if p[0] != "!MSG" or len(p) < 4:
+        return None
+    mid = p[2].strip()
+    if not re.fullmatch(r"[0-9A-Za-z]{1,4}", mid):
+        return None
+    return {"dst": p[1].strip().upper(), "mid": mid, "text": p[3]}
+
+
+def parse_ack(text):
+    """!ACK\t<dst>\t<mid> (v1.27): dst = the ORIGINAL sender."""
+    p = text.split("\t")
+    if p[0] != "!ACK" or len(p) < 3:
+        return None
+    return {"dst": p[1].strip().upper(), "mid": p[2].strip()}
+
+
 def hop_label(text, ttl):
     """Hop count of a received frame, or None when unknowable.
 
@@ -885,7 +1152,8 @@ def hop_label(text, ttl):
         return "direct"
     fixed3 = (head in ("PING", "PONG", "CS", "!CS", "!SYS", "!AL", "!GL",
                        "!GQ", "!GN", "!BL", "!BQ", "!BN", "!FAN", "!FS",
-                       "!FO", "!FH", "!VA", "!VN", "!CAR", "!CSA")
+                       "!FO", "!FH", "!VA", "!VN", "!CAR", "!CSA",
+                       "!POS", "!TM", "!TX", "!SOS", "!MSG", "!EM")
               or (not text.startswith("!")
                   and head not in ("HB", "PING", "PONG")))
     if fixed3:
@@ -1728,6 +1996,33 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
  <div class=card><h2>🚗 차량 <small style="font-weight:400;color:var(--dim)">!CAR · v1.23</small></h2>
   <table id=cartab></table>
   <div class=sub style="margin-top:6px">주차 중엔 딥슬립 → 3분마다 비콘. 주행 중엔 비콘 없음(전환 때 1발) — 대신 HB로 살아 있음을 본다. <b>깨우기</b>는 주소지정 PING — 차가 PONG하고 30분간 깨어 있는다.</div></div>
+ <div class=card id=soscard style="display:none;border-color:#e5534b"><h2 style="color:#ff7b72">🆘 SOS <small style="font-weight:400;color:var(--dim)">!SOS · v1.26</small></h2>
+  <table id=sostab></table>
+  <div class=sub>발신자는 60초마다 반복합니다. 같은 alarm 글자는 같은 사건입니다. 이 라우터(LLCC68)는 SOS 프로파일(SF12)로 못 따라가므로 normal 프로파일에서 들리는 것만 보입니다.</div></div>
+ <div class=card><h2>✉️ 주소 지정 메시지 <small style="font-weight:400;color:var(--dim)">!MSG / !ACK · v1.27</small></h2>
+  <div id=amsgs style="max-height:220px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;margin-bottom:10px"></div>
+  <form id=amsgform style="display:flex;gap:8px">
+   <input id=amsgdst placeholder="대상 (P51)" maxlength=3 style="width:80px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 10px">
+   <input id=amsgtext placeholder="40 B까지, 영수증 올 때까지 3번 송신" maxlength=40 style="flex:1;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 10px">
+   <button type=submit style="background:var(--accent);border:0;border-radius:8px;color:#fff;padding:6px 14px;cursor:pointer">보내기</button>
+  </form><div class=sub id=amsgstat></div></div>
+ <div class=card><h2>📍 위치 <small style="font-weight:400;color:var(--dim)">!POS · v1.24</small></h2>
+  <table id=postab></table></div>
+ <div class=card><h2>🕒 시계 <small style="font-weight:400;color:var(--dim)">!TM · v1.25</small></h2>
+  <table id=tmtab></table>
+  <div class=sub>G(GNSS) &gt; N(NTP) &gt; P(폰) &gt; R(중계). 기준은 이 Pi의 시계.</div></div>
+ <div class=card><h2>🧪 필드 프로브 <small style="font-weight:400;color:var(--dim)">!TX · v1.26</small></h2>
+  <div class=sub id=probesum>아직 없음</div>
+  <table id=probetab style="margin-top:6px"></table>
+  <div class=sub style="margin-top:6px"><a href="/probes.csv" style="color:var(--accent)">CSV 내보내기</a> — (run, seq)로 폰 CSV와 합칩니다</div></div>
+ <div class=card><h2>📶 링크 점검 <small style="font-weight:400;color:var(--dim)">PING / PONG · v1.21+v1.26</small></h2>
+  <form id=pingform style="display:flex;gap:8px;margin-bottom:8px">
+   <input id=pingdst placeholder="대상 (P11)" maxlength=3 style="width:80px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 10px">
+   <button type=submit style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:6px 14px;cursor:pointer">PING</button>
+   <span class=sub id=pingstat></span>
+  </form>
+  <table id=pongtab></table>
+  <div class=sub>왕복 = 응답 그리드 포함(P10은 슬롯 6이라 6~7초). ← 상대가 들은 우리 신호, → 우리가 들은 응답.</div></div>
  <div class=card><h2>🌀 팬 제어 (LoRa)</h2>
   <table id=fantab><tr><th>팬</th><th>duty</th><th>RPM</th><th>수신</th><th>OTA</th></tr></table>
   <div class=sub id=fanota style="margin-top:6px"></div>
@@ -2093,6 +2388,43 @@ carT.innerHTML+=`<tr${stale?' style="opacity:.55"':''}><td>${esc(cid)}</td><td>$
 carT.querySelectorAll('button.carwake').forEach(b=>b.onclick=async()=>{
 try{const r=await fetch('/ping',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dst:b.dataset.id})});
 b.textContent=r.ok?'보냄':'실패';}catch(e){b.textContent='실패'}});
+// ── v1.24-v1.27 planes ──
+const sosE=Object.values(d.sos||{});const sosC=document.getElementById('soscard');
+sosC.style.display=sosE.length?'':'none';
+if(sosE.length){const st=document.getElementById('sostab');st.innerHTML='<tr><th>노드</th><th>alarm</th><th>내용</th><th>위치</th><th>배터리</th><th>처음</th><th>마지막</th><th>복사본</th><th>링크</th></tr>';
+for(const s of sosE.sort((a,b)=>b.ts-a.ts)){const live=(Date.now()/1e3-s.ts)<180;
+const pos=(s.lat!=null&&s.lon!=null)?`<a href="https://www.openstreetmap.org/?mlat=${s.lat}&mlon=${s.lon}#map=18/${s.lat}/${s.lon}" target=_blank style="color:var(--accent)">${s.lat.toFixed(5)}, ${s.lon.toFixed(5)}</a>`:'—';
+st.innerHTML+=`<tr${live?'':' style="opacity:.55"'}><td><b>${esc(s.id)}</b></td><td>${esc(s.alarm)}</td><td><b style="color:#ff7b72">${esc(s.text||'')}</b></td><td>${pos}</td><td>${s.batt??'—'}%</td><td>${age(s.first)}</td><td>${age(s.ts)}</td><td>${s.copies}</td><td>${s.hops==null?'?':s.hops===0?'직접':s.hops+'홉'} · ${s.rssi??'?'} dBm</td></tr>`;}}
+const am=document.getElementById('amsgs');const amStick=am.scrollTop+am.clientHeight>=am.scrollHeight-10;
+am.innerHTML=(d.amsgs||[]).map(m=>{const tx=m.dir==='tx';
+let meta;if(tx){meta=m.state==='acked'?`✓ ${esc(m.ack_from||'')} 영수증 (${m.tries}회)`:m.state==='undelivered'?`✗ 미전달 (${m.tries}회)`:`영수증 대기 ${m.tries}/3`;}
+else meta=(m.dir==='heard'?'엿들음 → '+esc(m.dst)+' · ':'')+`${m.hops==null?'?':m.hops===0?'직접':m.hops+'홉'} · ${m.rssi??'?'} dBm`;
+const who=tx?`→ ${esc(m.dst)}`:`${esc(m.src)} →${m.dir==='heard'?' '+esc(m.dst):''}`;
+return `<div style="align-self:${tx?'flex-end':'flex-start'};max-width:80%;background:${tx?'#1f3a5f':m.dir==='heard'?'#1b1f24':'#21262d'};border:1px solid var(--line);border-radius:10px;padding:5px 10px;font-size:13px;${m.dir==='heard'?'opacity:.7':''}"><span style="color:var(--dim);font-size:11px">${who} · #${esc(m.mid)}</span><br>${esc(m.text)}<span style="color:var(--dim);font-size:10px;margin-left:8px">${meta} · ${age(m.ts)}</span></div>`;}).join('')||'<div class=sub>아직 없음</div>';
+if(amStick)am.scrollTop=am.scrollHeight;
+const pt2=document.getElementById('postab');const posE=Object.values(d.positions||{});
+pt2.innerHTML='<tr><th>노드</th><th>위치</th><th>정확도</th><th>출처</th><th>층</th><th>fix 나이</th><th>수신</th><th>링크</th></tr>';
+if(!posE.length)pt2.innerHTML+='<tr><td colspan=8 style="color:var(--dim)">들린 위치 없음</td></tr>';
+for(const p of posE.sort((a,b)=>b.ts-a.ts)){const srcN={P:'폰',G:'GNSS',M:'수동'}[p.src]||p.src;
+const pos=(p.lat!=null&&p.lon!=null)?`<a href="https://www.openstreetmap.org/?mlat=${p.lat}&mlon=${p.lon}#map=18/${p.lat}/${p.lon}" target=_blank style="color:var(--accent)">${p.lat.toFixed(5)}, ${p.lon.toFixed(5)}</a>`:'—';
+pt2.innerHTML+=`<tr><td><b>${esc(p.id)}</b></td><td>${pos}</td><td>${p.acc_m!=null?'±'+p.acc_m+' m':'—'}</td><td>${esc(srcN)}</td><td>${esc(p.floor)}</td><td>${p.age_s!=null?p.age_s+' s':'—'}</td><td>${age(p.ts)}</td><td>${p.hops==null?'?':p.hops===0?'직접':p.hops+'홉'} · ${p.rssi??'?'} dBm</td></tr>`;}
+const tt=document.getElementById('tmtab');const tmE=Object.values(d.clocks||{});
+tt.innerHTML='<tr><th>노드</th><th>노드 시계 (수신 시점)</th><th>출처</th><th>동기 나이</th><th>tz</th><th>이 Pi와 차이</th><th>수신</th></tr>';
+if(!tmE.length)tt.innerHTML+='<tr><td colspan=7 style="color:var(--dim)">들린 시계 없음</td></tr>';
+for(const c of tmE.sort((a,b)=>b.ts-a.ts)){const srcN={G:'GNSS',N:'NTP',P:'폰',R:'중계'}[c.src]||c.src;
+tt.innerHTML+=`<tr><td><b>${esc(c.id)}</b></td><td>${new Date(c.epoch*1e3).toLocaleString('ko-KR')}</td><td>${esc(srcN)}</td><td>${c.age_s!=null?c.age_s+' s':'—'}</td><td>${esc(c.tz)}</td><td>${c.offset_s>0?'+':''}${c.offset_s} s</td><td>${age(c.ts)}</td></tr>`;}
+const prb=d.probes||[];const ps=document.getElementById('probesum');const ptab=document.getElementById('probetab');
+if(!prb.length){ps.textContent='아직 없음';ptab.innerHTML='';}else{
+const runs={};for(const p of prb){const k=p.src+'/'+p.run;const r=runs[k]=runs[k]||{src:p.src,run:p.run,n:0,maxseq:0,rssi:[],last:0};r.n++;r.maxseq=Math.max(r.maxseq,p.seq||0);if(p.rssi!=null)r.rssi.push(p.rssi);r.last=Math.max(r.last,p.ts);}
+ps.textContent=`${d.probe_count}건 수신 (최근 ${prb.length}건 표시)`;
+ptab.innerHTML='<tr><th>보낸 노드</th><th>run</th><th>들음 / 최대 seq</th><th>RSSI 중앙값</th><th>마지막</th></tr>';
+for(const r of Object.values(runs).sort((a,b)=>b.last-a.last)){const rs=r.rssi.sort((a,b)=>a-b);const med=rs.length?rs[rs.length>>1]:null;
+ptab.innerHTML+=`<tr><td>${esc(r.src)}</td><td>${esc(r.run)}</td><td>${r.n} / ${r.maxseq}${r.maxseq?` <small>(${Math.round(100*r.n/r.maxseq)}%)</small>`:''}</td><td>${med??'—'} dBm</td><td>${age(r.last)}</td></tr>`;}}
+const pg=document.getElementById('pongtab');const pongs=(d.pongs||[]).slice().reverse().slice(0,12);
+pg.innerHTML='<tr><th>seq</th><th>대상</th><th>응답</th><th>왕복</th><th>← 상대가 들은 우리</th><th>→ 우리가 들은 응답</th><th>시각</th></tr>';
+if(!pongs.length)pg.innerHTML+='<tr><td colspan=7 style="color:var(--dim)">아직 없음</td></tr>';
+for(const p of pongs)pg.innerHTML+=`<tr><td>${p.seq}</td><td>${esc(p.dst)}</td><td>${esc(p.from)}${p.from!==p.dst?' <small style="color:var(--warn,#d29922)">(다른 노드)</small>':''}</td><td>${p.rtt_s} s</td><td>${p.prssi!=null?p.prssi+' dBm / '+p.psnr+' dB':'<small>(2필드 PONG)</small>'}</td><td>${p.rssi??'?'} dBm / ${p.snr??'?'} dB</td><td>${age(p.ts)}</td></tr>`;
+const ltc=document.getElementById('lora');for(const tr of ltc.querySelectorAll('tr')){const id=tr.cells[0]&&tr.cells[0].textContent;const cls=(d.node_classes||{})[id];if(cls&&tr.cells[0]&&!tr.cells[0].querySelector('small'))tr.cells[0].innerHTML+=` <small style="color:var(--dim)">${({vehicle:'차량',mask:'마스크',relay:'릴레이',fan:'팬',router:'라우터'})[cls]||cls}</small>`;}
 const at=document.getElementById('altab');
 at.innerHTML='<tr><th>#</th><th>구분</th><th>sev</th><th>지시</th><th>발령</th><th></th></tr>';
 const als=d.alerts||[];
@@ -2167,6 +2499,15 @@ if(flStick)fl.scrollTop=fl.scrollHeight;
 document.getElementById('counts').textContent='events: '+
 Object.entries(d.event_counts).map(([k,v])=>`${k} ${v}`).join(' · ');
 }catch(e){document.getElementById('port').className='pill bad'}}
+document.getElementById('amsgform').onsubmit=async e=>{e.preventDefault();
+const dst=document.getElementById('amsgdst').value.trim().toUpperCase(),text=document.getElementById('amsgtext').value.trim();
+const st=document.getElementById('amsgstat');if(!dst||!text)return;
+try{const r=await fetch('/amsg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dst,text})});const j=await r.json();
+st.textContent=r.ok?`#${j.mid} 보냄 - 영수증 대기`:(j.error||'실패');if(r.ok)document.getElementById('amsgtext').value='';}catch(err){st.textContent='실패'}};
+document.getElementById('pingform').onsubmit=async e=>{e.preventDefault();
+const dst=document.getElementById('pingdst').value.trim().toUpperCase();const st=document.getElementById('pingstat');if(!dst)return;
+try{const r=await fetch('/ping',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dst})});const j=await r.json();
+st.textContent=r.ok?`보냄: ${j.sent.split(String.fromCharCode(9)).join(' ')} - 응답은 7초쯤 뒤`:(j.error||'실패');}catch(err){st.textContent='실패'}};
 function wireSend(formId,inputId,url){
 document.getElementById(formId).addEventListener('submit',async ev=>{
 ev.preventDefault();
@@ -2267,6 +2608,21 @@ def send_l1_line(link, line, ttl=None):
         cmd += f" {int(ttl)}"
     link.state.note_frame("tx", line, ttl=int(ttl) if ttl is not None else 3)
     link.slow_send(cmd)
+
+
+def amsg_thread(state, link):
+    """Sender side of §5 v1.27 on this router: receipts after their hold,
+    our own messages up to three sends. Decides under the lock, transmits
+    outside it (slow_send paces on the serial link)."""
+    while True:
+        time.sleep(0.3)
+        try:
+            with state._lock:
+                todo = state.amsg_tick(time.time())
+            for line, ttl in todo:
+                send_l1_line(link, line, ttl)
+        except Exception as e:  # never let a bad line stop receipts
+            print(f"amsg: {e}", file=sys.stderr)
 
 
 def send_l1_stream(state, link, lines, label="", ttl=None):
@@ -3024,6 +3380,26 @@ def make_handler(state, link, cfg):
                     except ValueError:
                         pass
                 return
+            # !TX field probes heard here (v1.26): one row each, to merge with
+            # the phones' CSVs on (run, seq).
+            if self.path == "/probes.csv":
+                with state._lock:
+                    rows = list(state.probes)
+                out = ["time,run,seq,sender_ts,src,rssi,snr,ttl,hops,pwr,lat,lon"]
+                for r in rows:
+                    t = datetime.datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%dT%H:%M:%S")
+                    out.append(",".join("" if v is None else str(v) for v in (
+                        t, r["run"], r["seq"], r.get("sender_ts"),
+                        r["src"], r["rssi"], r["snr"], r.get("ttl"), r["hops"], r["pwr"],
+                        r["lat"], r["lon"])))
+                body = ("\n".join(out) + "\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", "attachment; filename=probes.csv")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path.startswith("/car_vbat.csv"):
                 cid = (self.path.split("id=", 1)[1] if "id=" in self.path else "P01").split("&")[0]
                 if not re.fullmatch(r"[A-Z][0-9A-F]{2}", cid):
@@ -3205,6 +3581,26 @@ def make_handler(state, link, cfg):
                     line = f"PING\t{seq}\t{cfg['anchor_id']}\t{dst}"
                     send_l1_line(link, line, 3)
                     return self._json(200, {"ok": True, "sent": line})
+                except Exception as e:
+                    return self._json(500, {"error": str(e)})
+            # Addressed message (v1.27): {"dst": "P51", "text": "..."} ->
+            # !MSG with up to three sends until the destination's !ACK.
+            if self.path == "/amsg":
+                try:
+                    n = int(self.headers.get("Content-Length", 0))
+                    req = json.loads(self.rfile.read(n)) if n else {}
+                    dst = str(req.get("dst", "")).strip().upper()
+                    text = str(req.get("text", "")).strip().replace("\n", "[NL]")
+                    if not re.fullmatch(r"[A-Z][0-9A-F]{2}", dst):
+                        return self._json(400, {"error": "dst: a node id like P51"})
+                    if not text:
+                        return self._json(400, {"error": "empty message"})
+                    with state._lock:
+                        mid = state.amsg_send(dst, text, time.time())
+                        cache_save(state, "amsg.json", {"mid": state.amsg_mid})
+                    return self._json(200, {"ok": True, "mid": mid})
+                except ValueError as e:
+                    return self._json(400, {"error": str(e)})
                 except Exception as e:
                     return self._json(500, {"error": str(e)})
             # Fan control over LoRa: {"target": "*"|"F00", "duty": 0-100}
@@ -3531,6 +3927,10 @@ def main():
 
     threading.Thread(target=baro_thread, args=(state, cfg), daemon=True).start()
     threading.Thread(target=repeat_thread, args=(state, link), daemon=True).start()
+    _am = cache_load(state, "amsg.json")
+    if isinstance(_am, dict):
+        state.amsg_mid = int(_am.get("mid", 0))
+    threading.Thread(target=amsg_thread, args=(state, link), daemon=True).start()
     threading.Thread(target=radar_thread, args=(state, cfg), daemon=True).start()
     threading.Thread(target=book_shelf_warm, args=(state,), daemon=True).start()
     threading.Thread(target=sim_thread, args=(state,), daemon=True).start()
