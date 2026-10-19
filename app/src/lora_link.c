@@ -430,6 +430,9 @@ static int emit_line(const char *line, uint8_t ttl, bool pace)
 		LOG_ERR("line too long to wrap: %s", line);
 		return err;
 	}
+	if (strncmp(line, "!RB\t", 4) == 0 || strncmp(line, "!RS\t", 4) == 0) {
+		infra_until_ms = k_uptime_get() + INFRA_HOLD_MS; /* §10 v1.21 */
+	}
 	return emit_wrapped(wrapped, pace, false);
 }
 
@@ -442,10 +445,6 @@ static int emit_wrapped(const char *wrapped, bool pace, bool lbt)
 	int err;
 
 	k_mutex_lock(&radio_mtx, K_FOREVER);
-
-	if (strncmp(line, "!RB\t", 4) == 0 || strncmp(line, "!RS\t", 4) == 0) {
-		infra_until_ms = k_uptime_get() + INFRA_HOLD_MS;
-	}
 
 	rx_disarm();
 
@@ -1230,6 +1229,23 @@ const char *lora_link_last_src(void)
 	return last_rx_src;
 }
 
+void lora_link_set_tx_power(int8_t dbm)
+{
+	/* tx_cfg is programmed under radio_mtx before every transmit, so the
+	 * new value rides the next frame; rx_cfg keeps its own copy (unused
+	 * for power) and is left alone.
+	 */
+	k_mutex_lock(&radio_mtx, K_FOREVER);
+	tx_cfg.tx_power = CLAMP(dbm, 0, LORA_PWR_MAX);
+	k_mutex_unlock(&radio_mtx);
+	LOG_INF("LoRa TX power %d dBm", (int)tx_cfg.tx_power);
+}
+
+int8_t lora_link_tx_power(void)
+{
+	return tx_cfg.tx_power;
+}
+
 static void rx_thread(void *p1, void *p2, void *p3)
 {
 	ARG_UNUSED(p1);
@@ -1505,7 +1521,7 @@ static void modem_config_init(void)
 	tx_cfg.datarate = SF_9;
 	tx_cfg.coding_rate = CR_4_6;
 	tx_cfg.preamble_len = RF_PREAMBLE;
-	tx_cfg.tx_power = CONFIG_APP_LORA_TX_POWER;
+	tx_cfg.tx_power = node_cfg_tx_power(); /* persisted PWR, else Kconfig */
 	tx_cfg.tx = true;
 	tx_cfg.iq_inverted = false;
 	/* false selects the private sync word 0x12, matching RF_SYNC_WORD. */
