@@ -165,6 +165,15 @@ static uint32_t eof_timeout_ms = 500;
 /* Deferred range PONG */
 static bool pong_pending;
 static int64_t pong_due_ms;
+static int16_t pong_rssi; /* the PING's signal, echoed in the PONG (v1.26) */
+static int8_t pong_snr;
+/* §10 v1.21: a broadcast PING is answered by infrastructure only - the nodes
+ * that emit !RB (router beacon) or !RS (relay status). This radio is the
+ * edge router's when the daemon sends !RB through it, so the node learns
+ * its class from what it transmits rather than from a flag nobody sets.
+ */
+static int64_t infra_until_ms;
+#define INFRA_HOLD_MS (10 * 60 * 1000)
 static int32_t range_last_seq;
 
 static struct relay_seen relay_seen_state;
@@ -432,6 +441,10 @@ static int emit_wrapped(const char *wrapped, bool pace, bool lbt)
 	int err;
 
 	k_mutex_lock(&radio_mtx, K_FOREVER);
+
+	if (strncmp(line, "!RB\t", 4) == 0 || strncmp(line, "!RS\t", 4) == 0) {
+		infra_until_ms = k_uptime_get() + INFRA_HOLD_MS;
+	}
 
 	rx_disarm();
 
@@ -984,9 +997,45 @@ static void process_rx_line(const char *line)
 	 * still well inside the 5 s range-test interval.
 	 */
 	if (strncmp(line, "PING\t", 5) == 0) {
-		long seq = strtol(line + 5, NULL, 10);
+		/* PING\t<seq>[\t<from>[\t<dst>]] - §10 v1.21. Addressed: only
+		 * <dst> answers. Broadcast: only infrastructure answers. Every
+		 * other node stays silent - on 2026-10-14 P51's PING to P50 got
+		 * a PONG from this anchor instead, and our reply plus the relay's
+		 * forward of it took the channel from the pair under test.
+		 */
+		char pbuf[LORA_MAX_LINE_BYTES + 1];
+		char *field[4] = { 0 };
+		int nf = 0;
+
+		strncpy(pbuf, line, sizeof(pbuf) - 1);
+		pbuf[sizeof(pbuf) - 1] = '\0';
+		for (char *p = pbuf; p != NULL && nf < 4;) {
+			field[nf++] = p;
+			p = strchr(p, '\t');
+			if (p != NULL) {
+				*p++ = '\0';
+			}
+		}
+
+		long seq = strtol(field[1] ? field[1] : "0", NULL, 10);
+		bool addressed = nf >= 4 && field[3][0] != '\0' && field[3][0] != '-';
+
+		if (addressed) {
+			if (strcmp(field[3], node_cfg_node_id()) != 0 &&
+			    strcmp(field[3], node_cfg_sender_id()) != 0) {
+				LOG_DBG("PING #%ld for %s, not us", seq, field[3]);
+				mark_link_alive(now);
+				return;
+			}
+		} else if (now >= infra_until_ms) {
+			LOG_DBG("broadcast PING #%ld: not infrastructure, staying quiet", seq);
+			mark_link_alive(now);
+			return;
+		}
 
 		range_last_seq = (int32_t)seq;
+		pong_rssi = last_rssi;
+		pong_snr = last_snr;
 
 		/* §8: 4 x ToA of the frame we actually received, then OUR slot.
 		 *
@@ -1325,10 +1374,14 @@ static void housekeeping_thread(void *p1, void *p2, void *p3)
 			char pong[LORA_MAX_LINE_BYTES + 1];
 
 			pong_pending = false;
-			snprintf(pong, sizeof(pong), "PONG\t%d\t%s", range_last_seq,
-				 node_cfg_node_id());
+			/* PONG\t<seq>\t<id>\t<rssi>\t<snr> - §10 v1.26: how the PING
+			 * reached us, so the tester sees both directions.
+			 */
+			snprintf(pong, sizeof(pong), "PONG\t%d\t%s\t%d\t%d", range_last_seq,
+				 node_cfg_node_id(), (int)pong_rssi, (int)pong_snr);
 			emit_line(pong, RELAY_TTL_MESH, false);
-			LOG_INF(">>> PONG #%d", range_last_seq);
+			LOG_INF(">>> PONG #%d (%d dBm / %d dB)", range_last_seq, (int)pong_rssi,
+				(int)pong_snr);
 		}
 
 		/* Frame reassembly timeout: chunks stopped arriving, so the EOF
