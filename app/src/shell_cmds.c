@@ -9,6 +9,7 @@
  *     peripheral with no AT command set behind it.
  */
 
+#include "app_probe.h"
 #include "cs_ranging.h"
 #include "lora_link.h"
 #include "lora_rf.h"
@@ -551,6 +552,47 @@ static int cmd_ttl(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+static int cmd_pwr(const struct shell *sh, size_t argc, char **argv)
+{
+	if (argc >= 2) {
+		char *end;
+		long dbm = strtol(argv[1], &end, 10);
+		int err = (*end == '\0' && dbm >= 0 && dbm <= LORA_PWR_MAX)
+				  ? node_cfg_set_tx_power((int)dbm)
+				  : -EINVAL;
+
+		if (err) {
+			shell_error(sh, "pwr 0..%d dBm (err %d)", LORA_PWR_MAX, err);
+			return err;
+		}
+		lora_link_set_tx_power((int8_t)dbm);
+	}
+	shell_print(sh, "LoRa TX power %d dBm (persisted; 14 = KR920 legal profile)",
+		    lora_link_tx_power());
+	return 0;
+}
+
+static int cmd_tx(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+
+	struct app_probe p = { 0 };
+	long seq = strtol(argv[2], NULL, 10);
+
+	strncpy(p.run, argv[1], sizeof(p.run) - 1);
+	p.seq = seq > 0 ? (uint32_t)seq : 0;
+
+	int err = (strlen(argv[1]) < sizeof(p.run)) ? app_probe_send(&p) : -EINVAL;
+
+	if (err) {
+		shell_error(sh, "not sent (err %d) - run [A-Za-z0-9]{1,8}, seq >= 1", err);
+		return err;
+	}
+	shell_print(sh, "!TX %s #%u ts %s at %s,%s pwr %s queued", p.run, (unsigned int)p.seq,
+		    p.ts, p.lat, p.lon, p.pwr);
+	return 0;
+}
+
 static int cmd_evac(const struct shell *sh, size_t argc, char **argv)
 {
 	char t[8];
@@ -604,6 +646,8 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_pager,
 	SHELL_CMD_ARG(relay, NULL, "LoRa relay role: relay on | relay off (persisted)", cmd_relay,
 		      1, 1),
 	SHELL_CMD_ARG(ttl, NULL, "ttl of originated frames: ttl 1..3 (persisted)", cmd_ttl, 1, 1),
+	SHELL_CMD_ARG(pwr, NULL, "LoRa TX power: pwr [0..22 dBm] (persisted)", cmd_pwr, 1, 1),
+	SHELL_CMD_ARG(tx, NULL, "Field probe: tx <run> <seq> (!TX, one frame, ttl 3)", cmd_tx, 3, 0),
 	SHELL_CMD_ARG(evac, NULL, "Guide to one node: evac <id> | evac off", cmd_evac, 1, 1),
 	SHELL_CMD_ARG(tag, NULL, "Room positioning tag: tag on | tag off", cmd_tag, 1, 1),
 	SHELL_CMD(channel, NULL, "(Explains why there is no channel setting)", cmd_channel),

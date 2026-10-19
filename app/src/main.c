@@ -10,6 +10,7 @@
  * nodes actually are.
  */
 
+#include "app_probe.h"
 #include "app_time.h"
 #include "cs_ranging.h"
 #include "dash.h"
@@ -17,7 +18,9 @@
 #include "node_cfg.h"
 #include "relay.h"
 
+#include <errno.h>
 #include <stdio.h>
+#include <string.h>
 
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
@@ -29,6 +32,65 @@ LOG_MODULE_REGISTER(main, CONFIG_APP_LOG_LEVEL);
  * once a minute by default, so sampling every few seconds is plenty.
  */
 #define CS_BRIDGE_INTERVAL_MS 5000
+
+/* ── Field-test probe: !TX (PROTOCOL.md §5 v1.26) ──────────────────────── */
+
+bool app_probe_run_valid(const char *run)
+{
+	size_t n = 0;
+
+	for (; run[n] != '\0'; n++) {
+		char c = run[n];
+
+		if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) {
+			return false;
+		}
+	}
+	return n >= 1 && n <= 8;
+}
+
+/* One frame, never an L2 chat: the 2026-10-13 run sent it as [SOF]·body·
+ * [EOF] and lost most probes to the three-frame structure (§5 v1.26).
+ */
+int app_probe_send(struct app_probe *p)
+{
+	if (!app_probe_run_valid(p->run) || p->seq == 0) {
+		return -EINVAL;
+	}
+
+	int64_t ep;
+	char src;
+	uint32_t age;
+
+	if (app_time_get(&ep, &src, &age)) {
+		snprintf(p->ts, sizeof(p->ts), "%lld", (long long)ep);
+	} else {
+		strcpy(p->ts, "-");
+	}
+	/* This board holds no position of its own (hello.pos:false): only what
+	 * the phone passed in goes out.
+	 */
+	if (p->lat[0] == '\0' || p->lon[0] == '\0') {
+		strcpy(p->lat, "-");
+		strcpy(p->lon, "-");
+	}
+	if (p->pwr[0] == '\0') {
+		snprintf(p->pwr, sizeof(p->pwr), "%d", lora_link_tx_power());
+	}
+
+	char line[LORA_MAX_LINE_BYTES + 1];
+	int n = snprintf(line, sizeof(line), "!TX\t%s\t%u\t%s\t%s\t%s\t%s", p->run,
+			 (unsigned int)p->seq, p->ts, p->lat, p->lon, p->pwr);
+
+	if (n < 0 || n >= (int)sizeof(line)) {
+		return -EMSGSIZE;
+	}
+
+	int err = lora_link_send_line_ttl(line, RELAY_TTL_MESH);
+
+	LOG_INF("probe %s: %s", err ? "refused" : "queued", line);
+	return err;
+}
 
 static void on_lora_message(const char *text)
 {

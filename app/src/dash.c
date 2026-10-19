@@ -1,6 +1,7 @@
 /* BLE dashboard protocol — see dash.h. */
 
 #include "dash.h"
+#include "app_probe.h"
 #include "app_time.h"
 #include "ble_dash.h"
 #include "cs_ranging.h"
@@ -116,26 +117,43 @@ static void emit(const char *json)
 
 /* ── History (BLE_LINK §3.4) ────────────────────────────────────────────── */
 
-struct hist {
-	char body[HIST_BODY_MAX];
-	int64_t ms;
+/* Two rings, replayed to a phone on GET: the chat / alert history and
+ * (BLE v1.5) the last PROBE_HISTORY field probes, so a phone that joins a
+ * walk a minute late still files what this node heard. Each entry is the
+ * JSON fields without braces or "age".
+ */
+#define PROBE_HISTORY  32
+#define PROBE_BODY_MAX 288 /* worst case: every escaped field at its cap */
+
+struct hring {
+	char *body; /* cap x stride */
+	int64_t *ms;
+	size_t stride;
+	uint8_t cap, head, count;
 };
-static struct hist hist[CONFIG_APP_DASH_HISTORY];
-static uint8_t hist_head, hist_count;
+
+static char hist_body[CONFIG_APP_DASH_HISTORY][HIST_BODY_MAX];
+static int64_t hist_ms[CONFIG_APP_DASH_HISTORY];
+static struct hring hist = { hist_body[0], hist_ms, HIST_BODY_MAX, CONFIG_APP_DASH_HISTORY };
+
+static char probe_body[PROBE_HISTORY][PROBE_BODY_MAX];
+static int64_t probe_ms[PROBE_HISTORY];
+static struct hring probes = { probe_body[0], probe_ms, PROBE_BODY_MAX, PROBE_HISTORY };
+
 static K_MUTEX_DEFINE(hist_mtx);
 
-static void event(const char *body)
+static void event_in(struct hring *r, const char *body)
 {
 	k_mutex_lock(&hist_mtx, K_FOREVER);
-	struct hist *h = &hist[(hist_head + hist_count) % CONFIG_APP_DASH_HISTORY];
+	uint8_t slot = (r->head + r->count) % r->cap;
 
-	if (strlen(body) < sizeof(h->body)) {
-		strcpy(h->body, body);
-		h->ms = k_uptime_get();
-		if (hist_count < CONFIG_APP_DASH_HISTORY) {
-			hist_count++;
+	if (strlen(body) < r->stride) {
+		strcpy(r->body + slot * r->stride, body);
+		r->ms[slot] = k_uptime_get();
+		if (r->count < r->cap) {
+			r->count++;
 		} else {
-			hist_head = (hist_head + 1) % CONFIG_APP_DASH_HISTORY;
+			r->head = (r->head + 1) % r->cap;
 		}
 	}
 	k_mutex_unlock(&hist_mtx);
@@ -146,24 +164,35 @@ static void event(const char *body)
 	(void)ble_dash_send_line(out);
 }
 
-static void send_history(void)
+static void event(const char *body)
+{
+	event_in(&hist, body);
+}
+
+static void replay(struct hring *r)
 {
 	int64_t now = k_uptime_get();
 	static char out[HIST_BODY_MAX + 32];
 
 	k_mutex_lock(&hist_mtx, K_FOREVER);
-	uint8_t n = hist_count;
+	uint8_t n = r->count;
 	k_mutex_unlock(&hist_mtx);
 
 	for (uint8_t i = 0; i < n; i++) {
 		k_mutex_lock(&hist_mtx, K_FOREVER);
-		const struct hist *h = &hist[(hist_head + i) % CONFIG_APP_DASH_HISTORY];
+		uint8_t slot = (r->head + i) % r->cap;
 
-		snprintf(out, sizeof(out), "{%s,\"age\":%u}", h->body,
-			 (unsigned int)((now - h->ms) / 1000));
+		snprintf(out, sizeof(out), "{%s,\"age\":%u}", r->body + slot * r->stride,
+			 (unsigned int)((now - r->ms[slot]) / 1000));
 		k_mutex_unlock(&hist_mtx);
 		emit(out);
 	}
+}
+
+static void send_history(void)
+{
+	replay(&hist);
+	replay(&probes);
 }
 
 /* ── Objects ────────────────────────────────────────────────────────────── */
@@ -187,13 +216,15 @@ static void send_hello(void)
 		 "\",\"proto\":\"" DASH_PROTO "\",\"freq\":%u.%u,\"sf\":%d,\"dbm\":%d"
 		 ",\"bcn_s\":%d,\"warn_c\":null,\"sleep_s\":0"
 		 ",\"kind\":\"anchor\",\"pos\":false,\"time\":true,\"cs_cal_cm\":%d"
-		 ",\"board\":\"me25ls02\",\"cs\":\"%s\",\"mesh\":%s,\"evac\":%s,\"relay\":%s,\"ttl\":%u}",
+		 ",\"board\":\"me25ls02\",\"cs\":\"%s\",\"mesh\":%s,\"evac\":%s,\"relay\":%s,\"ttl\":%u"
+		 ",\"pwr_max\":%d,\"probe\":true}",
 		 node_cfg_node_id(), desc, (unsigned int)(RF_FREQ_HZ / 1000000),
-		 (unsigned int)(RF_FREQ_HZ / 100000 % 10), RF_SF, CONFIG_APP_LORA_TX_POWER,
+		 (unsigned int)(RF_FREQ_HZ / 100000 % 10), RF_SF, lora_link_tx_power(),
 		 CONFIG_APP_LORA_HB_INTERVAL_S, cs_ranging_cal_cm(), cs_role(),
 		 IS_ENABLED(CONFIG_APP_MESH_STUB) ? "true" : "false",
 		 IS_ENABLED(CONFIG_APP_CS_ROLE_NONE) ? "false" : "true",
-		 lora_link_relay() ? "true" : "false", (unsigned int)lora_link_mesh_ttl());
+		 lora_link_relay() ? "true" : "false", (unsigned int)lora_link_mesh_ttl(),
+		 LORA_PWR_MAX);
 	emit(dline);
 }
 
@@ -242,7 +273,7 @@ static void send_status(void)
 		 ",\"rx\":0,\"dup\":0,\"bad\":0,\"tx\":0,\"lbt\":0,\"bcn_n\":0,\"bcn_in\":null"
 		 ",\"cs\":\"%.160s\",\"cslink\":%s,\"cspeer\":%s%s%s,\"csd\":%s,\"cscal\":%d"
 		 ",\"evac\":%s%s%s,\"tag\":%s,\"mesh\":%s,\"phone_mtu\":%u,\"pos\":null,\"time\":%s"
-		 ",\"relay\":%s,\"fwd\":%u,\"ttl\":%u}",
+		 ",\"relay\":%s,\"fwd\":%u,\"ttl\":%u,\"pwr\":%d}",
 		 (unsigned int)(k_uptime_get() / 1000), neighbour_count(),
 		 lora_link_connected() ? "true" : "false",
 		 have_rssi ? (snprintf(b1, sizeof(b1), "%d", rssi), b1) : "null", desc,
@@ -252,7 +283,8 @@ static void send_status(void)
 		 have_tgt ? "\"" : "", have_tgt ? tgt : "null", have_tgt ? "\"" : "",
 		 cs_ranging_tag() ? "true" : "false",
 		 IS_ENABLED(CONFIG_APP_MESH_STUB) ? "true" : "false", ble_dash_mtu(), time_json,
-		 lora_link_relay() ? "true" : "false", fwd, (unsigned int)lora_link_mesh_ttl());
+		 lora_link_relay() ? "true" : "false", fwd, (unsigned int)lora_link_mesh_ttl(),
+		 lora_link_tx_power());
 	emit(dline);
 }
 
@@ -308,14 +340,67 @@ static void rx_meta(char *out, size_t sz)
 	uint8_t ttl = lora_link_last_ttl();
 	int hops = ttl >= 1 && ttl <= RELAY_TTL_MESH ? RELAY_TTL_MESH - ttl : -1;
 
-	/* The old link hands us the text only: no envelope src here. */
-	if (have) {
-		snprintf(out, sz, "\"from\":\"?\",\"rssi\":%d,\"snr\":%d,\"hops\":%d,\"ttl\":%u", rssi,
-			 snr, hops, ttl);
-	} else {
-		snprintf(out, sz, "\"from\":\"?\",\"rssi\":null,\"snr\":null,\"hops\":%d,\"ttl\":%u",
-			 hops, ttl);
+	/* The envelope origin of the frame being delivered (kept by the link
+	 * since 2026-10-19); "?" before the first frame.
+	 */
+	const char *src = lora_link_last_src();
+
+	if (src[0] == '\0') {
+		src = "?";
 	}
+	if (have) {
+		snprintf(out, sz, "\"from\":\"%s\",\"rssi\":%d,\"snr\":%d,\"hops\":%d,\"ttl\":%u", src,
+			 rssi, snr, hops, ttl);
+	} else {
+		snprintf(out, sz, "\"from\":\"%s\",\"rssi\":null,\"snr\":null,\"hops\":%d,\"ttl\":%u",
+			 src, hops, ttl);
+	}
+}
+
+/* A !TX probe arrived: run seq ts lat lon pwr, tab-separated (§5 v1.26).
+ * CRC is off (§9), so a row whose run or seq fails the grammar is damage and
+ * is dropped; the other fields go through as the strings they were, "-"
+ * included - the phone files them, it does not compute with them here.
+ */
+static void dash_on_probe(const char *args, const char *meta)
+{
+	char buf[LORA_MAX_LINE_BYTES + 1];
+	char *f[6];
+	int nf = 0;
+
+	strncpy(buf, args, sizeof(buf) - 1);
+	buf[sizeof(buf) - 1] = '\0';
+	for (char *p = buf; p != NULL && nf < 6;) {
+		f[nf++] = p;
+		p = strchr(p, '\t');
+		if (p != NULL) {
+			*p++ = '\0';
+		}
+	}
+	if (nf < 6 || !app_probe_run_valid(f[0])) {
+		return;
+	}
+
+	char *end;
+	unsigned long seq = strtoul(f[1], &end, 10);
+
+	if (f[1][0] < '0' || f[1][0] > '9' || *end != '\0' || seq == 0 || seq > UINT32_MAX) {
+		return;
+	}
+
+	char ts[24], lat[24], lon[24], pwr[16];
+
+	json_esc(ts, sizeof(ts), f[2]);
+	json_esc(lat, sizeof(lat), f[3]);
+	json_esc(lon, sizeof(lon), f[4]);
+	json_esc(pwr, sizeof(pwr), f[5]);
+
+	/* fmt_mtx is held by the caller (dash_on_lora_msg) */
+	snprintf(line, sizeof(line),
+		 "\"t\":\"probe\",\"dir\":\"rx\",\"run\":\"%s\",\"seq\":%lu,\"ts\":\"%s\",\"lat\":\"%s\""
+		 ",\"lon\":\"%s\",\"pwr\":\"%s\",%s",
+		 f[0], seq, ts, lat, lon, pwr, meta);
+	event_in(&probes, line);
 }
 
 void dash_on_lora_msg(const char *text)
@@ -329,6 +414,8 @@ void dash_on_lora_msg(const char *text)
 		(void)json_esc(esc, TEXT_ESC_MAX, text + 4);
 		snprintf(line, sizeof(line), "\"t\":\"al\",%s,\"args\":\"%s\"", meta, esc);
 		event(line);
+	} else if (strncmp(text, "!TX\t", 4) == 0) {
+		dash_on_probe(text + 4, meta);
 	} else if (text[0] == '!' && text[1] != '!') {
 		/* some other L1 system line that leaked through the old classifier */
 	} else {
@@ -435,6 +522,92 @@ static void set_display_id(const char *raw)
 	(void)node_cfg_set_sender_id(cut);
 }
 
+/* A coordinate token from the phone: a finite decimal in range, kept to 5
+ * decimals for the wire (§5 v1.26). "-" = the phone has none.
+ */
+static bool coord_token(const char *s, double lim, char *out, size_t out_sz)
+{
+	if (strcmp(s, "-") == 0) {
+		snprintf(out, out_sz, "-");
+		return true;
+	}
+
+	char *end;
+	double v = strtod(s, &end);
+
+	if (end == s || *end != '\0' || !(v >= -lim && v <= lim)) {
+		return false;
+	}
+	snprintf(out, out_sz, "%.5f", v);
+	return true;
+}
+
+/* TX <run> <seq> [<lat> <lon>] [<pwr>] - BLE_LINK v1.5. The node composes
+ * the line; there is no raw-line verb (§3.3).
+ */
+static void cmd_tx(const char *args)
+{
+	char buf[BLE_DASH_CMD_MAX + 1];
+	char *tok[6];
+	int n = 0;
+	char *save;
+
+	strncpy(buf, args, sizeof(buf) - 1);
+	buf[sizeof(buf) - 1] = '\0';
+	for (char *t = strtok_r(buf, " ", &save); t != NULL; t = strtok_r(NULL, " ", &save)) {
+		if (n == ARRAY_SIZE(tok)) {
+			n++;
+			break;
+		}
+		tok[n++] = t;
+	}
+
+	struct app_probe p = { 0 };
+	char *end;
+	unsigned long seq = (n >= 2) ? strtoul(tok[1], &end, 10) : 0;
+
+	if (n < 2 || n > 5 || !app_probe_run_valid(tok[0]) || tok[1][0] < '0' ||
+	    tok[1][0] > '9' || *end != '\0' || seq == 0 || seq > UINT32_MAX) {
+		send_err("TX <run [A-Za-z0-9]{1,8}> <seq >= 1> [<lat> <lon>] [<pwr>]");
+		return;
+	}
+	strcpy(p.run, tok[0]);
+	p.seq = (uint32_t)seq;
+
+	/* 3 tokens: pwr; 4: lat lon; 5: lat lon pwr */
+	const char *pwr = (n == 3 || n == 5) ? tok[n - 1] : NULL;
+
+	if (n >= 4 && (!coord_token(tok[2], 90.0, p.lat, sizeof(p.lat)) ||
+		       !coord_token(tok[3], 180.0, p.lon, sizeof(p.lon)))) {
+		send_err("TX: lat -90..90, lon -180..180");
+		return;
+	}
+	if (pwr != NULL && strcmp(pwr, "-") != 0) {
+		long v = strtol(pwr, &end, 10);
+
+		if (*end != '\0' || v < -9 || v > 22) {
+			send_err("TX: pwr is dBm, -9..22");
+			return;
+		}
+		snprintf(p.pwr, sizeof(p.pwr), "%ld", v);
+	}
+
+	int err = app_probe_send(&p);
+
+	if (err) {
+		send_err(err == -ENOMSG ? "tx queue full" : err == -EMSGSIZE ? "too long" : "probe not sent");
+		return;
+	}
+
+	k_mutex_lock(&fmt_mtx, K_FOREVER);
+	snprintf(line, sizeof(line),
+		 "\"t\":\"probe\",\"dir\":\"tx\",\"run\":\"%s\",\"seq\":%u,\"ts\":\"%s\",\"lat\":\"%s\""
+		 ",\"lon\":\"%s\",\"pwr\":\"%s\"",
+		 p.run, (unsigned int)p.seq, p.ts, p.lat, p.lon, p.pwr);
+	event_in(&probes, line);
+	k_mutex_unlock(&fmt_mtx);
+}
+
 static void handle_command(const char *cmd)
 {
 	LOG_INF("dash cmd: %.40s", cmd);
@@ -497,6 +670,27 @@ static void handle_command(const char *cmd)
 		send_hello();
 	} else if (strcmp(cmd, "BCN") == 0) {
 		lora_link_beacon_now();
+	} else if (strncmp(cmd, "PWR ", 4) == 0) {
+		/* PWR <dBm> - TX power, 0..pwr_max, persisted, next frame on. */
+		char *end;
+		long dbm = strtol(cmd + 4, &end, 10);
+
+		if (end == cmd + 4 || *end != '\0' || dbm < 0 || dbm > LORA_PWR_MAX) {
+			send_err("PWR <0-22 dBm>");
+			return;
+		}
+		if (node_cfg_set_tx_power((int)dbm) != 0) {
+			send_err("PWR not saved");
+			return;
+		}
+		lora_link_set_tx_power((int8_t)dbm);
+		k_mutex_lock(&fmt_mtx, K_FOREVER);
+		snprintf(line, sizeof(line), "{\"t\":\"cfg\",\"pwr\":%d,\"applied\":\"now\"}",
+			 lora_link_tx_power());
+		emit(line);
+		k_mutex_unlock(&fmt_mtx);
+	} else if (strncmp(cmd, "TX ", 3) == 0) {
+		cmd_tx(cmd + 3);
 	} else if (strncmp(cmd, "TIME ", 5) == 0) {
 		long long e = strtoll(cmd + 5, NULL, 10);
 

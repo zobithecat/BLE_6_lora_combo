@@ -24,6 +24,7 @@ static char relay_str[2] = "1";
 static char relay_str[2] = "0";
 #endif
 static char ttl_str[2] = { '0' + CONFIG_APP_LORA_MESH_TTL, '\0' };
+static char pwr_str[4] = ""; /* "" = CONFIG_APP_LORA_TX_POWER */
 
 static int cfg_set(const char *name, size_t len, settings_read_cb read_cb, void *cb_arg)
 {
@@ -46,6 +47,9 @@ static int cfg_set(const char *name, size_t len, settings_read_cb read_cb, void 
 	} else if (settings_name_steq(name, "cs_cal_cm", &next) && next == NULL) {
 		dst = cs_cal_str;
 		dst_sz = sizeof(cs_cal_str);
+	} else if (settings_name_steq(name, "pwr", &next) && next == NULL) {
+		dst = pwr_str;
+		dst_sz = sizeof(pwr_str);
 	} else {
 		return -ENOENT;
 	}
@@ -135,6 +139,25 @@ int node_cfg_set_cs_cal_cm(int cm)
 	}
 	snprintf(v, sizeof(v), "%d", cm);
 	return cfg_store("cs_cal_cm", cs_cal_str, sizeof(cs_cal_str), v);
+}
+
+int8_t node_cfg_tx_power(void)
+{
+	if (pwr_str[0] == '\0') {
+		return CONFIG_APP_LORA_TX_POWER;
+	}
+	return (int8_t)CLAMP(atoi(pwr_str), 0, NODE_CFG_PWR_MAX);
+}
+
+int node_cfg_set_tx_power(int dbm)
+{
+	char v[4];
+
+	if (dbm < 0 || dbm > NODE_CFG_PWR_MAX) {
+		return -EINVAL;
+	}
+	snprintf(v, sizeof(v), "%d", dbm);
+	return cfg_store("pwr", pwr_str, sizeof(pwr_str), v);
 }
 
 bool node_cfg_relay(void)
