@@ -18,6 +18,7 @@ target_sources(app PRIVATE
   src/lora_link.c
   src/shell_cmds.c
   src/app_time.c
+  src/amsg.c
 )
 
 target_sources_ifdef(CONFIG_APP_CS_ROLE_INITIATOR app PRIVATE src/cs_initiator.c)
