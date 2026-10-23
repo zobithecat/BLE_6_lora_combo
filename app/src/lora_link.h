@@ -78,6 +78,73 @@ uint8_t lora_link_last_ttl(void);
 /* Envelope src (origin id) of the last frame delivered; "" before the first. */
 const char *lora_link_last_src(void);
 
+/* What arrived with the frame being delivered (the seeeed port's
+ * lora_rx_info). `hops` is §10's RELAY_TTL_MESH - ttl. Valid inside the
+ * message callback, which runs on the RX thread before the next frame.
+ */
+#define LORA_ID_MAX 3
+struct lora_rx_info {
+	char src[LORA_ID_MAX + 1]; /* envelope origin - never the forwarder */
+	int16_t rssi;              /* of the last hop */
+	int8_t snr;
+	uint8_t ttl;
+	int8_t hops;
+};
+void lora_link_last_info(struct lora_rx_info *info);
+
+/* True once lora_link_init() succeeded. */
+bool lora_link_ready(void);
+
+/* ── §10 link check (BLE_LINK v1.5 PING / t:"rng") ────────────────────────
+ * One row per seq: when the PONG for it arrives, or at its deadline with
+ * ok = false. A PONG after the deadline is a second row, late = true; it
+ * never undoes the miss, so okn counts on-time answers only.
+ */
+struct lora_rng_row {
+	uint32_t seq;
+	char dst[LORA_ID_MAX + 1];
+	bool ok;
+	bool late;
+	int16_t rssi;      /* the PONG at us - valid when ok */
+	int8_t snr;
+	bool p_valid;      /* the responder sent its pair (§10 v1.26) */
+	int16_t prssi;     /* the PING at them */
+	int8_t psnr;
+	int8_t hops;
+	uint8_t ttl;
+	uint32_t rtt_ms;   /* PING on the air to PONG received */
+	uint32_t n;        /* PINGs sent so far */
+	uint32_t okn;      /* answered on time */
+};
+typedef void (*lora_rng_cb)(const struct lora_rng_row *row);
+/* We answered an addressed PING: who pinged, and how we heard it. */
+typedef void (*lora_pong_cb)(int seq, const char *from, int16_t rssi, int8_t snr);
+void lora_link_set_ping_callbacks(lora_rng_cb on_rng, lora_pong_cb on_pong);
+
+/* `n` PINGs to `dst`, `cadence_s` apart. -EINVAL (dst not a routing id, or
+ * us), -ERANGE (cadence below the grid's round trip), -ENODEV. Replaces a
+ * test already running.
+ */
+int lora_link_ping_start(const char *dst, uint16_t n, uint16_t cadence_s);
+void lora_link_ping_stop(void);
+bool lora_link_ping_running(void);
+uint16_t lora_link_ping_floor_s(void);
+
+/* ── §6 v1.26 forward grid ────────────────────────────────────────────────
+ * slot r of R forwarders (-1 = no slot: forward at once, as before the grid).
+ * With a slot, a frame heard at ttl 3 is forwarded 1.5 x ToA x r after it
+ * ended, one already forwarded (ttl 2) 1.5 x ToA x (R - 1 + r); a stronger
+ * (>= -90 dBm) lower-ttl copy of it heard first cancels ours. Addressed
+ * frames (!MSG / !ACK) wait one grid longer when we have not heard the
+ * destination directly in 10 min, and any copy cancels them (v1.27).
+ */
+void lora_link_set_grid(int slot, uint8_t fwd_n);
+int lora_link_grid_slot(void);
+uint8_t lora_link_grid_fwd_n(void);
+void lora_link_fwd_stats(uint32_t *suppressed);
+/* Frames that passed the envelope grammar, ours and duplicates excluded. */
+uint32_t lora_link_heard_count(void);
+
 /* True while beacons from at least one peer are arriving. */
 bool lora_link_connected(void);
 
