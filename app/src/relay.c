@@ -110,6 +110,12 @@ static bool hex_upper(char c)
 	return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F');
 }
 
+bool relay_src_valid(const char *src)
+{
+	return strlen(src) == 3 && src[0] >= 'A' && src[0] <= 'Z' && hex_upper(src[1]) &&
+	       hex_upper(src[2]);
+}
+
 bool relay_hdr_valid(const struct relay_hdr *hdr)
 {
 	return hdr->ttl >= 1 && hdr->ttl <= RELAY_TTL_MESH && strlen(hdr->src) == 3 &&

@@ -56,3 +56,18 @@ int node_cfg_set_mesh_ttl(uint8_t ttl);
 #define NODE_CFG_PWR_MAX 22 /* LLCC68 maximum */
 int8_t node_cfg_tx_power(void);
 int node_cfg_set_tx_power(int dbm);
+
+/* §6 v1.26 forward grid: this node's slot r (0..fwd_n-1, -1 = not a
+ * forwarder) and R, the forwarders deployed (1..NODE_CFG_FWD_N_MAX, 0 = never
+ * configured). Persisted as a pair (BLE_LINK v1.5 GRID / `pager grid`).
+ */
+#define NODE_CFG_FWD_N_MAX 4
+int node_cfg_slot(void);
+uint8_t node_cfg_fwd_n(void);
+int node_cfg_set_grid(int slot, uint8_t fwd_n);
+
+/* §5 v1.27 `!MSG` mid: the next per-node counter value, persisted before it
+ * is returned so a reboot never reuses a live id. Wraps at 36^4 - 1.
+ */
+#define NODE_CFG_MID_MAX 1679615u
+uint32_t node_cfg_next_mid(void);
