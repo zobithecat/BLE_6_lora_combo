@@ -1865,6 +1865,18 @@ static void rx_thread(void *p1, void *p2, void *p3)
 		last_snr = item.snr;
 		signal_valid = true;
 
+		/* Every pager (and emit_raw above) ends a frame with '\n' so the
+		 * older line-based receivers complete it. It is a terminator, not
+		 * content: left on, the last field of every line carried it, so
+		 * "PING ... P12\n" was never addressed to P12 and the "2\n" in a
+		 * receipt never matched mid 2 (2026-10-23, P10 <-> P12).
+		 */
+		size_t dl = strlen(item.data);
+
+		while (dl > 0 && (item.data[dl - 1] == '\n' || item.data[dl - 1] == '\r')) {
+			item.data[--dl] = '\0';
+		}
+
 		LOG_DBG("<<< [%d dBm / %d dB] %s", item.rssi, item.snr, item.data);
 
 		/* Voice chunk (VOICE.md §4.2): binary, undecodable here (pre-v2.1
