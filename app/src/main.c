@@ -10,6 +10,7 @@
  * nodes actually are.
  */
 
+#include "amsg.h"
 #include "app_probe.h"
 #include "app_time.h"
 #include "cs_ranging.h"
@@ -110,6 +111,27 @@ static void on_lora_message(const char *text)
 			lora_link_last_ttl(), lora_link_last_src(), text);
 	} else {
 		LOG_INF("message: %s", text);
+	}
+
+	/* PROTOCOL v1.26 / v1.27 L1 planes this node acts on. The console line
+	 * above is what the edge daemon reads; these feed the phone and the
+	 * receipt machinery.
+	 */
+	struct lora_rx_info info;
+
+	lora_link_last_info(&info);
+	if (strncmp(text, "!MSG\t", 5) == 0) {
+		amsg_on_msg(text + 5, &info);
+	} else if (strncmp(text, "!ACK\t", 5) == 0) {
+		amsg_on_ack(text + 5, &info);
+	} else if (strncmp(text, "!SOS\t", 5) == 0) {
+		LOG_WRN("!SOS from %s: %s", info.src, text + 5);
+		dash_on_sos(text + 5);
+	} else if (strncmp(text, "!EM\t", 4) == 0) {
+		/* §2 v1.26: a fleet is moving to the SOS profile. The LLCC68 cannot
+		 * follow (no SF12 at BW125) - logged, nothing else.
+		 */
+		LOG_WRN("!EM from %s (no SOS profile on LLCC68, staying): %s", info.src, text + 4);
 	}
 	dash_on_lora_msg(text);
 
@@ -311,6 +333,36 @@ static void tm_thread(void *p1, void *p2, void *p3)
 
 K_THREAD_DEFINE(tm_tid, 1536, tm_thread, NULL, NULL, NULL, 10, 0, 0);
 
+/* !RS while we hold a forward slot (§6 v1.26, BLE_LINK v1.5 GRID): ttl 1,
+ * so a phone or the edge daemon can count the forwarders against R.
+ *   !RS\t<id>\t<up_s>\t<heard>\t<fwd>\t<drop>
+ */
+#define RS_PERIOD_S 180
+
+static void rs_thread(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	while (true) {
+		k_sleep(K_SECONDS(RS_PERIOD_S + sys_rand32_get() % 10));
+		if (!lora_link_relay() || lora_link_grid_slot() < 0) {
+			continue;
+		}
+
+		uint32_t fwd, dropped, lbt;
+		char line[LORA_MAX_LINE_BYTES + 1];
+
+		lora_link_relay_stats(&fwd, &dropped, &lbt);
+		snprintf(line, sizeof(line), "!RS\t%s\t%u\t%u\t%u\t%u", node_cfg_node_id(),
+			 (unsigned int)(k_uptime_get() / 1000), lora_link_heard_count(), fwd, dropped);
+		(void)lora_link_send_line_ttl(line, RELAY_TTL_LOCAL);
+	}
+}
+
+K_THREAD_DEFINE(rs_tid, 1024, rs_thread, NULL, NULL, NULL, 12, 0, 1000);
+
 int main(void)
 {
 	LOG_INF("ME25LS02 LoRa pager starting");
@@ -323,6 +375,8 @@ int main(void)
 	lora_link_set_callbacks(on_lora_message, on_lora_connection);
 	lora_link_set_relay(node_cfg_relay());
 	lora_link_set_mesh_ttl(node_cfg_mesh_ttl());
+	lora_link_set_grid(node_cfg_slot(), node_cfg_fwd_n());
+	lora_link_set_ping_callbacks(dash_on_rng, dash_on_pong);
 
 	int err = lora_link_init();
 

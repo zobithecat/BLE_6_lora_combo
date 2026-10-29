@@ -54,7 +54,7 @@ BUILD_ASSERT(LLCC68_SF_IS_LEGAL,
 
 #define TX_THREAD_STACK 2048
 #define RX_THREAD_STACK 2048
-#define HK_THREAD_STACK 1536
+#define HK_THREAD_STACK 2048 /* + the link check and grid forwards (v1.26) */
 
 #define TX_THREAD_PRIO 6
 #define RX_THREAD_PRIO 6
@@ -82,22 +82,54 @@ struct rx_item {
 K_MSGQ_DEFINE(tx_q, sizeof(struct tx_item), TX_QUEUE_DEPTH, 4);
 K_MSGQ_DEFINE(rx_q, sizeof(struct rx_item), RX_QUEUE_DEPTH, 4);
 
-/* Relay role: frames waiting to be forwarded, already re-wrapped at ttl - 1.
- * One that waited longer than FWD_MAX_AGE_MS (behind our own chat frame) is
- * dropped - the sender has moved on, and a late copy only adds a collision.
+/* Relay role: frames waiting for their forward, already re-wrapped at
+ * ttl - 1. With a §6 v1.26 grid slot each waits for its slot, staying in
+ * receive meanwhile so a nearby relay's copy can cancel ours (overhear
+ * suppression). Without a slot the forward is due at once, as before the
+ * grid, and one that sat FWD_MAX_AGE_MS behind our own chat frame is
+ * dropped - by then the sender's next chunk is on the air. fwd_mtx.
  */
-#define FWD_QUEUE_DEPTH 6
-#define FWD_MAX_AGE_MS  5000
+#define FWD_PEND_N        6
+#define FWD_MAX_AGE_MS    5000
+#define FWD_SUPPRESS_DBM  (-90) /* §6: a copy this strong covers what we cover */
 
-struct fwd_item {
-	int64_t at_ms;
+struct fwd_pend {
+	bool used;
+	char src[4];
+	uint32_t pktid;
+	uint8_t ttl_in;
+	int64_t at_ms;      /* next attempt (moves on a busy CAD) */
+	int64_t give_up_ms; /* the next slot's start */
+	uint32_t toa_ms;    /* of the frame as received */
+	bool any_copy;      /* §6 v1.27 directed wait: any overheard copy cancels */
 	char data[LINE_BUF_SZ];
 };
 
-K_MSGQ_DEFINE(fwd_q, sizeof(struct fwd_item), FWD_QUEUE_DEPTH, 4);
+static struct fwd_pend fwdp[FWD_PEND_N];
+static K_MUTEX_DEFINE(fwd_mtx);
 static atomic_t relay_on;
 static atomic_t mesh_ttl = ATOMIC_INIT(RELAY_TTL_MESH);
-static uint32_t fwd_count, fwd_drops, lbt_defer_count;
+static atomic_t grid_slot = ATOMIC_INIT(-1); /* r; -1 = no slot */
+static atomic_t grid_n;                      /* R; 0 = never configured */
+static uint32_t fwd_count, fwd_drops, fwd_supp, lbt_defer_count, heard_count;
+static bool ready;
+
+/* §6 v1.27: nodes whose own HB (never relayed, so heard directly) we caught,
+ * by envelope src - the routing id, which is not always the HB's text id.
+ */
+#define DIRECT_N        16
+#define DIRECT_FRESH_MS (10 * 60 * 1000)
+
+static struct {
+	char src[4];
+	int64_t ms;
+} direct[DIRECT_N];
+
+/* Forwarders in the deployment (§6 grid R); 1 until the grid is configured. */
+static uint8_t grid_r_n(void)
+{
+	return (uint8_t)MAX(atomic_get(&grid_n), 1);
+}
 
 /* Serialises every radio operation. The RX callback deliberately does NOT take
  * it — it runs in the driver's context and only copies bytes into rx_q.
@@ -158,6 +190,7 @@ static bool cs_distance_valid;
 static char rx_msg[LORA_RX_MSG_MAX_BYTES];
 static size_t rx_msg_len;
 static bool in_frame;
+static char frame_src[8]; /* whose [SOF] opened it: another node's lines are not part of it */
 static uint16_t rx_chunk_count;
 static int64_t rx_sof_ms;
 static int64_t rx_last_line_ms;
@@ -176,6 +209,31 @@ static int8_t pong_snr;
 static int64_t infra_until_ms;
 #define INFRA_HOLD_MS (10 * 60 * 1000)
 static int32_t range_last_seq;
+static lora_rng_cb cb_rng;
+static lora_pong_cb cb_pong;
+
+/* Our own §10 link check (BLE_LINK v1.5 PING). ping_mtx. */
+#define PING_PEND_N 4
+
+struct ping_pend {
+	bool used;
+	bool missed;
+	uint32_t seq;
+	int64_t tx_ms;
+	int64_t deadline_ms;
+};
+
+static struct {
+	bool on;
+	char dst[4];
+	uint32_t n;
+	uint32_t sent;
+	uint32_t okn;
+	uint32_t cadence_ms;
+	int64_t next_ms;
+	struct ping_pend pend[PING_PEND_N];
+} pt;
+static K_MUTEX_DEFINE(ping_mtx);
 
 static struct relay_seen relay_seen_state;
 static uint8_t last_rx_ttl;   /* ttl of the most recent accepted packet */
@@ -226,15 +284,18 @@ uint32_t lora_link_toa_ms(uint16_t payload_bytes)
 	return (uint32_t)(total_ms + 0.5f);
 }
 
-/* Gap between packets of a multi-chunk frame. Two airtimes is generous, but
- * the receiver has to finish its own RX, run the relay dedup, and re-arm
- * between packets, and a relay in earshot is retransmitting at the same time.
+/* Gap between packets of a multi-chunk frame (all ttl 3). The receiver has
+ * to finish its own RX, run the relay dedup, and re-arm between packets, and
+ * every relay's forward must land before our next chunk starts (§6 v1.26
+ * pacing): a ttl-3 frame must clear hop 2 too, (2 + 4.5 x (R - 1)) x ToA,
+ * with 30 % margin. Never under the pre-grid 2 x ToA + 50 ms.
  */
 static uint32_t packet_delay_ms(size_t bytes)
 {
-	uint32_t d = lora_link_toa_ms((uint16_t)bytes) * 2;
+	uint32_t toa = lora_link_toa_ms((uint16_t)bytes);
+	uint32_t grid = toa * (20 + 45 * (grid_r_n() - 1)) * 13 / 100;
 
-	return MAX(d, 300u);
+	return MAX(MAX(grid, toa * 2 + 50), 300u);
 }
 
 /* ── Radio direction switching ──────────────────────────────────────────── */
@@ -836,6 +897,7 @@ static void frame_reset(int64_t now)
 {
 	rx_msg_len = 0;
 	in_frame = true;
+	strncpy(frame_src, last_rx_src, sizeof(frame_src) - 1);
 	rx_sof_ms = now;
 	rx_chunk_count = 0;
 	rx_last_line_ms = now;
@@ -954,6 +1016,263 @@ static uint32_t fnv1a32(const char *s)
 		h *= 16777619u;
 	}
 	return h;
+}
+
+/* ── §10 link check (BLE_LINK v1.5 PING) ───────────────────────────────── */
+
+/* A wrapped PING, for the airtime sums: "R|P10|4294967295|3|PING\t<seq>\t<id>\t<dst>". */
+static uint32_t ping_toa_ms(void)
+{
+	return lora_link_toa_ms((uint16_t)(20 + 10 + strlen(node_cfg_node_id()) + 4));
+}
+
+/* Two hops out over the grid, the PONG hold (§8: 4 x ToA), two hops back. */
+static uint32_t ping_rtt_floor_ms(void)
+{
+	uint32_t toa = ping_toa_ms();
+	uint32_t two_hops = toa * (20 + 45 * (grid_r_n() - 1)) / 10;
+
+	return 2 * two_hops + 4 * toa;
+}
+
+uint16_t lora_link_ping_floor_s(void)
+{
+	return (uint16_t)((ping_rtt_floor_ms() + 999) / 1000);
+}
+
+/* Deadline per seq (§10): (1 + 4 + 3 x (S - 1) + 1) x ToA_ping - an
+ * infrastructure responder (router, anchor) answers in its slot of the §8
+ * reply grid, S = 8 - or the grid round trip if that is longer; plus one
+ * frame the responder may have parked the PONG behind (§5 v1.19), and slack.
+ */
+#define PING_REPLY_SLOTS 8
+
+static int64_t ping_deadline_ms(int64_t tx_ms)
+{
+	uint32_t grid = (6 + 3 * (PING_REPLY_SLOTS - 1)) * ping_toa_ms();
+
+	return tx_ms + MAX(ping_rtt_floor_ms(), grid) + 2 * lora_link_toa_ms(80) + 1000;
+}
+
+int lora_link_ping_start(const char *dst, uint16_t n, uint16_t cadence_s)
+{
+	if (!ready) {
+		return -ENODEV;
+	}
+	if (!relay_src_valid(dst) || strcmp(dst, node_cfg_node_id()) == 0 || n == 0) {
+		return -EINVAL;
+	}
+	if (cadence_s < lora_link_ping_floor_s()) {
+		return -ERANGE;
+	}
+
+	k_mutex_lock(&ping_mtx, K_FOREVER);
+	memset(&pt, 0, sizeof(pt));
+	strcpy(pt.dst, dst);
+	pt.n = n;
+	pt.cadence_ms = (uint32_t)cadence_s * 1000;
+	pt.next_ms = k_uptime_get();
+	pt.on = true;
+	k_mutex_unlock(&ping_mtx);
+
+	LOG_INF("link check: %u PINGs to %s every %u s", n, dst, cadence_s);
+	return 0;
+}
+
+void lora_link_ping_stop(void)
+{
+	k_mutex_lock(&ping_mtx, K_FOREVER);
+	pt.on = false;
+	k_mutex_unlock(&ping_mtx);
+	LOG_INF("link check stopped");
+}
+
+bool lora_link_ping_running(void)
+{
+	return pt.on;
+}
+
+/* A signed decimal that fills its whole field, within +-lim. */
+static bool field_int(const char *s, int lim, int *out)
+{
+	char *end;
+	long v = strtol(s, &end, 10);
+
+	if (end == s || *end != '\0' || v < -lim || v > lim) {
+		return false;
+	}
+	*out = (int)v;
+	return true;
+}
+
+/* PONG\t<seq>\t<id>[\t<rssi>\t<snr>] - §10 v1.26: the pair is optional and a
+ * two-field PONG stays valid. Ours only when the envelope origin is the node
+ * under test and the seq is one we sent; the id field may be a display name.
+ */
+static void ping_on_pong(const char *line, int64_t now)
+{
+	char buf[LORA_MAX_LINE_BYTES + 1];
+	char *field[5] = { 0 };
+	int nf = 0;
+
+	strncpy(buf, line, sizeof(buf) - 1);
+	buf[sizeof(buf) - 1] = '\0';
+	for (char *p = buf; p != NULL && nf < 5;) {
+		field[nf++] = p;
+		p = strchr(p, '\t');
+		if (p != NULL) {
+			*p++ = '\0';
+		}
+	}
+
+	int seq;
+
+	if (nf < 3 || !field_int(field[1], 1000000, &seq) || seq < 1) {
+		return;
+	}
+
+	struct lora_rng_row row = { .seq = (uint32_t)seq, .ok = true };
+	int prssi, psnr;
+
+	if (nf == 5 && field_int(field[3], 200, &prssi) && field_int(field[4], 50, &psnr)) {
+		row.p_valid = true;
+		row.prssi = (int16_t)prssi;
+		row.psnr = (int8_t)psnr;
+	}
+
+	bool ours = false;
+
+	k_mutex_lock(&ping_mtx, K_FOREVER);
+	if (pt.dst[0] != '\0' && strcmp(last_rx_src, pt.dst) == 0) {
+		for (int i = 0; i < PING_PEND_N; i++) {
+			struct ping_pend *pp = &pt.pend[i];
+
+			if (!pp->used || pp->seq != row.seq) {
+				continue;
+			}
+			ours = true;
+			row.late = pp->missed;
+			row.rtt_ms = (uint32_t)(now - pp->tx_ms);
+			pp->used = false; /* one row per (dst, seq): relayed copies are deduped */
+			if (!row.late) {
+				pt.okn++;
+			}
+			break;
+		}
+		strcpy(row.dst, pt.dst);
+		row.n = pt.sent;
+		row.okn = pt.okn;
+	}
+	k_mutex_unlock(&ping_mtx);
+
+	if (!ours) {
+		return;
+	}
+
+	row.rssi = last_rssi;
+	row.snr = last_snr;
+	row.ttl = last_rx_ttl;
+	row.hops = (int8_t)(RELAY_TTL_MESH - last_rx_ttl);
+
+	LOG_INF("PONG #%u from %s%s: here %d dBm / %d dB, there %s%d dBm / %d dB, hops %d, "
+		"rtt %u ms", row.seq, row.dst, row.late ? " (late)" : "", row.rssi, row.snr,
+		row.p_valid ? "" : "~", row.prssi, row.psnr, row.hops, row.rtt_ms);
+	if (cb_rng) {
+		cb_rng(&row);
+	}
+}
+
+/* Misses whose deadline passed, and the end of the test. ping_mtx held;
+ * rows are reported by the caller after unlocking.
+ */
+static int ping_expire_locked(int64_t now, struct lora_rng_row *rows, int max)
+{
+	int k = 0;
+
+	for (int i = 0; i < PING_PEND_N && k < max; i++) {
+		struct ping_pend *pp = &pt.pend[i];
+
+		if (!pp->used || pp->missed || pp->deadline_ms == 0 || now < pp->deadline_ms) {
+			continue;
+		}
+		pp->missed = true; /* kept: a PONG after this is late, not noise */
+		rows[k] = (struct lora_rng_row){ .seq = pp->seq, .n = pt.sent, .okn = pt.okn,
+						 .hops = -1 };
+		strcpy(rows[k].dst, pt.dst);
+		k++;
+	}
+
+	if (pt.on && pt.sent >= pt.n) {
+		bool open = false;
+
+		for (int i = 0; i < PING_PEND_N; i++) {
+			open |= pt.pend[i].used && !pt.pend[i].missed;
+		}
+		if (!open) {
+			pt.on = false;
+			LOG_INF("link check %s done: %u of %u answered on time", pt.dst, pt.okn,
+				pt.sent);
+		}
+	}
+	return k;
+}
+
+/* A slot for the seq about to go out: a free one, else the oldest. */
+static struct ping_pend *ping_slot_locked(void)
+{
+	struct ping_pend *best = &pt.pend[0];
+
+	for (int i = 0; i < PING_PEND_N; i++) {
+		if (!pt.pend[i].used) {
+			return &pt.pend[i];
+		}
+		if (pt.pend[i].tx_ms < best->tx_ms) {
+			best = &pt.pend[i];
+		}
+	}
+	return best;
+}
+
+/* One housekeeping step of the link check: report misses, send the next
+ * PING when due. Not inside our own frame (§5 v1.19).
+ */
+static void ping_tick(int64_t now)
+{
+	struct lora_rng_row misses[PING_PEND_N];
+	char line[LORA_MAX_LINE_BYTES + 1];
+	struct ping_pend *ping = NULL;
+
+	k_mutex_lock(&ping_mtx, K_FOREVER);
+	int nmiss = ping_expire_locked(now, misses, ARRAY_SIZE(misses));
+
+	if (pt.on && pt.sent < pt.n && now >= pt.next_ms && !lora_link_frame_open()) {
+		pt.sent++;
+		pt.next_ms = now + pt.cadence_ms;
+		ping = ping_slot_locked();
+		*ping = (struct ping_pend){ .used = true, .seq = pt.sent };
+		snprintf(line, sizeof(line), "PING\t%u\t%s\t%s", (unsigned int)pt.sent,
+			 node_cfg_node_id(), pt.dst);
+	}
+	k_mutex_unlock(&ping_mtx);
+
+	for (int i = 0; i < nmiss; i++) {
+		LOG_INF("PING #%u to %s: no PONG by the deadline", misses[i].seq, misses[i].dst);
+		if (cb_rng) {
+			cb_rng(&misses[i]);
+		}
+	}
+
+	if (ping != NULL) {
+		(void)emit_line(line, RELAY_TTL_MESH, false);
+		LOG_INF(">>> %s", line);
+		/* scored from when it left the radio, not when it was due */
+		int64_t t = k_uptime_get() - lora_link_toa_ms((uint16_t)(strlen(line) + 20));
+
+		k_mutex_lock(&ping_mtx, K_FOREVER);
+		ping->tx_ms = t;
+		ping->deadline_ms = ping_deadline_ms(t);
+		k_mutex_unlock(&ping_mtx);
+	}
 }
 
 static void process_rx_line(const char *line)
@@ -1075,8 +1394,18 @@ static void process_rx_line(const char *line)
 		pong_pending = true;
 
 		LOG_INF("PING #%ld, replying in %u ms (slot %u)", seq, hold, slot);
+		if (cb_pong) {
+			cb_pong((int)seq, last_rx_src, last_rssi, last_snr);
+		}
 		mark_link_alive(now);
 		return;
+	}
+
+	if (strncmp(line, "PONG\t", 5) == 0) {
+		ping_on_pong(line, now);
+		/* falls through: still delivered as a one-shot line, the edge
+		 * daemon reads every PONG from the console
+		 */
 	}
 
 	/* Beacon. Three historical shapes, all still accepted:
@@ -1136,7 +1465,11 @@ static void process_rx_line(const char *line)
 		return;
 	}
 
-	if (in_frame) {
+	/* Inside a frame a bare line is that frame's text (§5) - but only a
+	 * line from the node whose [SOF] opened it. Another node's one-shot
+	 * (an !MSG, a PONG) arriving meanwhile is its own message, not a chunk.
+	 */
+	if (in_frame && strcmp(last_rx_src, frame_src) == 0) {
 		size_t n = strlen(line);
 
 		if (rx_msg_len + n < sizeof(rx_msg)) {
@@ -1164,6 +1497,276 @@ static void process_rx_line(const char *line)
 	mark_link_alive(now);
 }
 
+/* ── §6 forward grid (v1.26) and directed forwarding (v1.27) ───────────── */
+
+static void direct_note(const char *src, int64_t now)
+{
+	int slot = 0;
+
+	for (int i = 0; i < DIRECT_N; i++) {
+		if (strcmp(direct[i].src, src) == 0) {
+			slot = i;
+			break;
+		}
+		if (direct[i].ms < direct[slot].ms) {
+			slot = i; /* the oldest, if src is new */
+		}
+	}
+	strncpy(direct[slot].src, src, sizeof(direct[slot].src) - 1);
+	direct[slot].ms = now;
+}
+
+static bool heard_direct(const char *id, int64_t now)
+{
+	for (int i = 0; i < DIRECT_N; i++) {
+		if (direct[i].ms != 0 && strcmp(direct[i].src, id) == 0) {
+			return now - direct[i].ms < DIRECT_FRESH_MS;
+		}
+	}
+	return false;
+}
+
+/* §6 v1.26 overhear suppression: another relay's forward of a frame we hold
+ * for our slot (same key, lower ttl), heard strongly enough that its
+ * coverage is ours, cancels our copy. A weak copy is a distant relay with
+ * different coverage - that is why there are two - and does not. A
+ * directed wait (v1.27) is cancelled by any copy.
+ */
+static void fwd_overheard(const struct relay_hdr *hdr, int16_t rssi)
+{
+	k_mutex_lock(&fwd_mtx, K_FOREVER);
+	for (int i = 0; i < FWD_PEND_N; i++) {
+		struct fwd_pend *p = &fwdp[i];
+
+		if (p->used && p->pktid == hdr->pktid && strcmp(p->src, hdr->src) == 0 &&
+		    (p->any_copy || (hdr->ttl < p->ttl_in && rssi >= FWD_SUPPRESS_DBM))) {
+			p->used = false;
+			fwd_supp++;
+			LOG_INF("fwd %s/%u cancelled: overheard at ttl %u, %d dBm", p->src,
+				(unsigned int)p->pktid, hdr->ttl, rssi);
+		}
+	}
+	k_mutex_unlock(&fwd_mtx);
+}
+
+/* !MSG / !ACK carry their destination in the first field. */
+static bool addressed_dst(const char *orig, char dst[4])
+{
+	if ((strncmp(orig, "!MSG\t", 5) != 0 && strncmp(orig, "!ACK\t", 5) != 0) ||
+	    strlen(orig) < 9 || orig[8] != '\t') {
+		return false;
+	}
+	memcpy(dst, orig + 5, 3);
+	dst[3] = '\0';
+	return true;
+}
+
+/* Schedule the forward into our grid slot. Never blocks - it leaves from
+ * the housekeeping thread (§8 v1.26: a scheduled slot is not a hold).
+ *
+ * Addressed frames (§6 v1.27): if we are the destination there is nobody
+ * further to reach, so no forward. If we heard the destination's HB in the
+ * last 10 min, our own slot as usual; if not, slot r + R - after the whole
+ * grid, still a slot nobody else holds - and any copy heard before then
+ * cancels ours, because someone nearer the destination is carrying it.
+ */
+static void fwd_schedule(const struct relay_hdr *hdr, size_t frame_bytes, int64_t t_rx)
+{
+	char dst[4];
+	bool addressed = addressed_dst(hdr->orig, dst);
+
+	if (addressed && strcmp(dst, node_cfg_node_id()) == 0) {
+		return;
+	}
+
+	struct fwd_pend f = { .used = true, .pktid = hdr->pktid, .ttl_in = hdr->ttl };
+
+	if (relay_forward(f.data, sizeof(f.data), hdr) <= 0) {
+		fwd_drops++;
+		return;
+	}
+	strncpy(f.src, hdr->src, sizeof(f.src) - 1);
+	f.toa_ms = lora_link_toa_ms((uint16_t)frame_bytes);
+
+	int r = (int)atomic_get(&grid_slot);
+	uint32_t slot_ms = f.toa_ms * 3 / 2;
+
+	/* A relay outside the grid forwards at once, as before it (§6):
+	 * giving it slot R would put it on the slot-0 relay's directed slot.
+	 */
+	if (addressed && r >= 0 && !heard_direct(dst, t_rx)) {
+		int k = (hdr->ttl >= RELAY_TTL_MESH ? 0 : grid_r_n() - 1) + r + grid_r_n();
+
+		f.any_copy = true;
+		f.at_ms = t_rx + (int64_t)slot_ms * k;
+		f.give_up_ms = f.at_ms + slot_ms;
+	} else if (r < 0) {
+		f.at_ms = t_rx;
+		f.give_up_ms = t_rx + FWD_MAX_AGE_MS;
+	} else {
+		/* Arrived already forwarded: the hop-1 slots may still be
+		 * pending, so wait them out before ours.
+		 */
+		int k = hdr->ttl >= RELAY_TTL_MESH ? r : grid_r_n() - 1 + r;
+
+		f.at_ms = t_rx + (int64_t)slot_ms * k;
+		f.give_up_ms = f.at_ms + slot_ms;
+	}
+
+	k_mutex_lock(&fwd_mtx, K_FOREVER);
+	struct fwd_pend *slot = NULL;
+
+	for (int i = 0; i < FWD_PEND_N && slot == NULL; i++) {
+		slot = fwdp[i].used ? NULL : &fwdp[i];
+	}
+	if (slot != NULL) {
+		*slot = f;
+	} else {
+		fwd_drops++;
+	}
+	k_mutex_unlock(&fwd_mtx);
+}
+
+/* The earliest forward whose slot has come. With a grid slot: one CAD at
+ * the slot (§6 v1.26); busy backs off up to ToA_rx / 2 and listens again,
+ * and a forward that cannot start before the next slot is dropped. Without
+ * one: the pre-grid CAD with backoff (§8 relay LBT). Not inside our own
+ * [SOF]..[EOF] (§5 v1.19). One forward per tick.
+ */
+static void fwd_tick(int64_t now)
+{
+	static struct fwd_pend f;
+	struct fwd_pend *due = NULL;
+
+	if (lora_link_frame_open()) {
+		return;
+	}
+
+	k_mutex_lock(&fwd_mtx, K_FOREVER);
+	for (int i = 0; i < FWD_PEND_N; i++) {
+		struct fwd_pend *p = &fwdp[i];
+
+		if (!p->used) {
+			continue;
+		}
+		if (now >= p->give_up_ms) {
+			p->used = false;
+			fwd_drops++;
+			LOG_INF("fwd %s/%u dropped: missed its slot", p->src, (unsigned int)p->pktid);
+			continue;
+		}
+		if (now >= p->at_ms && (due == NULL || p->at_ms < due->at_ms)) {
+			due = p;
+		}
+	}
+	if (due != NULL) {
+		f = *due;
+		due->used = false;
+	}
+	k_mutex_unlock(&fwd_mtx);
+
+	if (due == NULL) {
+		return;
+	}
+
+	if (atomic_get(&grid_slot) >= 0) {
+		k_mutex_lock(&radio_mtx, K_FOREVER);
+		rx_disarm();
+		bool busy = lbt_busy_locked();
+
+		rx_arm();
+		k_mutex_unlock(&radio_mtx);
+
+		if (busy) {
+			lbt_defer_count++;
+			f.at_ms = k_uptime_get() + sys_rand32_get() % MAX(f.toa_ms / 2, 1u);
+			if (f.at_ms < f.give_up_ms) {
+				k_mutex_lock(&fwd_mtx, K_FOREVER);
+				int i = 0;
+
+				while (i < FWD_PEND_N && fwdp[i].used) {
+					i++;
+				}
+				if (i < FWD_PEND_N) {
+					fwdp[i] = f;
+				} else {
+					fwd_drops++;
+				}
+				k_mutex_unlock(&fwd_mtx);
+			} else {
+				fwd_drops++;
+				LOG_INF("fwd %s/%u dropped: channel busy to the next slot", f.src,
+					(unsigned int)f.pktid);
+			}
+			return;
+		}
+		if (emit_wrapped(f.data, false, false) == 0) {
+			fwd_count++;
+			LOG_INF(">>> fwd %.60s", f.data);
+		}
+		return;
+	}
+
+	if (emit_wrapped(f.data, false, true) == 0) {
+		fwd_count++;
+		LOG_INF(">>> fwd %.60s", f.data);
+	}
+}
+
+void lora_link_set_grid(int slot, uint8_t fwd_n)
+{
+	atomic_set(&grid_n, fwd_n);
+	atomic_set(&grid_slot, (slot >= 0 && slot < fwd_n) ? slot : -1);
+	if (slot >= 0 && slot < fwd_n) {
+		LOG_INF("forward grid: slot %d of %u", slot, (unsigned int)fwd_n);
+	} else {
+		LOG_INF("forward grid: no slot, %u forwarder(s) deployed", (unsigned int)fwd_n);
+	}
+}
+
+int lora_link_grid_slot(void)
+{
+	return (int)atomic_get(&grid_slot);
+}
+
+uint8_t lora_link_grid_fwd_n(void)
+{
+	return (uint8_t)atomic_get(&grid_n);
+}
+
+void lora_link_fwd_stats(uint32_t *suppressed)
+{
+	*suppressed = fwd_supp;
+}
+
+uint32_t lora_link_heard_count(void)
+{
+	return heard_count;
+}
+
+void lora_link_set_ping_callbacks(lora_rng_cb on_rng, lora_pong_cb on_pong)
+{
+	cb_rng = on_rng;
+	cb_pong = on_pong;
+}
+
+void lora_link_last_info(struct lora_rx_info *info)
+{
+	memset(info, 0, sizeof(*info));
+	strncpy(info->src, last_rx_src, sizeof(info->src) - 1);
+	info->rssi = last_rssi;
+	info->snr = last_snr;
+	info->ttl = last_rx_ttl;
+	info->hops = (last_rx_ttl >= 1 && last_rx_ttl <= RELAY_TTL_MESH)
+			     ? (int8_t)(RELAY_TTL_MESH - last_rx_ttl)
+			     : -1;
+}
+
+bool lora_link_ready(void)
+{
+	return ready;
+}
+
 /* Strips the relay envelope, drops our own echoes and duplicates, then
  * processes the original line.
  *
@@ -1186,7 +1789,19 @@ static void rx_dispatch(const char *line)
 	}
 
 	if (relay_seen_check(&relay_seen_state, hdr.src, hdr.pktid)) {
-		return; /* already handled, direct or via a relay */
+		/* already handled, direct or via a relay - but another relay's
+		 * copy may cancel the forward we hold for our slot
+		 */
+		fwd_overheard(&hdr, last_rssi);
+		return;
+	}
+
+	int64_t t_rx = k_uptime_get();
+
+	heard_count++;
+
+	if (strncmp(hdr.orig, "HB", 2) == 0) {
+		direct_note(hdr.src, t_rx); /* HB is never relayed: heard directly */
 	}
 
 	/* Remember the arrival ttl alongside rssi/snr: hops = RELAY_TTL_MESH −
@@ -1206,18 +1821,7 @@ static void rx_dispatch(const char *line)
 	 * forward first, then consume. Only frames that pass the §4 grammar.
 	 */
 	if (atomic_get(&relay_on) && hdr.ttl > 1 && relay_hdr_valid(&hdr)) {
-		static struct fwd_item f;
-		int n = snprintf(f.data, sizeof(f.data), "R|%s|%u|%u|%s", hdr.src,
-				 (unsigned int)hdr.pktid, (unsigned int)(hdr.ttl - 1), hdr.orig);
-
-		if (n > 0 && (size_t)n < sizeof(f.data)) {
-			f.at_ms = k_uptime_get();
-			if (k_msgq_put(&fwd_q, &f, K_NO_WAIT) != 0) {
-				fwd_drops++;
-			}
-		} else {
-			fwd_drops++;
-		}
+		fwd_schedule(&hdr, strlen(line), t_rx);
 	}
 
 	nav_observe(hdr.orig, hdr.ttl);
@@ -1260,6 +1864,18 @@ static void rx_thread(void *p1, void *p2, void *p3)
 		last_rssi = item.rssi;
 		last_snr = item.snr;
 		signal_valid = true;
+
+		/* Every pager (and emit_raw above) ends a frame with '\n' so the
+		 * older line-based receivers complete it. It is a terminator, not
+		 * content: left on, the last field of every line carried it, so
+		 * "PING ... P12\n" was never addressed to P12 and the "2\n" in a
+		 * receipt never matched mid 2 (2026-10-23, P10 <-> P12).
+		 */
+		size_t dl = strlen(item.data);
+
+		while (dl > 0 && (item.data[dl - 1] == '\n' || item.data[dl - 1] == '\r')) {
+			item.data[--dl] = '\0';
+		}
 
 		LOG_DBG("<<< [%d dBm / %d dB] %s", item.rssi, item.snr, item.data);
 
@@ -1372,24 +1988,14 @@ static void housekeeping_thread(void *p1, void *p2, void *p3)
 
 		int64_t now = k_uptime_get();
 
-		/* Relay forwards first and never yield (§8a is for beacons), but
-		 * not inside our own [SOF]..[EOF] (§5 v1.19): one per tick.
+		/* Relay forwards first when their slot comes and never yield
+		 * (§8a is for beacons): a relay that waits past its slot is a
+		 * relay whose sender has moved on.
 		 */
-		if (!lora_link_frame_open()) {
-			static struct fwd_item f;
+		fwd_tick(now);
 
-			while (k_msgq_get(&fwd_q, &f, K_NO_WAIT) == 0) {
-				if (now - f.at_ms > FWD_MAX_AGE_MS) {
-					fwd_drops++;
-					continue;
-				}
-				if (emit_wrapped(f.data, false, true) == 0) {
-					fwd_count++;
-					LOG_INF(">>> fwd %.60s", f.data);
-				}
-				break;
-			}
-		}
+		/* Our own link check (BLE_LINK v1.5 PING). */
+		ping_tick(now);
 
 		/* Deferred range PONG. §5 (v1.19): a reply is no more entitled
 		 * to our own open frame than a beacon is, so slide it rather
@@ -1454,7 +2060,9 @@ void lora_link_set_relay(bool on)
 {
 	atomic_set(&relay_on, on ? 1 : 0);
 	if (!on) {
-		k_msgq_purge(&fwd_q);
+		k_mutex_lock(&fwd_mtx, K_FOREVER);
+		memset(fwdp, 0, sizeof(fwdp));
+		k_mutex_unlock(&fwd_mtx);
 	}
 	LOG_INF("LoRa relay %s", on ? "ON - forwarding ttl > 1 at ttl - 1" : "off");
 }
@@ -1526,6 +2134,10 @@ static void modem_config_init(void)
 	tx_cfg.iq_inverted = false;
 	/* false selects the private sync word 0x12, matching RF_SYNC_WORD. */
 	tx_cfg.public_network = false;
+	/* Explicit rather than Zephyr's default (on): RF_CRC_ON is also what
+	 * lora_link_toa_ms() counts, so the two cannot drift apart again.
+	 */
+	tx_cfg.packet_crc_disable = !RF_CRC_ON;
 
 	rx_cfg = tx_cfg;
 	rx_cfg.tx = false;
@@ -1581,6 +2193,7 @@ int lora_link_init(void)
 	k_thread_create(&hk_thread_data, hk_stack, HK_THREAD_STACK, housekeeping_thread, NULL,
 			NULL, NULL, HK_THREAD_PRIO, 0, K_NO_WAIT);
 	k_thread_name_set(&hk_thread_data, "lora_hk");
+	ready = true;
 
 	LOG_INF("SF%u BW%lu CR4/%u freq=%lu Hz power=%d dBm -> ToA(80B)=%u ms, eof_timeout=%u ms",
 		RF_SF, (unsigned long)RF_BW_HZ, RF_CR_DENOM, (unsigned long)RF_FREQ_HZ,

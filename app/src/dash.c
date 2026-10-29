@@ -2,6 +2,7 @@
 
 #include "dash.h"
 #include "app_probe.h"
+#include "amsg.h"
 #include "app_time.h"
 #include "ble_dash.h"
 #include "cs_ranging.h"
@@ -22,7 +23,7 @@
 LOG_MODULE_REGISTER(dash, CONFIG_APP_LOG_LEVEL);
 
 #define DASH_FW_VERSION  "me25ls02-dash-1.0"
-#define DASH_PROTO       "1.15" /* what this repo's lora_link implements */
+#define DASH_PROTO       "1.27" /* PROTOCOL.md; SOS profile absent (§2: LLCC68) */
 #define ST_PERIOD_MS     5000   /* BLE_LINK §3.2 */
 #define NODES_REFRESH_MS 20000
 #define TICK_MS          8
@@ -128,21 +129,24 @@ static void emit(const char *json)
 struct hring {
 	char *body; /* cap x stride */
 	int64_t *ms;
+	char (*tag)[AMSG_MID_MAX + 1]; /* optional: our !MSG mid, for in-place updates */
 	size_t stride;
 	uint8_t cap, head, count;
 };
 
 static char hist_body[CONFIG_APP_DASH_HISTORY][HIST_BODY_MAX];
 static int64_t hist_ms[CONFIG_APP_DASH_HISTORY];
-static struct hring hist = { hist_body[0], hist_ms, HIST_BODY_MAX, CONFIG_APP_DASH_HISTORY };
+static char hist_tag[CONFIG_APP_DASH_HISTORY][AMSG_MID_MAX + 1];
+static struct hring hist = { hist_body[0], hist_ms, hist_tag, HIST_BODY_MAX,
+			     CONFIG_APP_DASH_HISTORY };
 
 static char probe_body[PROBE_HISTORY][PROBE_BODY_MAX];
 static int64_t probe_ms[PROBE_HISTORY];
-static struct hring probes = { probe_body[0], probe_ms, PROBE_BODY_MAX, PROBE_HISTORY };
+static struct hring probes = { probe_body[0], probe_ms, NULL, PROBE_BODY_MAX, PROBE_HISTORY };
 
 static K_MUTEX_DEFINE(hist_mtx);
 
-static void event_in(struct hring *r, const char *body)
+static void event_tagged(struct hring *r, const char *body, const char *tag)
 {
 	k_mutex_lock(&hist_mtx, K_FOREVER);
 	uint8_t slot = (r->head + r->count) % r->cap;
@@ -150,6 +154,10 @@ static void event_in(struct hring *r, const char *body)
 	if (strlen(body) < r->stride) {
 		strcpy(r->body + slot * r->stride, body);
 		r->ms[slot] = k_uptime_get();
+		if (r->tag != NULL) {
+			strncpy(r->tag[slot], tag, AMSG_MID_MAX);
+			r->tag[slot][AMSG_MID_MAX] = '\0';
+		}
 		if (r->count < r->cap) {
 			r->count++;
 		} else {
@@ -164,9 +172,47 @@ static void event_in(struct hring *r, const char *body)
 	(void)ble_dash_send_line(out);
 }
 
+static void event_in(struct hring *r, const char *body)
+{
+	event_tagged(r, body, "");
+}
+
 static void event(const char *body)
 {
 	event_in(&hist, body);
+}
+
+/* BLE v1.6: an addressed message keeps ONE row. Its tries/state change in
+ * the stored row too, so a phone that subscribes later replays the state,
+ * not the first echo. The row is "...,\"tries\":N,\"state\":\"...\",\"text\":...".
+ */
+static void hist_amsg_update(const char *mid, uint8_t tries, const char *state)
+{
+	static char tmp[HIST_BODY_MAX];
+
+	k_mutex_lock(&hist_mtx, K_FOREVER);
+	for (uint8_t i = 0; i < hist.count; i++) {
+		uint8_t slot = (hist.head + i) % hist.cap;
+		char *b = hist.body + slot * hist.stride;
+
+		if (strcmp(hist.tag[slot], mid) != 0) {
+			continue;
+		}
+
+		char *p1 = strstr(b, ",\"tries\":");
+		char *p2 = strstr(b, ",\"text\":");
+
+		if (p1 != NULL && p2 != NULL && p2 > p1) {
+			int n = snprintf(tmp, sizeof(tmp), "%.*s,\"tries\":%u,\"state\":\"%s\"%s",
+					 (int)(p1 - b), b, tries, state, p2);
+
+			if (n > 0 && n < (int)hist.stride) {
+				strcpy(b, tmp);
+			}
+		}
+		break;
+	}
+	k_mutex_unlock(&hist_mtx);
 }
 
 static void replay(struct hring *r)
@@ -205,8 +251,21 @@ static const char *cs_role(void)
 							  : "none";
 }
 
+static const char *slot_json(char *buf, size_t sz)
+{
+	int r = lora_link_grid_slot();
+
+	if (r < 0) {
+		return "null";
+	}
+	snprintf(buf, sz, "%d", r);
+	return buf;
+}
+
 static void send_hello(void)
 {
+	char sbuf[8];
+
 	json_esc(desc, sizeof(desc), node_cfg_sender_id());
 	/* The vehicle keys first (§3.2), then ours. kind = "anchor": a fixed CS
 	 * anchor / mask node — the app draws the CS card and skips the cabin.
@@ -217,14 +276,15 @@ static void send_hello(void)
 		 ",\"bcn_s\":%d,\"warn_c\":null,\"sleep_s\":0"
 		 ",\"kind\":\"anchor\",\"pos\":false,\"time\":true,\"cs_cal_cm\":%d"
 		 ",\"board\":\"me25ls02\",\"cs\":\"%s\",\"mesh\":%s,\"evac\":%s,\"relay\":%s,\"ttl\":%u"
-		 ",\"pwr_max\":%d,\"probe\":true}",
+		 ",\"pwr_max\":%d,\"probe\":true,\"sos\":false,\"amsg\":true,\"rng\":true"
+		 ",\"slot\":%s,\"fwd_n\":%u}",
 		 node_cfg_node_id(), desc, (unsigned int)(RF_FREQ_HZ / 1000000),
 		 (unsigned int)(RF_FREQ_HZ / 100000 % 10), RF_SF, lora_link_tx_power(),
 		 CONFIG_APP_LORA_HB_INTERVAL_S, cs_ranging_cal_cm(), cs_role(),
 		 IS_ENABLED(CONFIG_APP_MESH_STUB) ? "true" : "false",
 		 IS_ENABLED(CONFIG_APP_CS_ROLE_NONE) ? "false" : "true",
 		 lora_link_relay() ? "true" : "false", (unsigned int)lora_link_mesh_ttl(),
-		 LORA_PWR_MAX);
+		 LORA_PWR_MAX, slot_json(sbuf, sizeof(sbuf)), lora_link_grid_fwd_n());
 	emit(dline);
 }
 
@@ -252,9 +312,11 @@ static void send_status(void)
 	char tsrc;
 	uint32_t tage;
 	bool have_rssi = lora_link_last_signal(&rssi, &snr);
-	uint32_t fwd, fwd_drop, lbt;
+	uint32_t fwd, fwd_drop, lbt, supp;
+	char sbuf[8];
 
 	lora_link_relay_stats(&fwd, &fwd_drop, &lbt);
+	lora_link_fwd_stats(&supp);
 
 	if (app_time_get(&tep, &tsrc, &tage)) {
 		snprintf(time_json, sizeof(time_json), "{\"epoch\":%lld,\"src\":\"%c\",\"age\":%u}",
@@ -273,7 +335,9 @@ static void send_status(void)
 		 ",\"rx\":0,\"dup\":0,\"bad\":0,\"tx\":0,\"lbt\":0,\"bcn_n\":0,\"bcn_in\":null"
 		 ",\"cs\":\"%.160s\",\"cslink\":%s,\"cspeer\":%s%s%s,\"csd\":%s,\"cscal\":%d"
 		 ",\"evac\":%s%s%s,\"tag\":%s,\"mesh\":%s,\"phone_mtu\":%u,\"pos\":null,\"time\":%s"
-		 ",\"relay\":%s,\"fwd\":%u,\"ttl\":%u,\"pwr\":%d}",
+		 ",\"relay\":%s,\"fwd\":%u,\"ttl\":%u,\"pwr\":%d,\"slot\":%s,\"fwd_n\":%u,\"supp\":%u"
+		 ",\"profile\":\"normal\",\"profile_left_s\":null,\"sos\":null,\"pend\":%d"
+		 ",\"ping\":%s}",
 		 (unsigned int)(k_uptime_get() / 1000), neighbour_count(),
 		 lora_link_connected() ? "true" : "false",
 		 have_rssi ? (snprintf(b1, sizeof(b1), "%d", rssi), b1) : "null", desc,
@@ -284,7 +348,8 @@ static void send_status(void)
 		 cs_ranging_tag() ? "true" : "false",
 		 IS_ENABLED(CONFIG_APP_MESH_STUB) ? "true" : "false", ble_dash_mtu(), time_json,
 		 lora_link_relay() ? "true" : "false", fwd, (unsigned int)lora_link_mesh_ttl(),
-		 lora_link_tx_power());
+		 lora_link_tx_power(), slot_json(sbuf, sizeof(sbuf)), lora_link_grid_fwd_n(), supp,
+		 amsg_pending(), lora_link_ping_running() ? "true" : "false");
 	emit(dline);
 }
 
@@ -469,6 +534,118 @@ void dash_on_mesh_fail(uint16_t id)
 	k_mutex_unlock(&fmt_mtx);
 }
 
+/* !SOS\t<id>\t<alarm>\t<lat>\t<lon>\t<batt>\t<text> (§5 v1.26) heard on the
+ * normal profile: kept in the history like an alert, one row per copy - the
+ * phone collapses on (from, alarm). This radio cannot follow a fleet to the
+ * SOS profile (LLCC68, no SF12/BW125), so these are the only ones it hears.
+ */
+void dash_on_sos(const char *args)
+{
+	char buf[LORA_MAX_LINE_BYTES + 1];
+	char *f[6];
+	int nf = 0;
+
+	strncpy(buf, args, sizeof(buf) - 1);
+	buf[sizeof(buf) - 1] = '\0';
+	for (char *p = buf; p != NULL && nf < 6;) {
+		f[nf++] = p;
+		p = (nf < 6) ? strchr(p, '\t') : NULL;
+		if (p != NULL) {
+			*p++ = '\0';
+		}
+	}
+	if (nf < 6 || f[1][0] < 'A' || f[1][0] > 'Z' || f[1][1] != '\0') {
+		return;
+	}
+
+	char meta[96], lat[24], lon[24], batt[16], text[96];
+
+	rx_meta(meta, sizeof(meta));
+	json_esc(lat, sizeof(lat), f[2]);
+	json_esc(lon, sizeof(lon), f[3]);
+	json_esc(batt, sizeof(batt), f[4]);
+	json_esc(text, sizeof(text), f[5]);
+
+	k_mutex_lock(&fmt_mtx, K_FOREVER);
+	snprintf(line, sizeof(line),
+		 "\"t\":\"sos\",\"alarm\":\"%c\",\"lat\":\"%s\",\"lon\":\"%s\",\"batt\":\"%s\""
+		 ",\"text\":\"%s\",%s",
+		 f[1][0], lat, lon, batt, text, meta);
+	event(line);
+	k_mutex_unlock(&fmt_mtx);
+}
+
+/* An addressed message for us (BLE v1.6), shown once per (from, mid). Runs on
+ * the RX thread while this frame is the last one, so rx_meta() is its own.
+ */
+void dash_on_amsg_rx(const char *mid, const char *text, const struct lora_rx_info *info)
+{
+	char meta[96];
+
+	ARG_UNUSED(info);
+	rx_meta(meta, sizeof(meta));
+
+	k_mutex_lock(&fmt_mtx, K_FOREVER);
+	(void)json_esc(esc, TEXT_ESC_MAX, text);
+	snprintf(line, sizeof(line),
+		 "\"t\":\"msg\",\"dir\":\"rx\",%s,\"partial\":false,\"mid\":\"%s\",\"dst\":\"%s\""
+		 ",\"text\":\"%s\"",
+		 meta, mid, node_cfg_node_id(), esc);
+	event(line);
+	k_mutex_unlock(&fmt_mtx);
+}
+
+/* Our addressed message moved on: same mid, dir tx, no text (BLE v1.6). */
+void dash_on_amsg_state(const char *dst, const char *mid, uint8_t tries, const char *state)
+{
+	char out[128];
+
+	hist_amsg_update(mid, tries, state);
+	snprintf(out, sizeof(out),
+		 "{\"t\":\"msg\",\"dir\":\"tx\",\"dst\":\"%s\",\"mid\":\"%s\",\"tries\":%u"
+		 ",\"state\":\"%s\"}",
+		 dst, mid, tries, state);
+	(void)ble_dash_send_line(out);
+}
+
+/* We answered an addressed PING (BLE v1.5): who, and how we heard it. */
+void dash_on_pong(int seq, const char *from, int16_t rssi, int8_t snr)
+{
+	char out[112];
+
+	snprintf(out, sizeof(out), "{\"t\":\"pong\",\"seq\":%d,\"from\":\"%s\",\"rssi\":%d,\"snr\":%d}",
+		 seq, from, rssi, snr);
+	(void)ble_dash_send_line(out);
+}
+
+/* One seq of our own PING test (BLE v1.5). Live only, like pong. */
+void dash_on_rng(const struct lora_rng_row *r)
+{
+	char out[256];
+
+	if (!r->ok) {
+		snprintf(out, sizeof(out),
+			 "{\"t\":\"rng\",\"seq\":%u,\"dst\":\"%s\",\"ok\":false,\"late\":false"
+			 ",\"rssi\":null,\"snr\":null,\"prssi\":null,\"psnr\":null,\"hops\":null"
+			 ",\"ttl\":null,\"rtt_ms\":null,\"n\":%u,\"okn\":%u}",
+			 r->seq, r->dst, r->n, r->okn);
+	} else {
+		char pr[16] = "null", ps[16] = "null";
+
+		if (r->p_valid) {
+			snprintf(pr, sizeof(pr), "%d", r->prssi);
+			snprintf(ps, sizeof(ps), "%d", r->psnr);
+		}
+		snprintf(out, sizeof(out),
+			 "{\"t\":\"rng\",\"seq\":%u,\"dst\":\"%s\",\"ok\":true,\"late\":%s"
+			 ",\"rssi\":%d,\"snr\":%d,\"prssi\":%s,\"psnr\":%s,\"hops\":%d,\"ttl\":%u"
+			 ",\"rtt_ms\":%u,\"n\":%u,\"okn\":%u}",
+			 r->seq, r->dst, r->late ? "true" : "false", r->rssi, r->snr, pr, ps, r->hops,
+			 r->ttl, r->rtt_ms, r->n, r->okn);
+	}
+	(void)ble_dash_send_line(out);
+}
+
 /* ── Commands (BLE_LINK §3.3 + ours) ────────────────────────────────────── */
 
 static void send_err(const char *s)
@@ -608,6 +785,65 @@ static void cmd_tx(const char *args)
 	k_mutex_unlock(&fmt_mtx);
 }
 
+/* MSG @<dst> <text> - an addressed message (BLE v1.6). Its history row is
+ * kept once with its text and mid, then updated by dash_on_amsg_state. No
+ * txdone: the receipt is the completion.
+ */
+static void cmd_amsg(const char *dst, const char *text)
+{
+	char mid[AMSG_MID_MAX + 1];
+
+	while (*text == ' ') {
+		text++;
+	}
+
+	int err = amsg_send(dst, text, mid);
+
+	if (err) {
+		send_err(err == -EMSGSIZE ? "amsg > 40 B"
+			 : err == -ENOMSG ? "too many messages in flight"
+			 : err == -ENODEV ? "no LoRa radio"
+			 : err == -EAGAIN ? "tx queue full"
+					  : "MSG @<[A-Z][0-9A-F]{2}, not us> <text>");
+		return;
+	}
+
+	k_mutex_lock(&fmt_mtx, K_FOREVER);
+	(void)json_esc(esc, TEXT_ESC_MAX, text);
+	snprintf(line, sizeof(line),
+		 "\"t\":\"msg\",\"dir\":\"tx\",\"dst\":\"%s\",\"mid\":\"%s\",\"tries\":1"
+		 ",\"state\":\"sent\",\"text\":\"%s\"",
+		 dst, mid, esc);
+	event_tagged(&hist, line, mid);
+	k_mutex_unlock(&fmt_mtx);
+}
+
+/* PING <dst> [n] [cadence_s] - BLE_LINK v1.5 link check, rows as t:"rng". */
+static void cmd_ping(const char *args)
+{
+	char dst[8] = "";
+	unsigned int n = 10, cadence = 10;
+	char extra[2];
+	int k = sscanf(args, "%7s %u %u %1s", dst, &n, &cadence, extra);
+
+	if (k < 1 || k > 3 || n < 1 || n > 1000 || cadence > 3600) {
+		send_err("PING <dst> [n 1-1000] [cadence_s]");
+		return;
+	}
+
+	int err = lora_link_ping_start(dst, (uint16_t)n, (uint16_t)cadence);
+
+	if (err == -ERANGE) {
+		char s[48];
+
+		snprintf(s, sizeof(s), "PING cadence >= %u s at this grid",
+			 lora_link_ping_floor_s());
+		send_err(s);
+	} else if (err) {
+		send_err(err == -ENODEV ? "no LoRa radio" : "PING <[A-Z][0-9A-F]{2}, not us>");
+	}
+}
+
 static void handle_command(const char *cmd)
 {
 	LOG_INF("dash cmd: %.40s", cmd);
@@ -615,9 +851,34 @@ static void handle_command(const char *cmd)
 	if (strcmp(cmd, "GET") == 0) {
 		send_everything();
 	} else if (strncmp(cmd, "MSG ", 4) == 0) {
+		const char *text = cmd + 4;
+
+		/* BLE v1.6 reserved forms: "@<id> " is addressed, "@cancel " stops
+		 * one; "@@..." is chat that had to be escaped, stripped once.
+		 */
+		if (strncmp(text, "@cancel ", 8) == 0) {
+			int err = amsg_cancel(text + 8);
+
+			if (err) {
+				send_err(err == -EALREADY ? "already acked or given up" : "no such mid");
+			}
+			return;
+		}
+		if (text[0] == '@' && strlen(text) > 4 && text[4] == ' ') {
+			char dst[LORA_ID_MAX + 1] = { text[1], text[2], text[3], '\0' };
+
+			if (relay_src_valid(dst)) {
+				cmd_amsg(dst, text + 5);
+				return;
+			}
+		}
+		if (text[0] == '@' && text[1] == '@') {
+			text++;
+		}
+
 		/* "[<name>] text", as every pager does, cut to the link's maximum */
 		static char body[LORA_MSG_MAX_BYTES + 1];
-		int n = snprintf(body, sizeof(body), "[%s] %s", node_cfg_sender_id(), cmd + 4);
+		int n = snprintf(body, sizeof(body), "[%s] %s", node_cfg_sender_id(), text);
 
 		if (n >= (int)sizeof(body)) {
 			size_t k = sizeof(body) - 1;
@@ -634,7 +895,7 @@ static void handle_command(const char *cmd)
 			return;
 		}
 		k_mutex_lock(&fmt_mtx, K_FOREVER);
-		(void)json_esc(esc, TEXT_ESC_MAX, cmd + 4);
+		(void)json_esc(esc, TEXT_ESC_MAX, text);
 		snprintf(line, sizeof(line), "\"t\":\"msg\",\"dir\":\"tx\",\"text\":\"%s\"", esc);
 		event(line);
 		k_mutex_unlock(&fmt_mtx);
@@ -792,6 +1053,45 @@ static void handle_command(const char *cmd)
 	} else if (strncmp(cmd, "EVAC ", 5) == 0) {
 		cs_ranging_set_target(strcmp(cmd + 5, "off") == 0 || strcmp(cmd + 5, "OFF") == 0 ? "" : cmd + 5);
 		send_status();
+	} else if (strcmp(cmd, "PING stop") == 0) {
+		lora_link_ping_stop();
+	} else if (strncmp(cmd, "PING ", 5) == 0) {
+		cmd_ping(cmd + 5);
+	} else if (strncmp(cmd, "EM ", 3) == 0 || strcmp(cmd, "EM") == 0 ||
+		   strncmp(cmd, "SOS", 3) == 0) {
+		/* §2 v1.26 "absent": the LLCC68 has no SF12 at BW125. Said, not
+		 * silently ignored, so the phone never thinks it moved the fleet.
+		 */
+		send_err("no SOS profile on LLCC68");
+	} else if (strncmp(cmd, "GRID ", 5) == 0) {
+		/* GRID <r> <R> | GRID - <R> - the §6 forward grid, persisted. */
+		char rs[4];
+		unsigned int rn;
+		char extra[2];
+		int slot = -1;
+
+		if (sscanf(cmd + 5, "%3s %u %1s", rs, &rn, extra) != 2 || rn < 1 ||
+		    rn > NODE_CFG_FWD_N_MAX ||
+		    (strcmp(rs, "-") != 0 &&
+		     (rs[0] < '0' || rs[0] > '9' || rs[1] != '\0' || (slot = rs[0] - '0') >= (int)rn))) {
+			send_err("GRID <r 0..R-1 | -> <R 1-4>");
+			return;
+		}
+		if (node_cfg_set_grid(slot, (uint8_t)rn) != 0) {
+			send_err("GRID not saved");
+			return;
+		}
+		lora_link_set_grid(slot, (uint8_t)rn);
+		k_mutex_lock(&fmt_mtx, K_FOREVER);
+		if (slot < 0) {
+			snprintf(line, sizeof(line),
+				 "{\"t\":\"cfg\",\"slot\":null,\"fwd_n\":%u,\"applied\":\"now\"}", rn);
+		} else {
+			snprintf(line, sizeof(line),
+				 "{\"t\":\"cfg\",\"slot\":%d,\"fwd_n\":%u,\"applied\":\"now\"}", slot, rn);
+		}
+		emit(line);
+		k_mutex_unlock(&fmt_mtx);
 	} else if (strncmp(cmd, "TAG ", 4) == 0) {
 		cs_ranging_set_tag(strcmp(cmd + 4, "on") == 0);
 		send_status();

@@ -11,7 +11,11 @@
  *   node → phone   hello · st · nodes/node×n · msg · al · txdone · err
  *                  · cs   one finished Channel Sounding visit (+ raw ifft)
  *                  · cfg  reply to NODEID / CSCAL
- *   phone → node   GET · MSG <text> · ID <name> · BCN (HB now)
+ *   phone → node   GET · MSG <text> · MSG @<id> <text> (v1.27, receipts)
+ *                  · MSG @cancel <mid> · PING <dst> [n] [s] | PING stop
+ *                  · GRID <r|-> <R> · PWR <dBm> · TX <run> <seq> …
+ *                  · EM / SOS -> err (no SOS profile on the LLCC68)
+ *                  · ID <name> · BCN (HB now)
  *                  · NODEID <id>        routing id, persisted
  *                  · CSCAL <m> | clear  distance calibration (BLE v1.3)
  *                  · EVAC <id> | off    evac target (as "SYS EVAC" over LoRa)
@@ -22,6 +26,7 @@
 #include <stdint.h>
 
 #include "cs_ranging.h"
+#include "lora_link.h"
 
 #if defined(CONFIG_APP_DASH)
 
@@ -35,6 +40,12 @@ void dash_on_mesh_msg(uint16_t from, const char *text);
  */
 void dash_on_mesh_ack(uint16_t from, uint16_t id);
 void dash_on_mesh_fail(uint16_t id);
+/* PROTOCOL v1.26 / v1.27, BLE_LINK v1.5 / v1.6 (ported from the seeeed dash) */
+void dash_on_sos(const char *args);
+void dash_on_amsg_rx(const char *mid, const char *text, const struct lora_rx_info *info);
+void dash_on_amsg_state(const char *dst, const char *mid, uint8_t tries, const char *state);
+void dash_on_rng(const struct lora_rng_row *r);
+void dash_on_pong(int seq, const char *from, int16_t rssi, int8_t snr);
 
 #else
 
@@ -63,6 +74,36 @@ static inline void dash_on_mesh_ack(uint16_t from, uint16_t id)
 static inline void dash_on_mesh_fail(uint16_t id)
 {
 	(void)id;
+}
+static inline void dash_on_sos(const char *args)
+{
+	(void)args;
+}
+static inline void dash_on_amsg_rx(const char *mid, const char *text,
+				   const struct lora_rx_info *info)
+{
+	(void)mid;
+	(void)text;
+	(void)info;
+}
+static inline void dash_on_amsg_state(const char *dst, const char *mid, uint8_t tries,
+				      const char *state)
+{
+	(void)dst;
+	(void)mid;
+	(void)tries;
+	(void)state;
+}
+static inline void dash_on_rng(const struct lora_rng_row *r)
+{
+	(void)r;
+}
+static inline void dash_on_pong(int seq, const char *from, int16_t rssi, int8_t snr)
+{
+	(void)seq;
+	(void)from;
+	(void)rssi;
+	(void)snr;
 }
 
 #endif

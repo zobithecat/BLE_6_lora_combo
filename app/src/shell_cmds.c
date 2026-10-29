@@ -9,6 +9,7 @@
  *     peripheral with no AT command set behind it.
  */
 
+#include "amsg.h"
 #include "app_probe.h"
 #include "cs_ranging.h"
 #include "lora_link.h"
@@ -17,6 +18,7 @@
 #include "relay.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -552,6 +554,130 @@ static int cmd_ttl(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+/* "a b c" from argv[from..argc-1], one space apart, cut to out_sz. */
+static void join_args(char *out, size_t out_sz, size_t argc, char **argv)
+{
+	size_t o = 0;
+
+	out[0] = '\0';
+	for (size_t i = 0; i < argc && o + 1 < out_sz; i++) {
+		int n = snprintf(out + o, out_sz - o, "%s%s", i ? " " : "", argv[i]);
+
+		if (n < 0) {
+			break;
+		}
+		o = MIN(o + (size_t)n, out_sz - 1);
+	}
+}
+
+static int cmd_ping(const struct shell *sh, size_t argc, char **argv)
+{
+	if (strcmp(argv[1], "stop") == 0) {
+		lora_link_ping_stop();
+		return 0;
+	}
+
+	long n = argc >= 3 ? strtol(argv[2], NULL, 10) : 10;
+	long cad = argc >= 4 ? strtol(argv[3], NULL, 10) : 10;
+	int err = (n >= 1 && n <= 1000 && cad >= 0 && cad <= 3600)
+			  ? lora_link_ping_start(argv[1], (uint16_t)n, (uint16_t)cad)
+			  : -EINVAL;
+
+	if (err == -ERANGE) {
+		shell_error(sh, "cadence below the grid's round trip: >= %u s",
+			    lora_link_ping_floor_s());
+	} else if (err) {
+		shell_error(sh, "ping <dst> [n 1-1000] [cadence_s] | ping stop (err %d)", err);
+	} else {
+		shell_print(sh, "link check to %s: %ld PINGs, %ld s apart - rows in the log", argv[1],
+			    n, cad);
+	}
+	return err;
+}
+
+static int cmd_grid(const struct shell *sh, size_t argc, char **argv)
+{
+	if (argc == 3) {
+		int r = -1;
+		long n = strtol(argv[2], NULL, 10);
+
+		if (strcmp(argv[1], "-") != 0) {
+			r = (argv[1][0] >= '0' && argv[1][0] <= '9' && argv[1][1] == '\0')
+				    ? argv[1][0] - '0'
+				    : 99;
+		}
+		int err = (n >= 1 && n <= NODE_CFG_FWD_N_MAX) ? node_cfg_set_grid(r, (uint8_t)n)
+							       : -EINVAL;
+
+		if (err) {
+			shell_error(sh, "grid <r 0..R-1 | -> <R 1-4> (err %d)", err);
+			return err;
+		}
+		lora_link_set_grid(r, (uint8_t)n);
+	} else if (argc != 1) {
+		shell_error(sh, "grid | grid <r|-> <R>");
+		return -EINVAL;
+	}
+
+	int r = lora_link_grid_slot();
+	uint32_t supp;
+
+	lora_link_fwd_stats(&supp);
+	if (r >= 0) {
+		shell_print(sh, "forward slot %d of %u (persisted)%s - %u overheard and cancelled", r,
+			    lora_link_grid_fwd_n(),
+			    lora_link_relay() ? "" : ", but relay is off so nothing is forwarded",
+			    supp);
+	} else {
+		shell_print(sh, "no forward slot (relay forwards at once); R = %u",
+			    lora_link_grid_fwd_n());
+	}
+	return 0;
+}
+
+static void amsg_row(const char *dst, const char *mid, uint8_t tries, const char *state,
+		     void *ctx)
+{
+	shell_print((const struct shell *)ctx, "  #%-4s -> %s  %u send(s)  %s", mid, dst, tries, state);
+}
+
+static int cmd_amsg(const struct shell *sh, size_t argc, char **argv)
+{
+	if (argc >= 3 && strcmp(argv[1], "cancel") == 0) {
+		int err = amsg_cancel(argv[2]);
+
+		if (err) {
+			shell_error(sh, "cancel %s: err %d", argv[2], err);
+		}
+		return err;
+	}
+	if (argc >= 3) {
+		char text[AMSG_TEXT_MAX * 2];
+		char mid[AMSG_MID_MAX + 1];
+
+		join_args(text, sizeof(text), argc - 2, argv + 2);
+		int err = amsg_send(argv[1], text, mid);
+
+		if (err) {
+			shell_error(sh, "amsg <dst> <text <= 40 B> | amsg cancel <mid> (err %d)", err);
+			return err;
+		}
+		shell_print(sh, "!MSG #%s to %s queued", mid, argv[1]);
+	}
+	shell_print(sh, "addressed messages (%d waiting for a receipt):", amsg_pending());
+	amsg_list(amsg_row, (void *)sh);
+	return 0;
+}
+
+static int cmd_sos(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+	shell_error(sh, "no SOS profile on LLCC68 (SF12/BW125 not supported, PROTOCOL.md §2 "
+			"v1.26) - !SOS heard on the normal profile is still shown");
+	return -ENOTSUP;
+}
+
 static int cmd_pwr(const struct shell *sh, size_t argc, char **argv)
 {
 	if (argc >= 2) {
@@ -647,6 +773,14 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_pager,
 		      1, 1),
 	SHELL_CMD_ARG(ttl, NULL, "ttl of originated frames: ttl 1..3 (persisted)", cmd_ttl, 1, 1),
 	SHELL_CMD_ARG(pwr, NULL, "LoRa TX power: pwr [0..22 dBm] (persisted)", cmd_pwr, 1, 1),
+	SHELL_CMD_ARG(ping, NULL, "Link check: ping <dst> [n] [cadence_s] | ping stop", cmd_ping, 2,
+		      2),
+	SHELL_CMD_ARG(grid, NULL, "Forward grid: grid <r 0..R-1 | -> <R 1-4> (persisted)", cmd_grid,
+		      1, 2),
+	SHELL_CMD_ARG(amsg, NULL, "Addressed message: amsg <dst> <text> | amsg cancel <mid>",
+		      cmd_amsg, 1, 10),
+	SHELL_CMD_ARG(em, NULL, "Not on this radio: no SOS profile on LLCC68", cmd_sos, 1, 4),
+	SHELL_CMD_ARG(sos, NULL, "Not on this radio: no SOS profile on LLCC68", cmd_sos, 1, 10),
 	SHELL_CMD_ARG(tx, NULL, "Field probe: tx <run> <seq> (!TX, one frame, ttl 3)", cmd_tx, 3, 0),
 	SHELL_CMD_ARG(evac, NULL, "Guide to one node: evac <id> | evac off", cmd_evac, 1, 1),
 	SHELL_CMD_ARG(tag, NULL, "Room positioning tag: tag on | tag off", cmd_tag, 1, 1),

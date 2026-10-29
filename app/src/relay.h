@@ -73,6 +73,9 @@ bool relay_parse(const char *line, struct relay_hdr *hdr);
  */
 bool relay_hdr_valid(const struct relay_hdr *hdr);
 
+/* A routing id as §3 writes it: [A-Z][0-9A-F]{2}. */
+bool relay_src_valid(const char *src);
+
 /* Re-wraps a parsed line for forwarding: same src and pktid, ttl - 1.
  * Returns the written length, or -ENOBUFS. Caller must have checked ttl > 1.
  */

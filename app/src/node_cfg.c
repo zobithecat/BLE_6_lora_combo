@@ -25,6 +25,9 @@ static char relay_str[2] = "0";
 #endif
 static char ttl_str[2] = { '0' + CONFIG_APP_LORA_MESH_TTL, '\0' };
 static char pwr_str[4] = ""; /* "" = CONFIG_APP_LORA_TX_POWER */
+static char slot_str[2] = "-"; /* §6 grid: "-" = not a forwarder, else "0".."3" */
+static char fwd_n_str[2] = "0"; /* forwarders in the deployment, "0" = unset */
+static char mid_str[8] = "0"; /* last !MSG mid used, decimal */
 
 static int cfg_set(const char *name, size_t len, settings_read_cb read_cb, void *cb_arg)
 {
@@ -50,6 +53,15 @@ static int cfg_set(const char *name, size_t len, settings_read_cb read_cb, void 
 	} else if (settings_name_steq(name, "pwr", &next) && next == NULL) {
 		dst = pwr_str;
 		dst_sz = sizeof(pwr_str);
+	} else if (settings_name_steq(name, "slot", &next) && next == NULL) {
+		dst = slot_str;
+		dst_sz = sizeof(slot_str);
+	} else if (settings_name_steq(name, "fwd_n", &next) && next == NULL) {
+		dst = fwd_n_str;
+		dst_sz = sizeof(fwd_n_str);
+	} else if (settings_name_steq(name, "mid", &next) && next == NULL) {
+		dst = mid_str;
+		dst_sz = sizeof(mid_str);
 	} else {
 		return -ENOENT;
 	}
@@ -158,6 +170,52 @@ int node_cfg_set_tx_power(int dbm)
 	}
 	snprintf(v, sizeof(v), "%d", dbm);
 	return cfg_store("pwr", pwr_str, sizeof(pwr_str), v);
+}
+
+int node_cfg_slot(void)
+{
+	int r = slot_str[0] - '0';
+
+	return (r >= 0 && r < NODE_CFG_FWD_N_MAX) ? r : -1;
+}
+
+uint8_t node_cfg_fwd_n(void)
+{
+	int n = fwd_n_str[0] - '0';
+
+	return (n >= 1 && n <= NODE_CFG_FWD_N_MAX) ? (uint8_t)n : 0;
+}
+
+int node_cfg_set_grid(int slot, uint8_t fwd_n)
+{
+	if (fwd_n < 1 || fwd_n > NODE_CFG_FWD_N_MAX || slot < -1 || slot >= (int)fwd_n) {
+		return -EINVAL;
+	}
+
+	char s[2] = { slot < 0 ? '-' : (char)('0' + slot), '\0' };
+	char n[2] = { (char)('0' + fwd_n), '\0' };
+	int err = cfg_store("slot", slot_str, sizeof(slot_str), s);
+
+	return err ? err : cfg_store("fwd_n", fwd_n_str, sizeof(fwd_n_str), n);
+}
+
+uint32_t node_cfg_next_mid(void)
+{
+	static K_MUTEX_DEFINE(mid_mtx);
+	char v[8];
+
+	k_mutex_lock(&mid_mtx, K_FOREVER);
+	uint32_t m = (uint32_t)strtoul(mid_str, NULL, 10) + 1;
+
+	if (m > NODE_CFG_MID_MAX) {
+		m = 1;
+	}
+	snprintf(v, sizeof(v), "%u", (unsigned int)m);
+	if (cfg_store("mid", mid_str, sizeof(mid_str), v) != 0) {
+		LOG_WRN("mid %u not persisted", (unsigned int)m);
+	}
+	k_mutex_unlock(&mid_mtx);
+	return m;
 }
 
 bool node_cfg_relay(void)

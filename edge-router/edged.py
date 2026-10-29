@@ -1594,10 +1594,14 @@ GOPHER_TIMEOUT_S = 10
 # actually goes on air, with 30 % headroom reserved for !AL and L0 traffic.
 ENVELOPE_BYTES = 19          # "R|P10|4294967295|3|" worst case
 RF_SF, RF_BW, RF_CR_DENOM, RF_PREAMBLE = 9, 125_000, 6, 8
+# Every frame this router sends goes out of the ME25LS02 with PHY CRC on
+# (PROTOCOL.md v1.28 §2/§9; it always did - Zephyr's default), so the 2 CRC
+# bytes belong in every pacing sum. Received frames may carry it or not.
+RF_CRC_ON = True
 
 
 def toa_ms(payload_bytes, sf=RF_SF, bw=RF_BW, cr_denom=RF_CR_DENOM,
-           crc=False, preamble=RF_PREAMBLE):
+           crc=RF_CRC_ON, preamble=RF_PREAMBLE):
     """Semtech AN1200.13 time on air, milliseconds."""
     import math
     de = 1 if (sf >= 11 and bw == 125_000) else 0
@@ -1984,7 +1988,7 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
   <div class=sub style="margin-top:10px">노드 간 거리 (ifft, m) — 듀얼롤 노드가 서로 잰 값 포함</div>
   <table id=csmatrix style="margin-top:4px"></table></div>
  <div class=card><h2>LoRa 이웃</h2><table id=lora><tr><th>ID</th><th>RSSI</th><th>마지막 수신</th></tr></table>
-  <div class=sub style="margin-top:6px">릴레이(RAA/RBB)는 설계상 이 표에 나타나지 않습니다 — 자기 id로 송신하지 않음 (PROTOCOL.md §1).</div>
+  <div class=sub style="margin-top:6px">순수 릴레이(RAA/RBB)는 자기 id로 송신하지 않아 이 표에 나타나지 않습니다 (PROTOCOL.md §1). 릴레이도 하는 엔드포인트(F00, RELAY를 켠 마스크 노드)는 자기 id로 송신하므로 여기에 보이고, 슬롯을 받으면 아래 릴레이 표에 <code>!RS</code>로도 나옵니다 (v1.28 §6).</div>
   <div class=sub id=relaytransit style="margin-top:2px"></div>
   <table id=relays style="margin-top:6px"><tr><th>릴레이</th><th>가동</th><th>heard</th><th>fwd</th><th>drop</th><th>RSSI</th><th>마지막 !RS</th></tr></table></div>
  <div class=card><h2>이웃 라우터 (!RB, v1.11)</h2><table id=rtrs><tr><th>ns</th><th>caps</th><th>news</th><th>book</th><th>RSSI</th><th>마지막 비컨</th></tr></table></div>
