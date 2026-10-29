@@ -2134,6 +2134,10 @@ static void modem_config_init(void)
 	tx_cfg.iq_inverted = false;
 	/* false selects the private sync word 0x12, matching RF_SYNC_WORD. */
 	tx_cfg.public_network = false;
+	/* Explicit rather than Zephyr's default (on): RF_CRC_ON is also what
+	 * lora_link_toa_ms() counts, so the two cannot drift apart again.
+	 */
+	tx_cfg.packet_crc_disable = !RF_CRC_ON;
 
 	rx_cfg = tx_cfg;
 	rx_cfg.tx = false;

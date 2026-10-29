@@ -38,7 +38,13 @@
 /* ── Misc PHY (must match across nodes) ──────────────────────────────────── */
 #define RF_SYNC_WORD    0x12            /* LoRa "private" network */
 #define RF_PREAMBLE     8               /* symbols */
-#define RF_CRC_ON       false           /* the DX-LR02 ancestor ran CRC off */
+/* PHY CRC on what we transmit (PROTOCOL.md §2/§9, v1.28): per frame, not a
+ * flag day - the explicit header says whether a frame has one, so receivers
+ * check it whatever their own setting. Zephyr has turned it on for us since
+ * the first build (packet_crc_disable unset); this says so, and puts the 2 CRC
+ * bytes into every airtime sum that used to leave them out.
+ */
+#define RF_CRC_ON       true
 
 /* ── Per-node defaults ───────────────────────────────────────────────────── */
 #define RF_TX_DBM       22              /* +22 dBm max; a node may lower it */
