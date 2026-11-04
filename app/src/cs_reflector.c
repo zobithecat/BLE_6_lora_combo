@@ -549,6 +549,16 @@ bool cs_ranging_tag(void)
 	return false;
 }
 
+void cs_ranging_set_mode(enum cs_mode m)
+{
+	ARG_UNUSED(m); /* fixed-role build */
+}
+
+enum cs_mode cs_ranging_mode(void)
+{
+	return CS_MODE_ANCHOR;
+}
+
 void cs_ranging_anchor_calibrate(uint32_t seconds)
 {
 	ARG_UNUSED(seconds);

@@ -277,14 +277,15 @@ static void send_hello(void)
 		 ",\"kind\":\"anchor\",\"pos\":false,\"time\":true,\"cs_cal_cm\":%d"
 		 ",\"board\":\"me25ls02\",\"cs\":\"%s\",\"mesh\":%s,\"evac\":%s,\"relay\":%s,\"ttl\":%u"
 		 ",\"pwr_max\":%d,\"probe\":true,\"sos\":false,\"amsg\":true,\"rng\":true"
-		 ",\"slot\":%s,\"fwd_n\":%u}",
+		 ",\"slot\":%s,\"fwd_n\":%u,\"csmode\":\"%s\"}",
 		 node_cfg_node_id(), desc, (unsigned int)(RF_FREQ_HZ / 1000000),
 		 (unsigned int)(RF_FREQ_HZ / 100000 % 10), RF_SF, lora_link_tx_power(),
 		 CONFIG_APP_LORA_HB_INTERVAL_S, cs_ranging_cal_cm(), cs_role(),
 		 IS_ENABLED(CONFIG_APP_MESH_STUB) ? "true" : "false",
 		 IS_ENABLED(CONFIG_APP_CS_ROLE_NONE) ? "false" : "true",
 		 lora_link_relay() ? "true" : "false", (unsigned int)lora_link_mesh_ttl(),
-		 LORA_PWR_MAX, slot_json(sbuf, sizeof(sbuf)), lora_link_grid_fwd_n());
+		 LORA_PWR_MAX, slot_json(sbuf, sizeof(sbuf)), lora_link_grid_fwd_n(),
+		 cs_mode_name(cs_ranging_mode()));
 	emit(dline);
 }
 
@@ -337,7 +338,7 @@ static void send_status(void)
 		 ",\"evac\":%s%s%s,\"tag\":%s,\"mesh\":%s,\"phone_mtu\":%u,\"pos\":null,\"time\":%s"
 		 ",\"relay\":%s,\"fwd\":%u,\"ttl\":%u,\"pwr\":%d,\"slot\":%s,\"fwd_n\":%u,\"supp\":%u"
 		 ",\"profile\":\"normal\",\"profile_left_s\":null,\"sos\":null,\"pend\":%d"
-		 ",\"ping\":%s,\"calib_s\":%u}",
+		 ",\"ping\":%s,\"calib_s\":%u,\"csmode\":\"%s\"}",
 		 (unsigned int)(k_uptime_get() / 1000), neighbour_count(),
 		 lora_link_connected() ? "true" : "false",
 		 have_rssi ? (snprintf(b1, sizeof(b1), "%d", rssi), b1) : "null", desc,
@@ -350,7 +351,7 @@ static void send_status(void)
 		 lora_link_relay() ? "true" : "false", fwd, (unsigned int)lora_link_mesh_ttl(),
 		 lora_link_tx_power(), slot_json(sbuf, sizeof(sbuf)), lora_link_grid_fwd_n(), supp,
 		 amsg_pending(), lora_link_ping_running() ? "true" : "false",
-		 cs_ranging_anchor_calib_left_s());
+		 cs_ranging_anchor_calib_left_s(), cs_mode_name(cs_ranging_mode()));
 	emit(dline);
 }
 
@@ -1094,7 +1095,31 @@ static void handle_command(const char *cmd)
 		emit(line);
 		k_mutex_unlock(&fmt_mtx);
 	} else if (strncmp(cmd, "TAG ", 4) == 0) {
-		cs_ranging_set_tag(strcmp(cmd + 4, "on") == 0);
+		enum cs_mode m = strcmp(cmd + 4, "on") == 0 ? CS_MODE_TAG : CS_MODE_DUAL;
+
+		(void)node_cfg_set_cs_mode(m);
+		cs_ranging_set_mode(m);
+		send_status();
+	} else if (strncmp(cmd, "CS ", 3) == 0) {
+		/* CS off | anchor | dual | tag - what this node does with Channel
+		 * Sounding, persisted (cs_ranging.h).
+		 */
+		int m = cs_mode_parse(cmd + 3);
+
+		if (m < 0) {
+			send_err("CS off | anchor | dual | tag");
+			return;
+		}
+		if (node_cfg_set_cs_mode(m) != 0) {
+			send_err("CS mode not saved");
+			return;
+		}
+		cs_ranging_set_mode((enum cs_mode)m);
+		k_mutex_lock(&fmt_mtx, K_FOREVER);
+		snprintf(line, sizeof(line), "{\"t\":\"cfg\",\"csmode\":\"%s\",\"applied\":\"now\"}",
+			 cs_mode_name(cs_ranging_mode()));
+		emit(line);
+		k_mutex_unlock(&fmt_mtx);
 		send_status();
 	} else {
 		send_err("unknown command");

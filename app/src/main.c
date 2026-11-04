@@ -395,6 +395,9 @@ int main(void)
 	}
 
 	err = cs_ranging_start();
+	if (node_cfg_cs_mode() >= 0) {
+		cs_ranging_set_mode((enum cs_mode)node_cfg_cs_mode());
+	}
 	if (err) {
 		LOG_ERR("Channel Sounding start failed (err %d)", err);
 	}

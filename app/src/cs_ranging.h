@@ -91,7 +91,47 @@ bool cs_ranging_on_target(void);
 void cs_ranging_set_tag(bool on);
 bool cs_ranging_tag(void);
 
-/* Room-anchor calibration (CONFIG_APP_CS_ANCHOR): for `seconds` the anchor
+/* What a dual node does with Channel Sounding, chosen at run time and
+ * persisted (node_cfg "csmode"; BLE_LINK `CS <mode>`, shell `pager csmode`):
+ *   off     no CS at all - Bluetooth stays up for the mesh and the phone.
+ *           The edge router's radio: it neither draws tags nor holds anchors.
+ *   anchor  reflect only, so a tag always finds it; SYS CALIB tours the
+ *           other anchors for a while (room self-calibration).
+ *   dual    take turns measuring and being measured (the default).
+ *   tag     measure only, touring the room anchors (!CSA per round).
+ * One image for every board; the role is a setting. Fixed-role builds
+ * report their role and ignore changes.
+ */
+enum cs_mode { CS_MODE_OFF = 0, CS_MODE_ANCHOR, CS_MODE_DUAL, CS_MODE_TAG };
+
+static inline const char *cs_mode_name(enum cs_mode m)
+{
+	static const char *const names[] = { "off", "anchor", "dual", "tag" };
+
+	return (unsigned int)m < 4 ? names[m] : "?";
+}
+
+/* "off" | "anchor" | "dual" | "tag" -> mode, or -1. */
+static inline int cs_mode_parse(const char *s)
+{
+	for (int m = CS_MODE_OFF; m <= CS_MODE_TAG; m++) {
+		const char *n = cs_mode_name((enum cs_mode)m);
+		int i = 0;
+
+		while (n[i] != '\0' && s[i] == n[i]) {
+			i++;
+		}
+		if (n[i] == '\0' && s[i] == '\0') {
+			return m;
+		}
+	}
+	return -1;
+}
+
+void cs_ranging_set_mode(enum cs_mode m);
+enum cs_mode cs_ranging_mode(void);
+
+/* Room-anchor calibration (CS mode "anchor"): for `seconds` the anchor
  * also takes initiate turns and tours the other anchors, reporting rounds as
  * !CSA. 0 ends it at once. A no-op on any other build.
  */

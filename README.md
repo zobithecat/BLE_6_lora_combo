@@ -98,7 +98,8 @@ CS 링크와 폰 링크는 identity와 역할로 구분한다 — initiator 쪽�
 | **`NODEID <id>`** | 라우팅 id 저장 (`[A-Z][0-9A-F]{2}`, 재부팅 후 BLE 이름·메시 주소 반영) |
 | **`RELAY 1` / `RELAY 0`** | **LoRa 릴레이 역할**(기본 꺼짐). 켜면 §4 문법을 통과한 새 프레임 중 ttl > 1인 것을 src·pktid 그대로 ttl − 1로 재전송 — 재전송마다 CAD(LBT, 비지속 백오프), 사전 대기 없음(§8), 내 `[SOF]`…`[EOF]` 중엔 대기(§5), 5 s 넘게 밀린 건 버림. settings(ZMS) 저장·즉시 적용. 응답 `t:"cfg"` `relay`, `hello.relay`, `st.relay`·`st.fwd`. 셸 `pager relay on\|off` |
 | **`TTL <1-3>`** | 이 노드가 **내보내는** 프레임의 ttl 상한(기본 3, 저장·즉시 적용). `min(요청, 상한)` — HB와 더 낮은 응답 ttl은 그대로, 재전송은 언제나 받은 ttl − 1. 3이 상한: 받는 쪽이 ttl > 3을 손상으로 버린다(§4). 응답 `t:"cfg"` `ttl`, `hello.ttl`·`st.ttl`. 셸 `pager ttl n` |
-| **`EVAC <id>` / `EVAC off`**, **`TAG on|off`** | 셸의 `pager evac` / `pager tag`와 같음 |
+| **`EVAC <id>` / `EVAC off`**, **`TAG on|off`** | 셸의 `pager evac` / `pager tag`와 같음 (`TAG on` = `CS tag`, `TAG off` = `CS dual`, 저장됨) |
+| **`CS off|anchor|dual|tag`** | **이 노드의 CS 역할.** settings에 저장돼 재부팅 후에도 유지. `off` = CS 안 함(광고·스캔 없음, 블루투스·메시·폰 대시보드는 그대로 — 엣지 라우터 P10용), `anchor` = 재기만 받음 + `SYS CALIB <s>` 동안 다른 앵커를 돌며 서로 잼, `dual` = 번갈아(기본), `tag` = 재기만 함, 방 앵커 순회. 응답 `{"t":"cfg","csmode":"…","applied":"now"}`, hello/`st`에 `csmode`. 셸 `pager csmode <모드>`. dual 빌드만 바뀌고, 고정 역할 빌드는 자기 역할만 보고 |
 
 `t:"cs"` 이벤트(방문 하나: `peer` `ifft` `ps` `rtt` **`raw`**)는 폰이 켜져 있는 동안 CS 보정 화면의
 재료가 된다. 보정값은 `pager cs`에도 `(raw … m, offset … cm)`로 찍힌다.

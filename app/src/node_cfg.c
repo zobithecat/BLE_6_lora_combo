@@ -1,6 +1,7 @@
 /* Persistent node identity — see node_cfg.h. */
 
 #include "node_cfg.h"
+#include "cs_ranging.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -28,6 +29,7 @@ static char pwr_str[4] = ""; /* "" = CONFIG_APP_LORA_TX_POWER */
 static char slot_str[2] = "-"; /* §6 grid: "-" = not a forwarder, else "0".."3" */
 static char fwd_n_str[2] = "0"; /* forwarders in the deployment, "0" = unset */
 static char mid_str[8] = "0"; /* last !MSG mid used, decimal */
+static char csmode_str[8] = ""; /* "off" | "anchor" | "dual" | "tag"; "" = build default */
 
 static int cfg_set(const char *name, size_t len, settings_read_cb read_cb, void *cb_arg)
 {
@@ -62,6 +64,9 @@ static int cfg_set(const char *name, size_t len, settings_read_cb read_cb, void 
 	} else if (settings_name_steq(name, "mid", &next) && next == NULL) {
 		dst = mid_str;
 		dst_sz = sizeof(mid_str);
+	} else if (settings_name_steq(name, "csmode", &next) && next == NULL) {
+		dst = csmode_str;
+		dst_sz = sizeof(csmode_str);
 	} else {
 		return -ENOENT;
 	}
@@ -243,4 +248,17 @@ int node_cfg_set_mesh_ttl(uint8_t ttl)
 		return -EINVAL;
 	}
 	return cfg_store("ttl", ttl_str, sizeof(ttl_str), v);
+}
+
+int node_cfg_cs_mode(void)
+{
+	return csmode_str[0] ? cs_mode_parse(csmode_str) : -1;
+}
+
+int node_cfg_set_cs_mode(int mode)
+{
+	if (mode < CS_MODE_OFF || mode > CS_MODE_TAG) {
+		return -EINVAL;
+	}
+	return cfg_store("csmode", csmode_str, sizeof(csmode_str), cs_mode_name(mode));
 }

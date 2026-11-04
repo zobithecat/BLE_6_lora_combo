@@ -331,6 +331,16 @@ static bool touring(void)
 }
 
 #if !defined(CONFIG_APP_CS_ROLE_DUAL)
+void cs_ranging_set_mode(enum cs_mode m)
+{
+	ARG_UNUSED(m); /* fixed-role build */
+}
+
+enum cs_mode cs_ranging_mode(void)
+{
+	return CS_MODE_DUAL;
+}
+
 void cs_ranging_anchor_calibrate(uint32_t seconds)
 {
 	ARG_UNUSED(seconds);
