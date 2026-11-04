@@ -300,6 +300,10 @@ struct tag_anchor {
 };
 
 static bool tag_mode = IS_ENABLED(CONFIG_APP_CS_TAG_MODE);
+/* A room anchor in its calibration window tours like a tag, but stays a
+ * dual node that also reflects (cs_dual.c decides the turns).
+ */
+static bool calib_tour;
 static struct tag_anchor tag_anchors[TAG_MAX_ANCHORS];
 static char tag_target[NODE_ID_MAX_BYTES + 1];
 
@@ -312,6 +316,65 @@ void cs_ranging_set_tag(bool on)
 bool cs_ranging_tag(void)
 {
 	return tag_mode;
+}
+
+void csi_set_tour(bool on)
+{
+	calib_tour = on;
+	LOG_INF("anchor tour %s", on ? "on" : "off");
+}
+
+/* Touring: short visits to the anchor set, one !CSA line per round. */
+static bool touring(void)
+{
+	return tag_mode || calib_tour;
+}
+
+#if !defined(CONFIG_APP_CS_ROLE_DUAL)
+void cs_ranging_set_mode(enum cs_mode m)
+{
+	ARG_UNUSED(m); /* fixed-role build */
+}
+
+enum cs_mode cs_ranging_mode(void)
+{
+	return CS_MODE_DUAL;
+}
+
+void cs_ranging_anchor_calibrate(uint32_t seconds)
+{
+	ARG_UNUSED(seconds);
+}
+
+uint32_t cs_ranging_anchor_calib_left_s(void)
+{
+	return 0;
+}
+#endif
+
+/* CONFIG_APP_CS_ANCHOR_SET: the room's anchors, "P14,P15,P16,P17". Touring
+ * visits only these. A dual node (the edge-router anchor, other masks) also
+ * advertises "CSR-<id>", and a tag that took it for an anchor spent a fifth
+ * of its time there (2026-11-04: P11 visited P10 every round). Empty: any.
+ */
+static bool in_anchor_set(const char *id)
+{
+	const char *set = CONFIG_APP_CS_ANCHOR_SET;
+	size_t n = strlen(id);
+
+	if (set[0] == '\0') {
+		return true;
+	}
+	for (const char *p = set; *p != '\0';) {
+		const char *end = strchr(p, ',');
+		size_t len = end ? (size_t)(end - p) : strlen(p);
+
+		if (len == n && strncmp(p, id, n) == 0) {
+			return true;
+		}
+		p = end ? end + 1 : p + len;
+	}
+	return false;
 }
 
 static struct tag_anchor *tag_slot(const char *id, bool create)
@@ -334,7 +397,8 @@ static struct tag_anchor *tag_slot(const char *id, bool create)
 
 static void tag_note_seen(const char *id)
 {
-	if (id[0] == '?' || id[0] == '\0' || strcmp(id, node_cfg_node_id()) == 0) {
+	if (id[0] == '?' || id[0] == '\0' || strcmp(id, node_cfg_node_id()) == 0 ||
+	    !in_anchor_set(id)) {
 		return;
 	}
 	struct tag_anchor *a = tag_slot(id, true);
@@ -360,6 +424,32 @@ static void tag_pick_target(void)
 			best = a;
 		}
 	}
+
+	/* Nobody heard yet: with a known set, go by the list - the name filter
+	 * then never lets a non-anchor in, and an anchor that is down only
+	 * costs its scan turn.
+	 */
+	if (best == NULL && CONFIG_APP_CS_ANCHOR_SET[0] != '\0') {
+		const char *set = CONFIG_APP_CS_ANCHOR_SET;
+
+		for (const char *p = set; *p != '\0';) {
+			const char *end = strchr(p, ',');
+			size_t len = end ? (size_t)(end - p) : strlen(p);
+			char id[NODE_ID_MAX_BYTES + 1];
+
+			if (len > 0 && len <= NODE_ID_MAX_BYTES) {
+				memcpy(id, p, len);
+				id[len] = '\0';
+				struct tag_anchor *a = strcmp(id, node_cfg_node_id()) ? tag_slot(id, true)
+										      : NULL;
+
+				if (a != NULL && (best == NULL || a->measured_ms < best->measured_ms)) {
+					best = a;
+				}
+			}
+			p = end ? end + 1 : p + len;
+		}
+	}
 	strcpy(tag_target, best ? best->id : "");
 }
 
@@ -369,6 +459,9 @@ static void tag_pick_target(void)
  */
 static void tag_note_result(const char *id, float ifft)
 {
+	if (!in_anchor_set(id)) {
+		return;
+	}
 	struct tag_anchor *a = tag_slot(id, true);
 	int64_t now = k_uptime_get();
 
@@ -1210,7 +1303,7 @@ static void scan_connecting_error(struct bt_scan_device_info *device_info)
 static void scan_filter_no_match(struct bt_scan_device_info *device_info, bool connectable)
 {
 	ARG_UNUSED(connectable);
-	if (!tag_mode || !cs_dual_my_turn(CS_DUAL_INITIATE)) {
+	if (!touring() || !cs_dual_my_turn(CS_DUAL_INITIATE)) {
 		return;
 	}
 	char id[NODE_ID_MAX_BYTES + 1] = "";
@@ -1238,7 +1331,7 @@ static int scan_filters_apply(void)
 	const char *want = evac_target;
 	int err;
 
-	if (want[0] == '\0' && tag_mode) {
+	if (want[0] == '\0' && touring()) {
 		tag_pick_target();
 		want = tag_target; /* "" until the first anchors are heard */
 	}
@@ -1567,7 +1660,7 @@ static int session_run(void)
 	 * transfers over GATT need extra headroom, hence the doubling.
 	 */
 	const uint16_t base_procedure_interval =
-		(evac_target[0] != '\0' || tag_mode) ? EVAC_PROCEDURE_INTERVAL
+		(evac_target[0] != '\0' || touring()) ? EVAC_PROCEDURE_INTERVAL
 					 : CONFIG_APP_CS_PROCEDURE_INTERVAL;
 	const uint16_t desired_procedure_interval =
 		realtime_rd ? base_procedure_interval : (2 * base_procedure_interval);
@@ -1626,7 +1719,7 @@ static int session_run(void)
 	 * one connection per node, round robin.
 	 */
 	int bt_mesh_scan_enable(void);
-	uint32_t connected_s = tag_mode ? TAG_VISIT_S : sweep_connected_s;
+	uint32_t connected_s = touring() ? TAG_VISIT_S : sweep_connected_s;
 	uint32_t gap_s = sweep_gap_s;
 
 	/* Evac mode: this is the target, so keep it. Hold the link until it
@@ -1664,7 +1757,7 @@ static int session_run(void)
 			atomic_set(&last_result_fresh, 1);
 			LOG_INF("sweep result: peer %s ifft %.2f m (raw %.2f)", last_result.peer,
 				(double)last_result.d.ifft, (double)last_result.raw.ifft);
-			if (tag_mode) {
+			if (touring()) {
 				tag_note_result(last_result.peer, last_result.d.ifft);
 			}
 		}

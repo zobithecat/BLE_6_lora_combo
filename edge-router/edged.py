@@ -205,6 +205,12 @@ class State:
         self.cs_matrix = {}
         self.space = json.loads(json.dumps(SPACE_DEFAULT))
         self.pos = {}                  # node -> {x, y, rms, n, ts, d:{anchor: m}}
+        # (node, anchor) -> deque of (ts, metres): the fix uses their median
+        self.range_hist = {}
+        # Calibration sessions (see calib_*): standing stations for one tag,
+        # and the anchors' own SYS CALIB window.
+        self.calib = {"tag": None, "stations": {}, "active": None, "result": None,
+                      "auto": {"until": 0, "pairs": [], "result": None}}
         self.trail = deque(maxlen=4000)   # (ts, node, x, y, rms, n)
         self.zone_in = {}              # node -> bool
         self.zone_events = deque(maxlen=60)
@@ -598,28 +604,47 @@ class State:
         m = self.cs_matrix.setdefault(a + "|" + b, {"a": a, "b": b, "n": 0})
         m.update(ifft=ifft, ps=ps, rtt=rtt, ts=now, by=by, n=m["n"] + 1)
         anchors = self.space["anchors"]
+        if ifft is None:
+            return
+        if (by in anchors) and (peer in anchors):
+            if now <= self.calib["auto"]["until"]:
+                self.calib["auto"]["pairs"].append((a, b, ifft, now))
+            return
         if (by in anchors) != (peer in anchors):
-            self.locate(peer if by in anchors else by, now)
+            node, aid = (peer, by) if by in anchors else (by, peer)
+            h = self.range_hist.setdefault((node, aid), deque(maxlen=RANGE_HIST_N))
+            # The mesh uplink repeats one visit's result every heartbeat:
+            # an identical value within a minute is that, not a new reading.
+            if not (h and h[-1][1] == ifft and now - h[-1][0] < 60):
+                h.append((now, ifft))
+                act = self.calib["active"]
+                if act and node == act["tag"] and now <= act["until"]:
+                    self.calib["stations"].setdefault(act["anchor"], []).append((aid, ifft))
+            self.locate(node, now)
 
     def locate(self, node, now):
         """Re-solve one node from its fresh ranges to the anchors."""
         sp = self.space
         ranges, used = [], {}
         for aid, (ax, ay) in sp["anchors"].items():
-            m = self.cs_matrix.get("|".join(sorted((aid, node))))
-            if m and m.get("ifft") is not None and now - m["ts"] <= sp["fresh_s"]:
-                ranges.append((ax, ay, m["ifft"]))
-                used[aid] = round(m["ifft"], 2)
+            h = self.range_hist.get((node, aid))
+            vals = [v for t, v in (h or ()) if now - t <= sp["fresh_s"]]
+            if not vals:
+                continue
+            d = _median(vals) - self.range_offset_m(node, aid)
+            ranges.append((aid, ax, ay, d))
+            used[aid] = round(d, 2)
         prev = self.pos.get(node)
-        fix = solve_xy(ranges, sp["w"], sp["h"], sp["anchor_z"] - sp["tag_z"],
-                       (prev["x"], prev["y"]) if prev else None)
+        fix = solve_xy_robust(ranges, sp["w"], sp["h"], sp["anchor_z"] - sp["tag_z"],
+                              (prev["x"], prev["y"]) if prev else None, max_slant(sp))
         if fix is None:
             if prev is not None:
                 prev["d"] = used
             return
-        x, y, rms = fix
+        x, y, rms, dropped = fix
         self.pos[node] = {"x": round(x, 2), "y": round(y, 2), "rms": round(rms, 2),
-                          "n": len(ranges), "ts": now, "d": used}
+                          "n": len(ranges) - len(dropped), "ts": now, "d": used,
+                          "dropped": dropped}
         self.trail.append((now, node, round(x, 2), round(y, 2), round(rms, 2), len(ranges)))
         # Danger zone with hysteresis: in when inside, out only when clearly
         # outside, so a fix jittering on the line does not flicker.
@@ -637,6 +662,79 @@ class State:
                  "x": round(x, 2), "y": round(y, 2), "n": self.zone_entries}
             self.zone_events.append(e)
             self.pending_events.append(dict(e, type="zone_" + e["event"]))
+
+    # ── Calibration (room positioning) ───────────────────────────────────
+    def range_offset_m(self, node, aid):
+        """What to subtract from `node`'s raw range to anchor `aid`: the
+        standing calibration for that tag if there is one, else the anchor's
+        own bias from SYS CALIB."""
+        sp = self.space
+        per_tag = sp.get("offset_cm", {}).get(node)
+        if per_tag and aid in per_tag:
+            return per_tag[aid] / 100.0
+        return sp.get("bias_cm", {}).get(aid, 0) / 100.0
+
+    def calib_mark(self, tag, anchor, dur_s, now):
+        if anchor not in self.space["anchors"]:
+            raise ValueError(f"anchor: one of {sorted(self.space['anchors'])}")
+        if self.calib["tag"] not in (None, tag):
+            self.calib["stations"] = {}      # a different tag starts over
+        self.calib["tag"] = tag
+        self.calib["stations"].pop(anchor, None)
+        self.calib["active"] = {"tag": tag, "anchor": anchor, "until": now + dur_s}
+        return self.calib["active"]["until"]
+
+    def calib_status(self, now):
+        act = self.calib["active"]
+        if act and now > act["until"]:
+            self.calib["active"] = act = None
+        st = {}
+        for aid in self.space["anchors"]:
+            smp = self.calib["stations"].get(aid, [])
+            st[aid] = {"n": len(smp), "anchors": len({a for a, _ in smp}),
+                       "done": len({a for a, _ in smp}) >= 3}
+        tag = self.calib["tag"]
+        au = self.calib["auto"]
+        return {"tag": tag,
+                "active": dict(act, left_s=int(act["until"] - now)) if act else None,
+                "stations": st,
+                "offset_cm": self.space.get("offset_cm", {}).get(tag, {}) if tag else {},
+                "bias_cm": self.space.get("bias_cm", {}),
+                "result": self.calib["result"],
+                "auto": {"left_s": max(0, int(au["until"] - now)),
+                         "pairs": len(au["pairs"]), "result": au["result"]}}
+
+    def calib_solve(self, now):
+        """Stations -> offsets for the tag; saved into space. Needs two
+        stations: one only pins its own corner."""
+        tag = self.calib["tag"]
+        done = {a: v for a, v in self.calib["stations"].items()
+                if len({x for x, _ in v}) >= 3}
+        if not tag or len(done) < 2:
+            raise ValueError(f"{len(done)} station(s) with 3+ anchors heard; need 2 or more")
+        r = calib_station_solve(self.space, done)
+        r["tag"] = tag
+        r["ts"] = now
+        self.space.setdefault("offset_cm", {})[tag] = r["offset_cm"]
+        self.calib["result"] = r
+        return r
+
+    def calib_clear(self, tag=None):
+        tag = tag or self.calib["tag"]
+        self.calib.update(stations={}, active=None, result=None)
+        if tag:
+            self.space.get("offset_cm", {}).pop(tag, None)
+
+    def calib_auto_start(self, dur_s, now):
+        self.calib["auto"] = {"until": now + dur_s, "pairs": [], "result": None}
+
+    def calib_auto_solve(self, now):
+        r = calib_anchor_solve(self.space, [(a, b, m) for a, b, m, _ in self.calib["auto"]["pairs"]])
+        r["ts"] = now
+        if r.get("bias_cm"):
+            self.space["bias_cm"] = r["bias_cm"]
+        self.calib["auto"]["result"] = r
+        return r
 
     def apply(self, ev):
         now = time.time()
@@ -788,6 +886,12 @@ class State:
                         if who not in m["acks"]:
                             m["acks"].append(who)
                         break
+            elif t == "cs_report":
+                # "CS ifft=.. ps=.. rtt=.. peer=Pxx" after every visit, from
+                # the measurer in the envelope ('from', 2026-10-19 boards).
+                if ev.get("src") and ev.get("peer"):
+                    self.note_pair(ev["src"], ev["peer"], ev.get("ifft"),
+                                   ev.get("phase_slope"), ev.get("rtt"), now)
             elif t == "mesh_csr":
                 # CS uplink over the mesh — the anchor's own report arrives as
                 # group loopback, remote measurers arrive over the air. Keep
@@ -831,6 +935,7 @@ class State:
                 "trail": list(self.trail)[-600:],
                 "zone_in": self.zone_in,
                 "zone_events": list(self.zone_events),
+                "calib": self.calib_status(time.time()),
                 "sim": {"on": self.sim_on, "truth": self.sim_truth, "node": SIM_NODE},
                 "gopher": self.gopher,
                 "books": self.books,
@@ -937,6 +1042,9 @@ SPACE_DEFAULT = {
                 "P16": [10.8, 6.58], "P17": [0.0, 6.58]},
     "zone": [4.4, 2.3, 6.4, 4.3],        # x1 y1 x2 y2, the "danger" area
     "fresh_s": 90,                        # ranges older than this are ignored
+    # Calibration, subtracted from raw ranges before solving (cm):
+    "offset_cm": {},   # {tag: {anchor: cm}} - standing under each anchor
+    "bias_cm": {},     # {anchor: cm} - anchors measuring each other (SYS CALIB)
 }
 ZONE_HYST_M = 0.3   # leave only when this far outside — CS jitters ±0.3 m
 
@@ -982,6 +1090,144 @@ def solve_xy(ranges, w, h, dz=0.0, guess=None):
     rms = (sum(((((x - ax) ** 2 + (y - ay) ** 2) ** 0.5) - dp) ** 2
                for ax, ay, dp in pts) / len(pts)) ** 0.5
     return x, y, rms
+
+
+# ── Robust fixes and calibration (2026-11-04, first real walk) ─────────────
+# Raw CS ranges in the office room were biased per anchor (P16 read 12-16 m
+# from places 6-9 m away, four rounds running) and sometimes plain
+# impossible (longer than the room's diagonal). Three defences, in order:
+# a per-(node, anchor) offset from calibration, the median of the last few
+# readings per anchor, and leave-one-out when four anchors disagree.
+RANGE_HIST_N = 5          # readings kept per (node, anchor) for the median
+RANGE_SLACK_M = 1.0       # longer than the room's longest slant + this = damage
+LOO_RMS_M = 0.6           # above this with >= 4 anchors, try dropping one
+LOO_GAIN = 0.5            # ...and take the subset if it at least halves the rms
+
+
+def max_slant(sp):
+    """Longest possible anchor-to-tag range in the room."""
+    dz = sp["anchor_z"] - sp["tag_z"]
+    return (sp["w"] ** 2 + sp["h"] ** 2 + dz ** 2) ** 0.5
+
+
+def solve_xy_robust(ranges, w, h, dz=0.0, guess=None, max_d=None):
+    """solve_xy over [(aid, ax, ay, d), ...] with the damage gate and
+    leave-one-out. Returns (x, y, rms, dropped_aids) or None."""
+    good = [r for r in ranges if r[3] is not None and r[3] == r[3]
+            and (max_d is None or r[3] <= max_d + RANGE_SLACK_M)]
+    dropped = [r[0] for r in ranges if r not in good]
+    fix = solve_xy([(ax, ay, d) for _, ax, ay, d in good], w, h, dz, guess)
+    if fix is None:
+        return None
+    x, y, rms = fix
+    if len(good) >= 4 and rms > LOO_RMS_M:
+        best = None
+        for skip in good:
+            sub = [(ax, ay, d) for a, ax, ay, d in good if a != skip[0]]
+            f = solve_xy(sub, w, h, dz, guess)
+            if f and (best is None or f[2] < best[0][2]):
+                best = (f, skip[0])
+        if best and best[0][2] <= rms * LOO_GAIN:
+            (x, y, rms), out = best
+            dropped.append(out)
+    return x, y, rms, dropped
+
+
+def anchor_true_range(sp, aid, x, y):
+    """Slant range from anchor `aid` to a tag held at (x, y)."""
+    ax, ay = sp["anchors"][aid]
+    dz = sp["anchor_z"] - sp["tag_z"]
+    return ((x - ax) ** 2 + (y - ay) ** 2 + dz ** 2) ** 0.5
+
+
+def _median(v):
+    v = sorted(v)
+    n = len(v)
+    return None if n == 0 else (v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2)
+
+
+def calib_station_solve(sp, stations):
+    """Standing-under-the-anchors calibration for one tag.
+
+    `stations`: {anchor_stood_under: [(anchor_measured, metres), ...]}. The
+    tag's true position at each station is the anchor's own (x, y), so every
+    sample has a known true range. Per measured anchor the offset is the
+    median of (measured - true) over all stations - the tag+anchor bias
+    together, which is what the fix needs. Also the position error at each
+    station before and after, the number that says whether it helped."""
+    resid = {}
+    for under, samples in stations.items():
+        if under not in sp["anchors"]:
+            continue
+        ux, uy = sp["anchors"][under]
+        for aid, m in samples:
+            if aid in sp["anchors"] and m is not None:
+                resid.setdefault(aid, []).append(m - anchor_true_range(sp, aid, ux, uy))
+    offset_cm = {aid: int(round(_median(v) * 100)) for aid, v in resid.items() if v}
+    dz = sp["anchor_z"] - sp["tag_z"]
+
+    def station_err(apply):
+        errs = []
+        for under, samples in stations.items():
+            if under not in sp["anchors"]:
+                continue
+            per = {}
+            for aid, m in samples:
+                if aid in sp["anchors"] and m is not None:
+                    per.setdefault(aid, []).append(m - (offset_cm.get(aid, 0) / 100.0 if apply else 0))
+            rng = [(aid, *sp["anchors"][aid], _median(v)) for aid, v in per.items()]
+            fix = solve_xy_robust(rng, sp["w"], sp["h"], dz, max_d=max_slant(sp))
+            if fix:
+                ux, uy = sp["anchors"][under]
+                errs.append(((fix[0] - ux) ** 2 + (fix[1] - uy) ** 2) ** 0.5)
+        return round(sum(errs) / len(errs), 2) if errs else None
+
+    return {"offset_cm": offset_cm,
+            "samples": {a: len(v) for a, v in resid.items()},
+            "stations_used": sorted(a for a in stations if a in sp["anchors"]),
+            "err_before_m": station_err(False), "err_after_m": station_err(True)}
+
+
+def calib_anchor_solve(sp, pairs):
+    """Anchors measuring each other (SYS CALIB): measured(a, b) = true(a, b)
+    + bias_a + bias_b, least squares over the pair medians. The anchors are
+    all at anchor_z, so true is the plan distance. Needs 4 anchors and >= 4
+    measured pairs to say anything per anchor."""
+    ids = sorted(sp["anchors"])
+    med = {}
+    for a, b, m in pairs:
+        if a in sp["anchors"] and b in sp["anchors"] and a != b and m is not None:
+            med.setdefault(tuple(sorted((a, b))), []).append(m)
+    rows = []
+    for (a, b), v in med.items():
+        (ax, ay), (bx, by) = sp["anchors"][a], sp["anchors"][b]
+        rows.append((a, b, _median(v) - ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5))
+    if len(rows) < len(ids):
+        return {"bias_cm": {}, "pairs": {f"{a}|{b}": len(v) for (a, b), v in med.items()},
+                "error": f"{len(rows)} of {len(ids) * (len(ids) - 1) // 2} pairs measured"}
+    n = len(ids)
+    idx = {a: i for i, a in enumerate(ids)}
+    ata = [[0.0] * n for _ in range(n)]
+    atb = [0.0] * n
+    for a, b, r in rows:
+        for i in (idx[a], idx[b]):
+            atb[i] += r
+            for j in (idx[a], idx[b]):
+                ata[i][j] += 1.0
+    for i in range(n):          # Gauss-Jordan, tiny and well-posed for n=4
+        p = max(range(i, n), key=lambda k: abs(ata[k][i]))
+        if abs(ata[p][i]) < 1e-9:
+            return {"bias_cm": {}, "error": "anchor pairs do not pin every anchor"}
+        ata[i], ata[p] = ata[p], ata[i]
+        atb[i], atb[p] = atb[p], atb[i]
+        for k in range(n):
+            if k != i:
+                f = ata[k][i] / ata[i][i]
+                ata[k] = [x - f * y for x, y in zip(ata[k], ata[i])]
+                atb[k] -= f * atb[i]
+    bias = {a: int(round(atb[idx[a]] / ata[idx[a]][idx[a]] * 100)) for a in ids}
+    return {"bias_cm": bias, "pairs": {f"{a}|{b}": len(v) for (a, b), v in med.items()},
+            "resid_m": {f"{a}|{b}": round(r, 2) for a, b, r in rows}}
 
 
 SIM_NODE = "SIM"
@@ -1978,6 +2224,11 @@ footer{margin-top:14px;color:var(--dim);font-size:11px}
    <div style="flex:1 1 260px;min-width:240px">
     <div id=spstate style="font-weight:600;margin-bottom:6px"></div>
     <table id=sppos></table>
+    <div class=sub style="margin:10px 0 4px">보정 <span style="color:var(--dim)">(태그 보정은 v-mesh 앱에서 앵커 아래 서서)</span></div>
+    <div id=spcal style="font-size:12px"></div>
+    <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">
+     <button type=button id=sp_auto>앵커 자동 보정 시작 (5분)</button>
+     <button type=button id=sp_autosolve>자동 보정 계산</button></div>
     <div class=sub style="margin:10px 0 4px">위험구역 이벤트 <span id=spcount></span></div>
     <pre id=spev style="max-height:260px;overflow:auto;font-size:11px;margin:0"></pre>
    </div></div></div>
@@ -2145,6 +2396,16 @@ g.fillStyle='#8b949e';g.font='10px sans-serif';g.fillText('실제 위치',X(tr.x
 const st=document.getElementById('spstate');
 st.textContent=anyIn?'위험 · 위험구역 진입':(nodes.length?'정상':'측위 대기 — 이동 노드가 앵커 3개 이상을 재야 위치가 나옵니다');
 st.style.color=anyIn?'#ff7b72':'var(--fg)';
+{const c=d.calib||{};const cal=document.getElementById('spcal');
+const fmt=o=>Object.entries(o||{}).map(([k,v])=>`${esc(k)} ${v>0?'+':''}${v} cm`).join(' · ')||'없음';
+let h=`앵커 바이어스: ${fmt(c.bias_cm)}`;
+if(c.tag)h+=`<br>태그 ${esc(c.tag)} 오프셋: ${fmt(c.offset_cm)}`;
+if(c.active)h+=`<br><b>수집 중</b>: ${esc(c.tag)} @ ${esc(c.active.anchor)} 아래, ${c.active.left_s}초 남음`;
+const stn=Object.entries(c.stations||{}).filter(([k,v])=>v.n);if(stn.length)h+='<br>지점: '+stn.map(([k,v])=>`${esc(k)} ${v.n}개${v.done?' ✓':''}`).join(' · ');
+if(c.result)h+=`<br>위치 오차 ${c.result.err_before_m??'?'} m → ${c.result.err_after_m??'?'} m`;
+const au=c.auto||{};if(au.left_s)h+=`<br><b>앵커 자동 보정 중</b>: ${au.left_s}초 남음, 앵커끼리 ${au.pairs}건`;
+else if(au.result)h+=`<br>자동 보정: ${au.result.error?esc(au.result.error):'앵커쌍 '+Object.keys(au.result.pairs||{}).length+'개'}`;
+cal.innerHTML=h;}
 const pt=document.getElementById('sppos');
 pt.innerHTML=nodes.length?'<tr><th>노드</th><th>X</th><th>Y</th><th>잔차</th><th>앵커</th><th>갱신</th></tr>':'';
 for(const n of nodes){const p=d.pos[n];pt.innerHTML+=`<tr><td style="color:${col[n]}">${esc(n)}${d.zone_in&&d.zone_in[n]?' <b style="color:#ff7b72">위험</b>':''}</td><td>${p.x.toFixed(2)}</td><td>${p.y.toFixed(2)}</td><td>${(p.rms*100).toFixed(0)} cm</td><td>${p.n}/4</td><td>${age(p.ts)}</td></tr>`}
@@ -2157,6 +2418,8 @@ document.getElementById('sp_apply').onclick=()=>{const v=k=>parseFloat(document.
 const w=v('w'),h=v('h');spPost('/space',{w,h,anchor_z:v('az'),tag_z:v('tz'),zone:[v('x1'),v('y1'),v('x2'),v('y2')],
 anchors:Object.fromEntries(Object.keys(lastSpace.anchors).map((a,i)=>[a,[[0,w,w,0][i%4],[0,0,h,h][i%4]]]))})};
 document.getElementById('sp_clear').onclick=()=>spPost('/track_clear');
+document.getElementById('sp_auto').onclick=()=>{if(confirm('앵커 P14~P17이 5분 동안 서로를 잽니다. 그동안 태그 측위가 조금 느려집니다. 시작할까요?'))spPost('/calib/auto',{dur_s:300})};
+document.getElementById('sp_autosolve').onclick=async()=>{try{const r=await (await fetch('/calib/solve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:'auto'})})).json();alert(r.error?('실패: '+r.error):('앵커 바이어스(cm): '+JSON.stringify(r.bias_cm)))}catch(e){alert('실패: '+e)}};
 document.getElementById('sp_sim').onchange=e=>spPost('/sim',{on:e.target.checked});
 function age(t){const s=Date.now()/1e3-t;return s<60?`${s|0}초 전`:s<3600?`${s/60|0}분 전`:`${s/3600|0}시간 전`}
 function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
@@ -3386,6 +3649,13 @@ def make_handler(state, link, cfg):
                 return
             # !TX field probes heard here (v1.26): one row each, to merge with
             # the phones' CSVs on (run, seq).
+            # Room positioning, for the phone app's calibration screen.
+            if self.path == "/space":
+                with state._lock:
+                    return self._json(200, dict(state.space))
+            if self.path == "/calib":
+                with state._lock:
+                    return self._json(200, state.calib_status(time.time()))
             if self.path == "/probes.csv":
                 with state._lock:
                     rows = list(state.probes)
@@ -3546,6 +3816,47 @@ def make_handler(state, link, cfg):
                         state.zone_in.pop(SIM_NODE, None)
                         state.sim_truth = None
                 return self._json(200, {"ok": True, "on": state.sim_on})
+            # Calibration (room positioning). Standing: mark the anchor the
+            # tag is held under for dur_s, repeat per corner, then solve.
+            # Auto: the anchors measure each other for dur_s (SYS CALIB),
+            # then solve. Results go into space.json.
+            if self.path.startswith("/calib/"):
+                try:
+                    n = int(self.headers.get("Content-Length", 0))
+                    req = json.loads(self.rfile.read(n)) if n else {}
+                    now = time.time()
+                    with state._lock:
+                        if self.path == "/calib/mark":
+                            tag = str(req.get("tag", "")).strip().upper()
+                            anchor = str(req.get("anchor", "")).strip().upper()
+                            dur = max(10, min(300, int(req.get("dur_s", 60))))
+                            if not re.fullmatch(r"[A-Z][0-9A-F]{2}", tag):
+                                return self._json(400, {"error": "tag: a node id like P11"})
+                            until = state.calib_mark(tag, anchor, dur, now)
+                            return self._json(200, {"ok": True, "until": until})
+                        if self.path == "/calib/solve":
+                            mode = str(req.get("mode", "stations"))
+                            r = (state.calib_auto_solve(now) if mode == "auto"
+                                 else state.calib_solve(now))
+                            snap = dict(state.space)
+                        elif self.path == "/calib/clear":
+                            state.calib_clear(str(req.get("tag", "")).strip().upper() or None)
+                            snap, r = dict(state.space), {"ok": True}
+                        elif self.path == "/calib/auto":
+                            dur = max(60, min(1800, int(req.get("dur_s", 300))))
+                            state.calib_auto_start(dur, now)
+                            snap, r = None, {"ok": True, "until": now + dur}
+                        else:
+                            return self._json(404, {"error": "not found"})
+                    if self.path == "/calib/auto":
+                        send_l1_line(link, f"SYS CALIB {dur}", 3)
+                    if snap is not None:
+                        cache_save(state, "space", snap)
+                    return self._json(200, dict(r, ok=True))
+                except ValueError as e:
+                    return self._json(400, {"error": str(e)})
+                except Exception as e:
+                    return self._json(500, {"error": str(e)})
             if self.path in ("/space", "/track_clear"):
                 try:
                     n = int(self.headers.get("Content-Length", 0))

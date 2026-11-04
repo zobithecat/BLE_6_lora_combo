@@ -738,9 +738,31 @@ static int cmd_evac(const struct shell *sh, size_t argc, char **argv)
 static int cmd_tag(const struct shell *sh, size_t argc, char **argv)
 {
 	if (argc >= 2) {
-		cs_ranging_set_tag(strcmp(argv[1], "on") == 0 || strcmp(argv[1], "1") == 0);
+		enum cs_mode m = (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "1") == 0)
+					 ? CS_MODE_TAG
+					 : CS_MODE_DUAL;
+
+		(void)node_cfg_set_cs_mode(m);
+		cs_ranging_set_mode(m);
 	}
 	shell_print(sh, "tag mode %s", cs_ranging_tag() ? "on" : "off");
+	return 0;
+}
+
+static int cmd_csmode(const struct shell *sh, size_t argc, char **argv)
+{
+	if (argc >= 2) {
+		int m = cs_mode_parse(argv[1]);
+		int err = m < 0 ? -EINVAL : node_cfg_set_cs_mode(m);
+
+		if (err) {
+			shell_error(sh, "csmode off | anchor | dual | tag (err %d)", err);
+			return err;
+		}
+		cs_ranging_set_mode((enum cs_mode)m);
+	}
+	shell_print(sh, "CS mode %s (persisted)%s", cs_mode_name(cs_ranging_mode()),
+		    cs_ranging_anchor_calib_left_s() ? " - calibrating" : "");
 	return 0;
 }
 
@@ -784,6 +806,8 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_pager,
 	SHELL_CMD_ARG(tx, NULL, "Field probe: tx <run> <seq> (!TX, one frame, ttl 3)", cmd_tx, 3, 0),
 	SHELL_CMD_ARG(evac, NULL, "Guide to one node: evac <id> | evac off", cmd_evac, 1, 1),
 	SHELL_CMD_ARG(tag, NULL, "Room positioning tag: tag on | tag off", cmd_tag, 1, 1),
+	SHELL_CMD_ARG(csmode, NULL, "CS mode: csmode off | anchor | dual | tag (persisted)",
+		      cmd_csmode, 1, 1),
 	SHELL_CMD(channel, NULL, "(Explains why there is no channel setting)", cmd_channel),
 	SHELL_CMD_ARG(radioreg, NULL, "Read a raw SX126x register (bring-up diag)", cmd_radioreg,
 		      1, 1),

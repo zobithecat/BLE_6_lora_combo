@@ -71,3 +71,9 @@ int node_cfg_set_grid(int slot, uint8_t fwd_n);
  */
 #define NODE_CFG_MID_MAX 1679615u
 uint32_t node_cfg_next_mid(void);
+
+/* Channel Sounding mode (cs_ranging.h enum cs_mode), persisted as its name.
+ * -1 = never set: the build's default applies.
+ */
+int node_cfg_cs_mode(void);
+int node_cfg_set_cs_mode(int mode);

@@ -42,6 +42,15 @@ static K_SEM_DEFINE(turn_done_sem, 0, 1);
 
 static atomic_t turn_now = ATOMIC_INIT(-1);
 
+/* CONFIG_APP_CS_ANCHOR: until this uptime the anchor also initiates (tours
+ * the other anchors); after it, reflect only. 0 = not calibrating.
+ */
+static atomic_t calib_until_s;
+
+static atomic_t cs_mode = ATOMIC_INIT(IS_ENABLED(CONFIG_APP_CS_TAG_MODE) ? CS_MODE_TAG
+				      : IS_ENABLED(CONFIG_APP_CS_ANCHOR) ? CS_MODE_ANCHOR
+									 : CS_MODE_DUAL);
+
 bool cs_dual_my_turn(enum cs_dual_role role)
 {
 	return atomic_get(&turn_now) == (atomic_val_t)role;
@@ -78,6 +87,15 @@ static void scheduler_thread(void *p1, void *p2, void *p3)
 	enum cs_dual_role role = CS_DUAL_REFLECT;
 
 	while (true) {
+		/* CS mode "off": hand out no turns - nothing advertises, nothing
+		 * scans for reflectors. The mesh and the phone keep the radio.
+		 */
+		if (atomic_get(&cs_mode) == CS_MODE_OFF) {
+			atomic_set(&turn_now, -1);
+			k_sleep(K_SECONDS(1));
+			continue;
+		}
+
 		atomic_set(&turn_now, role);
 		LOG_INF("turn: %s", role == CS_DUAL_INITIATE ? "initiate" : "reflect");
 		k_sem_give(role == CS_DUAL_INITIATE ? &turn_sem_initiate : &turn_sem_reflect);
@@ -112,6 +130,19 @@ static void scheduler_thread(void *p1, void *p2, void *p3)
 										 : CS_DUAL_REFLECT;
 		} else if (csi_tag()) {
 			role = CS_DUAL_INITIATE; /* a tag only measures */
+		} else if (atomic_get(&cs_mode) == CS_MODE_ANCHOR) {
+			/* A room anchor serves the tag: reflect only - unless a
+			 * calibration window is open, then take turns like any
+			 * dual node so the anchors measure each other.
+			 */
+			bool calib = cs_ranging_anchor_calib_left_s() > 0;
+
+			if (!calib && atomic_get(&calib_until_s) != 0) {
+				atomic_set(&calib_until_s, 0);
+				csi_set_tour(false);
+				LOG_INF("anchor calibration window closed");
+			}
+			role = (calib && role == CS_DUAL_REFLECT) ? CS_DUAL_INITIATE : CS_DUAL_REFLECT;
 		} else {
 			role = (role == CS_DUAL_INITIATE) ? CS_DUAL_REFLECT : CS_DUAL_INITIATE;
 		}
@@ -203,9 +234,51 @@ bool cs_ranging_on_target(void)
 	return csi_on_target();
 }
 
+void cs_ranging_set_mode(enum cs_mode m)
+{
+	if ((unsigned int)m > CS_MODE_TAG) {
+		return;
+	}
+	atomic_set(&cs_mode, m);
+	csi_set_tag(m == CS_MODE_TAG);
+	if (m != CS_MODE_ANCHOR && atomic_get(&calib_until_s) != 0) {
+		atomic_set(&calib_until_s, 0);
+		csi_set_tour(false);
+	}
+	LOG_INF("CS mode %s", cs_mode_name(m));
+}
+
+enum cs_mode cs_ranging_mode(void)
+{
+	return (enum cs_mode)atomic_get(&cs_mode);
+}
+
 void cs_ranging_set_tag(bool on)
 {
-	csi_set_tag(on);
+	cs_ranging_set_mode(on ? CS_MODE_TAG : CS_MODE_DUAL);
+}
+
+void cs_ranging_anchor_calibrate(uint32_t seconds)
+{
+	if (atomic_get(&cs_mode) != CS_MODE_ANCHOR) {
+		return;
+	}
+	seconds = MIN(seconds, 1800u);
+	atomic_set(&calib_until_s, seconds ? (atomic_val_t)(k_uptime_get() / 1000 + seconds) : 0);
+	csi_set_tour(seconds > 0);
+	if (seconds) {
+		LOG_INF("anchor calibration: touring the other anchors for %u s", seconds);
+	} else {
+		LOG_INF("anchor calibration off");
+	}
+}
+
+uint32_t cs_ranging_anchor_calib_left_s(void)
+{
+	int64_t until = atomic_get(&calib_until_s);
+	int64_t now = k_uptime_get() / 1000;
+
+	return until > now ? (uint32_t)(until - now) : 0;
 }
 
 bool cs_ranging_tag(void)
