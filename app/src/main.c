@@ -156,6 +156,16 @@ static void on_lora_message(const char *text)
 	if (sscanf(text, "SYS EVAC %7s", evac_id) == 1) {
 		cs_ranging_set_target(evac_id);
 	}
+
+	/*   "SYS CALIB <s>"  — room anchors (CONFIG_APP_CS_ANCHOR) measure each
+	 *   other for <s> seconds (0 = stop); the edge router turns the rounds
+	 *   into per-anchor offsets. Ignored by every other build.
+	 */
+	unsigned int calib_s;
+
+	if (sscanf(text, "SYS CALIB %u", &calib_s) == 1) {
+		cs_ranging_anchor_calibrate(calib_s);
+	}
 }
 
 static void on_lora_connection(bool connected)

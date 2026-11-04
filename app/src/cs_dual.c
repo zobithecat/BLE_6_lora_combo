@@ -42,6 +42,11 @@ static K_SEM_DEFINE(turn_done_sem, 0, 1);
 
 static atomic_t turn_now = ATOMIC_INIT(-1);
 
+/* CONFIG_APP_CS_ANCHOR: until this uptime the anchor also initiates (tours
+ * the other anchors); after it, reflect only. 0 = not calibrating.
+ */
+static atomic_t calib_until_s;
+
 bool cs_dual_my_turn(enum cs_dual_role role)
 {
 	return atomic_get(&turn_now) == (atomic_val_t)role;
@@ -112,6 +117,19 @@ static void scheduler_thread(void *p1, void *p2, void *p3)
 										 : CS_DUAL_REFLECT;
 		} else if (csi_tag()) {
 			role = CS_DUAL_INITIATE; /* a tag only measures */
+		} else if (IS_ENABLED(CONFIG_APP_CS_ANCHOR)) {
+			/* A room anchor serves the tag: reflect only - unless a
+			 * calibration window is open, then take turns like any
+			 * dual node so the anchors measure each other.
+			 */
+			bool calib = cs_ranging_anchor_calib_left_s() > 0;
+
+			if (!calib && atomic_get(&calib_until_s) != 0) {
+				atomic_set(&calib_until_s, 0);
+				csi_set_tour(false);
+				LOG_INF("anchor calibration window closed");
+			}
+			role = (calib && role == CS_DUAL_REFLECT) ? CS_DUAL_INITIATE : CS_DUAL_REFLECT;
 		} else {
 			role = (role == CS_DUAL_INITIATE) ? CS_DUAL_REFLECT : CS_DUAL_INITIATE;
 		}
@@ -206,6 +224,29 @@ bool cs_ranging_on_target(void)
 void cs_ranging_set_tag(bool on)
 {
 	csi_set_tag(on);
+}
+
+void cs_ranging_anchor_calibrate(uint32_t seconds)
+{
+	if (!IS_ENABLED(CONFIG_APP_CS_ANCHOR)) {
+		return;
+	}
+	seconds = MIN(seconds, 1800u);
+	atomic_set(&calib_until_s, seconds ? (atomic_val_t)(k_uptime_get() / 1000 + seconds) : 0);
+	csi_set_tour(seconds > 0);
+	if (seconds) {
+		LOG_INF("anchor calibration: touring the other anchors for %u s", seconds);
+	} else {
+		LOG_INF("anchor calibration off");
+	}
+}
+
+uint32_t cs_ranging_anchor_calib_left_s(void)
+{
+	int64_t until = atomic_get(&calib_until_s);
+	int64_t now = k_uptime_get() / 1000;
+
+	return until > now ? (uint32_t)(until - now) : 0;
 }
 
 bool cs_ranging_tag(void)

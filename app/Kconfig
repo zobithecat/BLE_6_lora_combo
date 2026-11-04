@@ -182,6 +182,26 @@ config APP_CS_TAG_MODE
 	  Tour the fixed anchors in short visits and report each round as a
 	  !CSA line over LoRa. Also switchable at runtime: pager tag on|off.
 
+config APP_CS_ANCHOR_SET
+	string "Room anchors a tag (or a calibrating anchor) visits"
+	default ""
+	help
+	  Comma-separated node ids, e.g. "P14,P15,P16,P17". When set, touring
+	  (tag mode, anchor calibration) visits only these - not every
+	  dual node that happens to advertise "CSR-<id>" - and starts from the
+	  list instead of discovering anchors first. Empty: any reflector.
+
+config APP_CS_ANCHOR
+	bool "Room anchor: reflect only, except during a calibration window"
+	default n
+	depends on APP_CS_ROLE_DUAL
+	help
+	  A dual build that serves visits only, so a tag always finds it. On
+	  "SYS CALIB <s>" over LoRa it tours the other anchors in
+	  APP_CS_ANCHOR_SET for <s> seconds and reports each round as !CSA;
+	  the edge router compares those with the surveyed anchor-to-anchor
+	  distances and derives a per-anchor range offset.
+
 config APP_MASK_UI
 	bool "Mask guidance UI (buzzer + hot/cold LEDs)"
 	default n

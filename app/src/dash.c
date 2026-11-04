@@ -337,7 +337,7 @@ static void send_status(void)
 		 ",\"evac\":%s%s%s,\"tag\":%s,\"mesh\":%s,\"phone_mtu\":%u,\"pos\":null,\"time\":%s"
 		 ",\"relay\":%s,\"fwd\":%u,\"ttl\":%u,\"pwr\":%d,\"slot\":%s,\"fwd_n\":%u,\"supp\":%u"
 		 ",\"profile\":\"normal\",\"profile_left_s\":null,\"sos\":null,\"pend\":%d"
-		 ",\"ping\":%s}",
+		 ",\"ping\":%s,\"calib_s\":%u}",
 		 (unsigned int)(k_uptime_get() / 1000), neighbour_count(),
 		 lora_link_connected() ? "true" : "false",
 		 have_rssi ? (snprintf(b1, sizeof(b1), "%d", rssi), b1) : "null", desc,
@@ -349,7 +349,8 @@ static void send_status(void)
 		 IS_ENABLED(CONFIG_APP_MESH_STUB) ? "true" : "false", ble_dash_mtu(), time_json,
 		 lora_link_relay() ? "true" : "false", fwd, (unsigned int)lora_link_mesh_ttl(),
 		 lora_link_tx_power(), slot_json(sbuf, sizeof(sbuf)), lora_link_grid_fwd_n(), supp,
-		 amsg_pending(), lora_link_ping_running() ? "true" : "false");
+		 amsg_pending(), lora_link_ping_running() ? "true" : "false",
+		 cs_ranging_anchor_calib_left_s());
 	emit(dline);
 }
 

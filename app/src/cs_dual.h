@@ -51,6 +51,8 @@ bool csi_target(char *out, size_t out_sz);
 bool csi_on_target(void);
 void csi_set_tag(bool on);
 bool csi_tag(void);
+/* Tour the anchor set in initiate turns without being a tag (calibration). */
+void csi_set_tour(bool on);
 int csi_calibrate(float true_m, char *peer_out, size_t peer_sz, int *samples_out,
 		  int *offset_cm_out);
 int csi_cal_cm(void);
