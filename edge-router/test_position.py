@@ -56,8 +56,12 @@ class SolverTests(unittest.TestCase):
 
 class ZoneTests(unittest.TestCase):
     def walk(self, s, x, y, t):
-        for aid, (ax, ay) in s.space["anchors"].items():
-            s.note_pair("P12", aid, slant(ax, ay, x, y), None, None, t)
+        # The fix is the median of each anchor's recent readings, so a spot
+        # takes a few readings to win - dwell there (tiny jitter: identical
+        # repeats within a minute are the mesh uplink echoing, not readings).
+        for k in range(edged.RANGE_HIST_N):
+            for aid, (ax, ay) in s.space["anchors"].items():
+                s.note_pair("P12", aid, slant(ax, ay, x, y) + 0.001 * k, None, None, t + 0.01 * k)
 
     def test_enter_exit_with_hysteresis(self):
         s = edged.State("P10")
