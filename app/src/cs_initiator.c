@@ -493,9 +493,10 @@ static void tag_note_result(const char *id, float ifft)
 		if (!t->in_round) {
 			continue;
 		}
-		int cm = (int)(t->ifft * 100.0f + 0.5f);
-		int w = snprintf(line + n, sizeof(line) - n, "\t%s:%d.%02d", t->id,
-				 cm / 100, cm % 100);
+		int cm = (int)(t->ifft * 100.0f + (t->ifft < 0 ? -0.5f : 0.5f));
+		unsigned int a = cm < 0 ? (unsigned int)-cm : (unsigned int)cm;
+		int w = snprintf(line + n, sizeof(line) - n, "\t%s:%s%u.%02u", t->id,
+				 cm < 0 ? "-" : "", a / 100, a % 100);
 
 		if (w <= 0 || w >= (int)sizeof(line) - n) {
 			break; /* out of room: the rest goes in the next round */

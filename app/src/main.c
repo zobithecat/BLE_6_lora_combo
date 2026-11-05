@@ -186,9 +186,11 @@ static void fmt_metres(char *out, size_t out_sz, float m)
 		return;
 	}
 
-	int cm = (int)(m * 100.0f + 0.5f);
+	/* Sign apart: -0.73 m used to print "0.-73m" (P11, 2026-11-05). */
+	int cm = (int)(m * 100.0f + (m < 0 ? -0.5f : 0.5f));
+	unsigned int a = cm < 0 ? (unsigned int)-cm : (unsigned int)cm;
 
-	(void)snprintf(out, out_sz, "%d.%02dm", cm / 100, cm % 100);
+	(void)snprintf(out, out_sz, "%s%u.%02um", cm < 0 ? "-" : "", a / 100, a % 100);
 }
 
 static void cs_bridge_thread(void *p1, void *p2, void *p3)

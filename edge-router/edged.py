@@ -138,7 +138,7 @@ PATTERNS = [
 
 # Text payloads of lora_message that are themselves structured.
 CS_REPORT_RE = re.compile(
-    r"CS ifft=([\d.]+|-)m? ps=([\d.]+|-)m? rtt=([\d.]+|-)m?(?: peer=(\S+))?")
+    r"CS ifft=(-?[\d.]+|-)m? ps=(-?[\d.]+|-)m? rtt=(-?[\d.]+|-)m?(?: peer=(\S+))?")
 
 
 def _num(s):
@@ -604,7 +604,9 @@ class State:
         m = self.cs_matrix.setdefault(a + "|" + b, {"a": a, "b": b, "n": 0})
         m.update(ifft=ifft, ps=ps, rtt=rtt, ts=now, by=by, n=m["n"] + 1)
         anchors = self.space["anchors"]
-        if ifft is None:
+        # A negative range is the estimator failing, not a place: kept in the
+        # matrix above for the record, never used for a fix or calibration.
+        if ifft is None or ifft <= 0:
             return
         if (by in anchors) and (peer in anchors):
             if now <= self.calib["auto"]["until"]:
