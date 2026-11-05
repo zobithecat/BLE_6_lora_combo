@@ -56,12 +56,13 @@ class SolverTests(unittest.TestCase):
 
 class ZoneTests(unittest.TestCase):
     def walk(self, s, x, y, t):
-        # The fix is the median of each anchor's recent readings, so a spot
-        # takes a few readings to win - dwell there (tiny jitter: identical
-        # repeats within a minute are the mesh uplink echoing, not readings).
-        for k in range(edged.RANGE_HIST_N):
+        # Dwell at a spot: a reading per anchor per second for 30 s, as the
+        # fast mode reports (tiny jitter: identical repeats within a minute
+        # are the mesh uplink echoing, not readings). The filter carries a
+        # tag at walking pace, so the spots below are seconds apart.
+        for k in range(30):
             for aid, (ax, ay) in s.space["anchors"].items():
-                s.note_pair("P12", aid, slant(ax, ay, x, y) + 0.001 * k, None, None, t + 0.01 * k)
+                s.note_pair("P12", aid, slant(ax, ay, x, y) + 0.001 * k, None, None, t + 1.0 * k)
 
     def test_enter_exit_with_hysteresis(self):
         s = edged.State("P10")
@@ -69,11 +70,11 @@ class ZoneTests(unittest.TestCase):
         t = 1000.0
         self.walk(s, 1.0, 1.0, t)
         self.assertFalse(s.zone_in.get("P12", False))
-        self.walk(s, (x1 + x2) / 2, (y1 + y2) / 2, t + 1)
+        self.walk(s, (x1 + x2) / 2, (y1 + y2) / 2, t + 35)
         self.assertTrue(s.zone_in["P12"])
-        self.walk(s, x2 + 0.15, (y1 + y2) / 2, t + 2)   # inside the margin
+        self.walk(s, x2 + 0.15, (y1 + y2) / 2, t + 70)   # inside the margin
         self.assertTrue(s.zone_in["P12"])
-        self.walk(s, x2 + 0.6, (y1 + y2) / 2, t + 3)    # clearly out
+        self.walk(s, x2 + 0.6, (y1 + y2) / 2, t + 105)    # clearly out
         self.assertFalse(s.zone_in["P12"])
         kinds = [e["event"] for e in s.zone_events]
         self.assertEqual(kinds, ["enter", "exit"])
@@ -106,8 +107,13 @@ class CsaTests(unittest.TestCase):
         ev = edged.parse_line(f"I: message [-40 dBm / 10 dB / ttl 3]: {line}")
         s.apply(ev)
         p = s.pos["P12"]
-        self.assertAlmostEqual(p["x"], x, delta=0.05)
-        self.assertAlmostEqual(p["y"], y, delta=0.05)
+        # The filter expects ranges to read long (pf.range_lik), so exact
+        # ones place it a decimetre toward the far anchors; the solver's own
+        # fix is exact.
+        self.assertAlmostEqual(p["x"], x, delta=0.15)
+        self.assertAlmostEqual(p["y"], y, delta=0.15)
+        self.assertAlmostEqual(p["raw"][0], x, delta=0.05)
+        self.assertAlmostEqual(p["raw"][1], y, delta=0.05)
         self.assertEqual(p["n"], 4)
         self.assertEqual(s.snapshot()["lora_messages"], [])   # not chat
         self.assertEqual(edged.hop_label(line, 3), "direct")

@@ -31,6 +31,8 @@ import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import pf
+
 # ── Parsing ──────────────────────────────────────────────────────────────────
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -208,10 +210,12 @@ class State:
         self.pos = {}                  # node -> {x, y, rms, n, ts, d:{anchor: m}}
         # (node, anchor) -> deque of (ts, metres): the fix uses their median
         self.range_hist = {}
-        self.fix_hist = {}
-        self.shown_hist = {}
+        self.pf = {}                   # node -> pf.ParticleFilter
+        self.pf_off = {}               # node -> since when the solver disagrees with it
         self.parked = {}
-        self.move_alarm = {}
+        self.parked_since = {}         # node -> (ts, x, y): the current parked episode
+        self.move_alarm = {}           # node -> fixes running away from that episode
+        self.kf = {}                   # node -> pf.Kalman2D smoothing the shown fixes for the screen
         # Calibration sessions (see calib_*): standing stations for one tag,
         # and the anchors' own SYS CALIB window.
         self.calib = {"tag": None, "stations": {}, "spots": {}, "active": None, "result": None,
@@ -626,6 +630,17 @@ class State:
             # an identical value within a minute is that, not a new reading.
             if not (h and h[-1][1] == ifft and now - h[-1][0] < 60):
                 h.append((now, ifft, ifft_min))
+                if ifft >= RANGE_MIN_M and aid in anchors:
+                    sp = self.space
+                    f = self.pf.get(node)
+                    if f is not None and f.t is not None and now - f.t > sp["fresh_s"]:
+                        f = None   # unheard this long: start over, it was carried
+                    if f is None:
+                        f = self.pf[node] = pf.ParticleFilter(
+                            sp["w"], sp["h"], sp["anchor_z"] - sp["tag_z"], n=PF_PARTICLES,
+                            seed=zlib.crc32(node.encode()))   # reproducible replays
+                    f.predict(now)
+                    f.update(*anchors[aid], self.range_correct(node, aid, ifft))
                 act = self.calib["active"]
                 if act and node == act["tag"] and now <= act["until"]:
                     self.calib["stations"].setdefault(act["station"], []).append((aid, ifft))
@@ -640,73 +655,106 @@ class State:
         return m - self.range_offset_m(node, aid)
 
     def locate(self, node, now):
-        """Re-solve one node from its fresh ranges to the anchors.
-
-        Per anchor the low quartile of the readings in the window (multipath
-        only ever reads long), readings under RANGE_MIN_M dropped. The window
-        is fresh_s while the tag moves and PARKED_FRESH_S once its shown fix
-        has sat still; a short-window fix landing MOVE_M away twice in a row
-        ends the parked state and restarts the smoothing."""
+        """Re-solve one node. The particle filter (pf.py; fed one range at
+        a time in note_pair) carries velocity across the gaps and decides
+        whether the tag is parked. Shown: while moving, the filter; while
+        parked on the slow tour (one range every few seconds), the batch
+        solver over the ranges since the tag stopped - per anchor the low
+        quartile (multipath only ever reads long), which beats 500 particles
+        fed one arc at a time; with dense readings (the fast mode, anything
+        over PF_DENSE_N a minute) the filter also when parked. The short-
+        window solver fix rides along as `raw`."""
         sp = self.space
         prev = self.pos.get(node)
-        guess = (tuple(prev["raw"]) if prev and "raw" in prev
-                 else ((prev["x"], prev["y"]) if prev else None))
+        guess = (prev["x"], prev["y"]) if prev else None
         prefer = (prev.get("dropped") or [None])[-1] if prev else None
+        f = self.pf.get(node)
+        est = f.estimate() if f else None
+        # A parked episode: since when the filter's position has stayed
+        # within PARKED_SPAN_M of where the episode began. (The filter's own
+        # parked/moving weights are no motion detector: particles that walk
+        # to the new spot and stop there are parked too.)
+        ep = self.parked_since.get(node)
+        if est is not None and est["n"] >= 3:
+            away = ep is not None and math.hypot(est["x"] - ep[1], est["y"] - ep[2]) > PARKED_SPAN_M
+            self.move_alarm[node] = self.move_alarm.get(node, 0) + 1 if away else 0
+            if ep is None or self.move_alarm[node] >= 2:   # twice: one garbage read is not a move
+                ep = self.parked_since[node] = (now, est["x"], est["y"])
+                self.move_alarm[node] = 0
+        parked = ep is not None and now - ep[0] >= PARKED_MIN_S
 
-        def fix_from(win):
+        def solve(win, min_n=1):
             ranges, used = [], {}
             for aid, (ax, ay) in sp["anchors"].items():
                 h = self.range_hist.get((node, aid))
                 vals = [e[1] for e in (h or ()) if now - e[0] <= win and e[1] >= RANGE_MIN_M]
-                if not vals:
+                if len(vals) < min_n:
                     continue
                 d = self.range_correct(node, aid, _q(vals, RANGE_Q))
                 ranges.append((aid, ax, ay, d))
                 used[aid] = round(d, 2)
-            f = solve_xy_robust(ranges, sp["w"], sp["h"], sp["anchor_z"] - sp["tag_z"],
-                                guess, max_slant(sp), prefer_drop=prefer)
-            return f, ranges, used
+            fx = solve_xy_robust(ranges, sp["w"], sp["h"], sp["anchor_z"] - sp["tag_z"],
+                                 guess, max_slant(sp), prefer_drop=prefer)
+            return fx, ranges, used
 
-        fix, ranges, used = fix_from(sp["fresh_s"])
-        parked = self.parked.get(node, False)
-        if parked:
-            moved = (fix is not None and prev is not None and
-                     math.hypot(fix[0] - prev["x"], fix[1] - prev["y"]) > MOVE_M)
-            self.move_alarm[node] = self.move_alarm.get(node, 0) + 1 if moved else 0
-            if self.move_alarm[node] >= 2:
-                parked = self.parked[node] = False
-                self.fix_hist.pop(node, None)
-                self.shown_hist.pop(node, None)
-            else:
-                lfix, lranges, lused = fix_from(PARKED_FRESH_S)
-                if lfix is not None:
-                    fix, ranges, used = lfix, lranges, lused
-        if fix is None:
+        fix, ranges, used = solve(sp["fresh_s"])
+        rx, ry, rms, dropped = fix if fix else (None, None, None, [])
+        if fix is not None and f is not None:
+            # The solver's fix re-seeds the cloud while it is young (a few
+            # ranges from a room-wide prior leave it coarse), and once the
+            # two have disagreed for PF_RESEED_S without a break: a cloud
+            # that collapsed somewhere wrong. (Not sooner: right after a
+            # real move the solver's window still blends old and new, and
+            # the filter is the one that is right.)
+            far = math.hypot(est["x"] - rx, est["y"] - ry) > PF_RESEED_M
+            since = self.pf_off.get(node)
+            if not far:
+                self.pf_off.pop(node, None)
+            elif since is None:
+                self.pf_off[node] = since = now
+            if (est["n"] < PF_YOUNG_N and not f.seeded) or (far and now - since >= PF_RESEED_S):
+                f.seed_around(rx, ry, max(rms, 0.3))
+                for _, ax, ay, d in ranges:      # condition the new cloud on what we know
+                    f.update(ax, ay, d)
+                self.pf_off.pop(node, None)
+                est = f.estimate()
+        dense = sum(1 for aid in sp["anchors"]
+                    for e in (self.range_hist.get((node, aid)) or ()) if now - e[0] <= 60) >= PF_DENSE_N
+        long_fix = None
+        if parked and not dense:
+            # Two readings per anchor at least: a quartile of one is the one.
+            long_fix, lranges, lused = solve(min(now - ep[0], PARKED_FRESH_S), min_n=2)
+        # Under three ranges the filter's cloud is still an arc: its mean
+        # says nothing. The solver needs three as well, so nothing is shown.
+        if long_fix is not None:
+            x, y, sd, _ = long_fix
+            ranges, used, dropped = lranges, lused, long_fix[3]
+            # A parked tag's dot must not hop: the batch fix drifts as its
+            # window fills, and takes over from the filter in one step.
+            if prev is not None:
+                dx, dy = x - prev["x"], y - prev["y"]
+                dd = math.hypot(dx, dy)
+                if dd > PARKED_STEP_M:
+                    x = prev["x"] + dx * PARKED_STEP_M / dd
+                    y = prev["y"] + dy * PARKED_STEP_M / dd
+        elif est is not None and est["n"] >= 3:
+            x, y, sd = est["x"], est["y"], est["sd"]
+        elif fix is not None:
+            x, y, sd = rx, ry, rms
+        else:
             if prev is not None:
                 prev["d"] = used
             return
-        rx, ry, rms, dropped = fix
-        # Shown position: per-axis median of the recent fixes. Every new
-        # range re-solves, so a parked tag otherwise twitches with each one.
-        fh = self.fix_hist.setdefault(node, deque(maxlen=POS_SMOOTH_N))
-        fh.append((now, rx, ry))
-        recent = [(fx, fy) for t, fx, fy in fh if now - t <= POS_SMOOTH_S]
-        x = _median([p[0] for p in recent])
-        y = _median([p[1] for p in recent])
-        sh = self.shown_hist.setdefault(node, deque(maxlen=64))
-        sh.append((now, x, y))
-        if not parked:
-            rec = [(a, b) for t, a, b in sh if now - t <= PARKED_FOR_S]
-            covered = now - min((t for t, _, _ in sh if now - t <= PARKED_FOR_S), default=now)
-            if len(rec) >= 4 and covered >= PARKED_MIN_S and \
-                    max(math.hypot(a[0] - b[0], a[1] - b[1])
-                        for a in rec for b in rec) <= PARKED_SPAN_M:
-                parked = self.parked[node] = True
-        self.pos[node] = {"x": round(x, 2), "y": round(y, 2), "rms": round(rms, 2),
+        self.parked[node] = parked
+        self.pos[node] = {"x": round(x, 2), "y": round(y, 2), "rms": round(sd, 2),
                           "n": len(ranges) - len(dropped), "ts": now, "d": used,
-                          "dropped": dropped, "raw": [round(rx, 2), round(ry, 2)],
-                          "parked": parked}
-        self.trail.append((now, node, round(x, 2), round(y, 2), round(rms, 2), len(ranges)))
+                          "dropped": dropped,
+                          "raw": [round(rx, 2), round(ry, 2)] if fix else None,
+                          "parked": parked,
+                          "v": [round(est["vx"], 2), round(est["vy"], 2)] if est else [0.0, 0.0],
+                          "pf_n": est["n"] if est else 0}
+        self.kf.setdefault(node, pf.Kalman2D(sp["w"], sp["h"])).update(now, x, y, sd)
+        self.trail.append((now, node, round(x, 2), round(y, 2), round(sd, 2), len(ranges)))
         # Danger zone with hysteresis: in when inside, out only when clearly
         # outside, so a fix jittering on the line does not flicker.
         x1, y1, x2, y2 = sp["zone"]
@@ -723,6 +771,19 @@ class State:
                  "x": round(x, 2), "y": round(y, 2), "n": self.zone_entries}
             self.zone_events.append(e)
             self.pending_events.append(dict(e, type="zone_" + e["event"]))
+
+    def pos_live(self, now):
+        """Each shown tag's smooth position at `now`: the Kalman filter over
+        its fixes, predicted a couple of seconds at most past the last one.
+        What to draw between readings, at any frame rate."""
+        out = {}
+        for node, k in self.kf.items():
+            p = self.pos.get(node)
+            if p and now - p["ts"] < 60:
+                x, y, vx, vy = k.at(now)
+                out[node] = {"x": round(x, 2), "y": round(y, 2),
+                             "vx": round(vx, 2), "vy": round(vy, 2)}
+        return out
 
     # ── Calibration (room positioning) ───────────────────────────────────
     def range_offset_m(self, node, aid):
@@ -797,7 +858,7 @@ class State:
         self.space.setdefault("range_model", {})[tag] = r["model"]
         for k in [k for k in self.range_hist if k[0] == tag]:
             del self.range_hist[k]          # taken under the old correction
-        self.fix_hist.pop(tag, None)
+        self.pf.pop(tag, None)
         self.calib["result"] = r
         return r
 
@@ -813,9 +874,10 @@ class State:
             self.space.get("range_model", {}).pop(tag, None)
             for k in [k for k in self.range_hist if k[0] == tag]:
                 del self.range_hist[k]
-            self.fix_hist.pop(tag, None)
-            self.shown_hist.pop(tag, None)
+            self.pf.pop(tag, None)
+            self.kf.pop(tag, None)
             self.parked.pop(tag, None)
+            self.parked_since.pop(tag, None)
         if bias:
             self.space["bias_cm"] = {}
             self.calib["auto"]["result"] = None
@@ -1030,6 +1092,7 @@ class State:
                 "cs_matrix": self.cs_matrix,
                 "space": self.space,
                 "pos": self.pos,
+                "pos_live": self.pos_live(time.time()),
                 "trail": list(self.trail)[-600:],
                 "zone_in": self.zone_in,
                 "zone_events": list(self.zone_events),
@@ -1208,23 +1271,26 @@ def solve_xy(ranges, w, h, dz=0.0, guess=None):
 # readings per anchor, and leave-one-out when four anchors disagree.
 RANGE_SIGMA_A = 0.3       # range error model, metres: sigma = A + B * d
 RANGE_SIGMA_B = 0.15
-RANGE_HIST_N = 12         # readings kept per (node, anchor): ~5 min at one visit per round
+RANGE_HIST_N = 400        # readings kept per (node, anchor): the parked window at the
+                          # fast mode's one per second (the window itself is in seconds)
 RANGE_MIN_M = 1.0         # an ifft below this is the engine failing, not a place
 RANGE_Q = 0.25            # per-anchor statistic: multipath only ever reads long, so
                           # a low quartile beats the median (P11 parked, 2026-11-05:
                           # 8-10 m anchors read +2.3 m at the median, +0.2 at p25)
-PARKED_FRESH_S = 300      # range window once the tag has sat still...
-PARKED_SPAN_M = 1.0       # ...i.e. its shown fixes over PARKED_FOR_S stay within this
-PARKED_FOR_S = 120        # (and that history has to cover at least PARKED_MIN_S)
-PARKED_MIN_S = 90
-MOVE_M = 2.0              # short-window fix this far from the shown one, twice = it moved
+PARKED_FRESH_S = 300      # ...and at most this far back once the tag sits still
+PARKED_SPAN_M = 1.5       # a parked episode: the filter's position stays within this...
+PARKED_MIN_S = 60         # ...for this long (slow tour: ~10 ranges), then the batch solver shows it
+PARKED_STEP_M = 0.3       # ...moving the dot at most this far per reading
+PF_PARTICLES = 500        # particle filter size (pf.py): ~80 ms per range on a Pi Zero
+PF_YOUNG_N = 8            # under this many ranges the solver's fix re-seeds the cloud
+PF_RESEED_M = 3.0         # filter and solver this far apart...
+PF_RESEED_S = 90          # ...without a break for this long: re-seed on the solver
+PF_DENSE_N = 20           # ranges a minute from which the filter also shows a parked tag
 NEAR_M = 1.5              # calibration samples under this true range are near-field noise
 RANGE_SLACK_M = 1.0       # longer than the room's longest slant + this = damage
 LOO_RMS_M = 0.6           # above this with >= 4 anchors, try dropping one
 LOO_GAIN = 0.5            # ...and take the subset if it at least halves the rms
 LOO_STICKY = 1.5          # keep dropping last fix's anchor while within 1.5x the best
-POS_SMOOTH_N = 7          # fixes the shown position is the median of...
-POS_SMOOTH_S = 60         # ...taken within this many seconds
 
 
 def max_slant(sp):
@@ -1453,8 +1519,9 @@ SIM_NODE = "SIM"
 def sim_thread(state):
     """Demo without hardware: a pretend tag walks a loop through the room
     (passing the danger zone), and every second each anchor 'measures' it
-    with CS-like error — Gaussian 0.25 m plus a 5 % chance of a multipath
-    outlier 1-3 m long. The ranges go through note_pair() like real ones,
+    with the error model fitted to the real capture (pf.sample_residual:
+    a Gaussian core and a long tail that grows with distance). The ranges
+    go through note_pair() like real ones,
     so the solver, trail, zone events and CSV are all the real code path.
     Toggled from the dashboard (POST /sim); nothing is transmitted."""
     import math
@@ -1478,9 +1545,7 @@ def sim_thread(state):
             state.sim_truth = {"x": round(x, 2), "y": round(y, 2), "ts": now}
             for aid, (ax, ay) in sp["anchors"].items():
                 d = math.sqrt((x - ax) ** 2 + (y - ay) ** 2 + dz * dz)
-                d += rng.gauss(0, 0.25)
-                if rng.random() < 0.05:
-                    d += rng.uniform(1.0, 3.0)
+                d += pf.sample_residual(d, rng)   # the measured error model
                 state.note_pair(SIM_NODE, aid, max(0.1, d), None, None, now)
 
 
@@ -2575,7 +2640,15 @@ if(t==='pos')setTimeout(()=>{spFilled=false;tick()},0)}
 document.querySelectorAll('.tabbtn').forEach(b=>b.onclick=()=>showTab(b.dataset.tab));
 let _t0='main';try{_t0=localStorage.getItem('tab')||(location.hash==='#pos'?'pos':'main')}catch(e){}
 showTab(location.hash==='#pos'?'pos':_t0);
-function spRender(d){
+// Between polls the dot glides: edged's Kalman filter gives each tag a smooth
+// position and velocity (pos_live); the drawn dot eases toward that target,
+// dead-reckoned by the velocity for up to 2 s, at 20 fps.
+const spDrawn={};let spLast=null,spPoll=0;
+function spSmooth(n,l,now){const dt=Math.min(Math.max(now-spPoll,0),2),tg={x:l.x+(l.vx||0)*dt,y:l.y+(l.vy||0)*dt};
+const d=spDrawn[n];if(!d){spDrawn[n]={x:tg.x,y:tg.y,t:now};return tg}
+const k=1-Math.exp(-(now-d.t)/0.5);d.x+=(tg.x-d.x)*k;d.y+=(tg.y-d.y)*k;d.t=now;return d}
+function spRender(d,anim){
+if(!anim){spLast=d;spPoll=Date.now()/1e3}
 const sp=d.space;if(!sp)return;lastSpace=sp;
 const ids=['w','h','x1','y1','x2','y2','az','tz'],vals=[sp.w,sp.h,...sp.zone,sp.anchor_z,sp.tag_z];
 if(!spFilled){ids.forEach((k,i)=>{const e=document.getElementById('sp_'+k);e.value=vals[i]});spFilled=true}
@@ -2599,17 +2672,18 @@ pts.forEach((t,i)=>i?g.lineTo(X(t[2]),Y(t[3])):g.moveTo(X(t[2]),Y(t[3])));g.stro
 const aCol=['#3fb950','#d29922','#a371f7','#f778ba'];let ai=0;
 for(const [aid,[ax,ay]] of Object.entries(sp.anchors)){g.fillStyle=aCol[ai++%4];g.fillRect(X(ax)-8,Y(ay)-8,16,16);
 g.fillStyle='#c9d1d9';g.font='12px sans-serif';g.fillText(aid,X(ax)+(ax>sp.w/2?-34:10),Y(ay)+(ay>sp.h/2?22:-12))}
-for(const n of nodes){const p=d.pos[n],old=now-p.ts>60;
+for(const n of nodes){const p=d.pos[n],l=spSmooth(n,(d.pos_live||{})[n]||p,now),old=now-p.ts>60;
 for(const [aid,dist] of Object.entries(p.d||{})){const a=sp.anchors[aid];if(!a)continue;
 g.strokeStyle=col[n];g.globalAlpha=.35;g.setLineDash([4,4]);g.beginPath();g.moveTo(X(a[0]),Y(a[1]));g.lineTo(X(p.x),Y(p.y));g.stroke();g.setLineDash([]);g.globalAlpha=1;
 g.fillStyle='#8b949e';g.font='10px sans-serif';g.fillText(dist.toFixed(2)+'m',(X(a[0])+X(p.x))/2,(Y(a[1])+Y(p.y))/2)}
-g.globalAlpha=old?.4:1;g.beginPath();g.arc(X(p.x),Y(p.y),Math.max(6,p.rms*sc),0,6.3);g.strokeStyle=col[n];g.lineWidth=2;g.stroke();
+g.globalAlpha=old?.4:1;g.beginPath();g.arc(X(l.x),Y(l.y),Math.max(6,p.rms*sc),0,6.3);g.strokeStyle=col[n];g.lineWidth=2;g.stroke();
 g.beginPath();g.arc(X(p.x),Y(p.y),5,0,6.3);g.fillStyle=col[n];g.fill();
 g.fillStyle='#e6edf3';g.font='12px sans-serif';g.fillText(`${n} (${p.x.toFixed(2)}, ${p.y.toFixed(2)})m`,X(p.x)+10,Y(p.y)-10);g.globalAlpha=1}
 if(d.sim){document.getElementById('sp_sim').checked=d.sim.on;
 if(d.sim.on&&d.sim.truth){const tr=d.sim.truth;g.strokeStyle='#e6edf3';g.lineWidth=1.5;g.beginPath();
 g.moveTo(X(tr.x)-6,Y(tr.y)-6);g.lineTo(X(tr.x)+6,Y(tr.y)+6);g.moveTo(X(tr.x)+6,Y(tr.y)-6);g.lineTo(X(tr.x)-6,Y(tr.y)+6);g.stroke();
 g.fillStyle='#8b949e';g.font='10px sans-serif';g.fillText('실제 위치',X(tr.x)+8,Y(tr.y)+14)}}
+if(anim)return;   // the frames below redraw the canvas only; tables and text per poll
 const st=document.getElementById('spstate');
 st.textContent=anyIn?'위험 · 위험구역 진입':(nodes.length?'정상':'측위 대기 — 이동 노드가 앵커 3개 이상을 재야 위치가 나옵니다');
 st.style.color=anyIn?'#ff7b72':'var(--fg)';
@@ -2631,6 +2705,7 @@ const ev=d.zone_events||[];document.getElementById('spcount').textContent=`· �
 document.getElementById('spev').innerHTML=ev.slice().reverse().map(e=>{const t=new Date(e.ts*1e3).toTimeString().slice(0,8);
 return e.event==='enter'?`<span style="color:#ff7b72">[${t}] 위험 진입 #${e.n} · ${esc(e.node)} (${e.x}, ${e.y})m</span>`:`<span style="color:#3fb950">[${t}] 구역 이탈 · ${esc(e.node)} (${e.x}, ${e.y})m</span>`}).join(String.fromCharCode(10));
 const na=Object.keys(sp.anchors).length;document.getElementById('sp_note').textContent=`앵커 ${na}개: ${Object.keys(sp.anchors).join(', ')}`}
+(function spLoop(){if(spLast&&document.getElementById('spcv').offsetParent)spRender(spLast,true);setTimeout(()=>requestAnimationFrame(spLoop),50)})();
 async function spPost(path,body){try{await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});spFilled=false;tick()}catch(e){alert('실패: '+e)}}
 document.getElementById('sp_apply').onclick=()=>{const v=k=>parseFloat(document.getElementById('sp_'+k).value);
 const w=v('w'),h=v('h');spPost('/space',{w,h,anchor_z:v('az'),tag_z:v('tz'),zone:[v('x1'),v('y1'),v('x2'),v('y2')],
