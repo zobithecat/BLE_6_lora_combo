@@ -207,6 +207,7 @@ class State:
         self.pos = {}                  # node -> {x, y, rms, n, ts, d:{anchor: m}}
         # (node, anchor) -> deque of (ts, metres): the fix uses their median
         self.range_hist = {}
+        self.fix_hist = {}
         # Calibration sessions (see calib_*): standing stations for one tag,
         # and the anchors' own SYS CALIB window.
         self.calib = {"tag": None, "stations": {}, "active": None, "result": None,
@@ -638,15 +639,25 @@ class State:
             used[aid] = round(d, 2)
         prev = self.pos.get(node)
         fix = solve_xy_robust(ranges, sp["w"], sp["h"], sp["anchor_z"] - sp["tag_z"],
-                              (prev["x"], prev["y"]) if prev else None, max_slant(sp))
+                              (prev["raw"][0], prev["raw"][1]) if prev and "raw" in prev
+                              else ((prev["x"], prev["y"]) if prev else None),
+                              max_slant(sp),
+                              prefer_drop=(prev.get("dropped") or [None])[-1] if prev else None)
         if fix is None:
             if prev is not None:
                 prev["d"] = used
             return
-        x, y, rms, dropped = fix
+        rx, ry, rms, dropped = fix
+        # Shown position: per-axis median of the recent fixes. Every new
+        # range re-solves, so a parked tag otherwise twitches with each one.
+        fh = self.fix_hist.setdefault(node, deque(maxlen=POS_SMOOTH_N))
+        fh.append((now, rx, ry))
+        recent = [(fx, fy) for t, fx, fy in fh if now - t <= POS_SMOOTH_S]
+        x = _median([p[0] for p in recent])
+        y = _median([p[1] for p in recent])
         self.pos[node] = {"x": round(x, 2), "y": round(y, 2), "rms": round(rms, 2),
                           "n": len(ranges) - len(dropped), "ts": now, "d": used,
-                          "dropped": dropped}
+                          "dropped": dropped, "raw": [round(rx, 2), round(ry, 2)]}
         self.trail.append((now, node, round(x, 2), round(y, 2), round(rms, 2), len(ranges)))
         # Danger zone with hysteresis: in when inside, out only when clearly
         # outside, so a fix jittering on the line does not flicker.
@@ -1112,6 +1123,9 @@ RANGE_HIST_N = 5          # readings kept per (node, anchor) for the median
 RANGE_SLACK_M = 1.0       # longer than the room's longest slant + this = damage
 LOO_RMS_M = 0.6           # above this with >= 4 anchors, try dropping one
 LOO_GAIN = 0.5            # ...and take the subset if it at least halves the rms
+LOO_STICKY = 1.5          # keep dropping last fix's anchor while within 1.5x the best
+POS_SMOOTH_N = 7          # fixes the shown position is the median of...
+POS_SMOOTH_S = 60         # ...taken within this many seconds
 
 
 def max_slant(sp):
@@ -1120,9 +1134,14 @@ def max_slant(sp):
     return (sp["w"] ** 2 + sp["h"] ** 2 + dz ** 2) ** 0.5
 
 
-def solve_xy_robust(ranges, w, h, dz=0.0, guess=None, max_d=None):
+def solve_xy_robust(ranges, w, h, dz=0.0, guess=None, max_d=None, prefer_drop=None):
     """solve_xy over [(aid, ax, ay, d), ...] with the damage gate and
-    leave-one-out. Returns (x, y, rms, dropped_aids) or None."""
+    leave-one-out. Returns (x, y, rms, dropped_aids) or None.
+
+    `prefer_drop`: the anchor the previous fix left out. Two subsets often
+    fit almost equally well, and flipping between them moved a parked tag
+    1-2 m every few seconds (P11, 2026-11-05) - so the previous choice is
+    kept while it is within LOO_STICKY of the best."""
     good = [r for r in ranges if r[3] is not None and r[3] == r[3]
             and (max_d is None or r[3] <= max_d + RANGE_SLACK_M)]
     dropped = [r[0] for r in ranges if r not in good]
@@ -1137,6 +1156,12 @@ def solve_xy_robust(ranges, w, h, dz=0.0, guess=None, max_d=None):
             f = solve_xy(sub, w, h, dz, guess)
             if f and (best is None or f[2] < best[0][2]):
                 best = (f, skip[0])
+        if best and prefer_drop and prefer_drop != best[1] and \
+                any(a == prefer_drop for a, *_ in good):
+            sub = [(ax, ay, d) for a, ax, ay, d in good if a != prefer_drop]
+            f = solve_xy(sub, w, h, dz, guess)
+            if f and f[2] <= best[0][2] * LOO_STICKY:
+                best = (f, prefer_drop)
         if best and best[0][2] <= rms * LOO_GAIN:
             (x, y, rms), out = best
             dropped.append(out)
