@@ -25,7 +25,9 @@
 
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/logging/log_ctrl.h>
 #include <zephyr/random/random.h>
+#include <zephyr/sys/reboot.h>
 
 LOG_MODULE_REGISTER(main, CONFIG_APP_LOG_LEVEL);
 
@@ -390,8 +392,26 @@ int main(void)
 
 	int err = lora_link_init();
 
+	/* A radio that failed to come up gets one reboot per power-up. P16,
+	 * 2026-11-05: switched back on from a tired battery, it ran Bluetooth
+	 * and the mesh but never LoRa - for two hours, on a wall - and a reset
+	 * over SWD brought the radio straight back. The marker lives in RAM
+	 * that a reboot keeps and a power cycle scrambles, so a radio that is
+	 * truly dead costs one reboot, not a loop.
+	 */
+	static __noinit uint32_t lora_retry_mark;
+	const uint32_t LORA_RETRY_MARK = 0x4C524131; /* "LRA1" */
+
+	if (err && lora_retry_mark != LORA_RETRY_MARK) {
+		lora_retry_mark = LORA_RETRY_MARK;
+		LOG_ERR("LoRa init failed (err %d) — rebooting once to retry it", err);
+		LOG_PANIC();
+		k_sleep(K_MSEC(200));
+		sys_reboot(SYS_REBOOT_COLD);
+	}
+	lora_retry_mark = 0;
 	if (err) {
-		LOG_ERR("LoRa init failed (err %d) — continuing without it", err);
+		LOG_ERR("LoRa init failed again (err %d) — continuing without it", err);
 	}
 
 	err = cs_ranging_start();

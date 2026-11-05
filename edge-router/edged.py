@@ -1226,8 +1226,16 @@ def calib_anchor_solve(sp, pairs):
                 ata[k] = [x - f * y for x, y in zip(ata[k], ata[i])]
                 atb[k] -= f * atb[i]
     bias = {a: int(round(atb[idx[a]] / ata[idx[a]][idx[a]] * 100)) for a in ids}
+    # err_m: measured - true per pair; resid_m: what the per-anchor biases
+    # leave unexplained. A large rms_after means the error is not per anchor
+    # (wrong room geometry, or multipath on one path) and biases won't fix it.
+    resid = [(a, b, r - (bias[a] + bias[b]) / 100.0) for a, b, r in rows]
+    rms = lambda xs: round((sum(x * x for x in xs) / len(xs)) ** 0.5, 2)
     return {"bias_cm": bias, "pairs": {f"{a}|{b}": len(v) for (a, b), v in med.items()},
-            "resid_m": {f"{a}|{b}": round(r, 2) for a, b, r in rows}}
+            "err_m": {f"{a}|{b}": round(r, 2) for a, b, r in rows},
+            "resid_m": {f"{a}|{b}": round(r, 2) for a, b, r in resid},
+            "rms_before_m": rms([r for _, _, r in rows]),
+            "rms_after_m": rms([r for _, _, r in resid])}
 
 
 SIM_NODE = "SIM"
