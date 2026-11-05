@@ -498,13 +498,14 @@ void dash_on_lora_msg(const char *text)
 
 void dash_on_cs_result(const struct cs_sweep_result *r)
 {
-	char a[16], b[16], c[16], d[16];
+	char a[16], b[16], c[16], d[16], e[16];
 
 	k_mutex_lock(&fmt_mtx, K_FOREVER);
 	snprintf(line, sizeof(line),
-		 "{\"t\":\"cs\",\"peer\":\"%s\",\"ifft\":%s,\"ps\":%s,\"rtt\":%s,\"raw\":%s}", r->peer,
-		 num(a, sizeof(a), r->d.ifft, 2), num(b, sizeof(b), r->d.phase_slope, 2),
-		 num(c, sizeof(c), r->d.rtt, 2), num(d, sizeof(d), r->raw.ifft, 2));
+		 "{\"t\":\"cs\",\"peer\":\"%s\",\"ifft\":%s,\"ps\":%s,\"rtt\":%s,\"raw\":%s,\"ifft_min\":%s}",
+		 r->peer, num(a, sizeof(a), r->d.ifft, 2), num(b, sizeof(b), r->d.phase_slope, 2),
+		 num(c, sizeof(c), r->d.rtt, 2), num(d, sizeof(d), r->raw.ifft, 2),
+		 num(e, sizeof(e), r->ifft_min, 2));
 	(void)ble_dash_send_line(line);
 	k_mutex_unlock(&fmt_mtx);
 }
