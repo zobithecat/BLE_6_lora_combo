@@ -100,6 +100,21 @@ class StationCalibTests(unittest.TestCase):
             s.calib_solve(2.0)
 
 
+class ClearTests(unittest.TestCase):
+    def test_clear_drops_tag_history_and_optionally_bias(self):
+        s = edged.State("P10")
+        s.space["bias_cm"] = {"P14": -84}
+        s.calib_mark("P11", "P14", 60, 0.0)
+        s.note_pair("P11", "P14", 3.0, None, None, 1.0)
+        s.note_pair("P12", "P14", 3.0, None, None, 1.0)
+        s.calib_clear()
+        self.assertFalse([k for k in s.range_hist if k[0] == "P11"])
+        self.assertTrue([k for k in s.range_hist if k[0] == "P12"])
+        self.assertEqual(s.space["bias_cm"], {"P14": -84})
+        s.calib_clear(bias=True)
+        self.assertEqual(s.space["bias_cm"], {})
+
+
 class AnchorSelfCalibTests(unittest.TestCase):
     def test_pair_biases_recovered(self):
         bias = {"P14": 0.2, "P15": 0.9, "P16": 1.4, "P17": 0.1}

@@ -721,11 +721,19 @@ class State:
         self.calib["result"] = r
         return r
 
-    def calib_clear(self, tag=None):
+    def calib_clear(self, tag=None, bias=False):
+        """Start over for `tag`: its stations, its offsets and the ranges it
+        has already reported (they were taken under whatever was wrong).
+        bias=True also drops the anchors' SYS CALIB biases."""
         tag = tag or self.calib["tag"]
         self.calib.update(stations={}, active=None, result=None)
         if tag:
             self.space.get("offset_cm", {}).pop(tag, None)
+            for k in [k for k in self.range_hist if k[0] == tag]:
+                del self.range_hist[k]
+        if bias:
+            self.space["bias_cm"] = {}
+            self.calib["auto"]["result"] = None
 
     def calib_auto_start(self, dur_s, now):
         self.calib["auto"] = {"until": now + dur_s, "pairs": [], "result": None}
@@ -3850,7 +3858,8 @@ def make_handler(state, link, cfg):
                                  else state.calib_solve(now))
                             snap = dict(state.space)
                         elif self.path == "/calib/clear":
-                            state.calib_clear(str(req.get("tag", "")).strip().upper() or None)
+                            state.calib_clear(str(req.get("tag", "")).strip().upper() or None,
+                                              bias=bool(req.get("bias")))
                             snap, r = dict(state.space), {"ok": True}
                         elif self.path == "/calib/auto":
                             dur = max(60, min(1800, int(req.get("dur_s", 300))))
