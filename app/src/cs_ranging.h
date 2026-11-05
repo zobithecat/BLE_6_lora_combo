@@ -36,6 +36,9 @@ struct cs_distance {
 struct cs_sweep_result {
 	struct cs_distance d;   /* calibrated: ifft/phase_slope minus the stored offset */
 	struct cs_distance raw; /* as the engine produced them */
+	float ifft_min;         /* the visit's lowest ifft (calibrated): multipath only
+				 * ever reads long, so the edge router wants the floor
+				 * of the window too, not just its median (2026-11-05) */
 	char peer[8];
 };
 

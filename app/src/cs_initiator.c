@@ -44,6 +44,7 @@
 #include "lora_link.h"
 
 static bool raw_distance(struct cs_distance *out);
+static float raw_ifft_min(void);
 
 #include <errno.h>
 #include <math.h>
@@ -297,6 +298,7 @@ struct tag_anchor {
 	int64_t measured_ms; /* last visit that produced a distance */
 	float ifft;
 	bool in_round;       /* measured since the last !CSA line */
+	float ifft_min;      /* the visit's lowest ifft */
 };
 
 static bool tag_mode = IS_ENABLED(CONFIG_APP_CS_TAG_MODE);
@@ -457,7 +459,7 @@ static void tag_pick_target(void)
  * line. "!CSA\t<me>\tP14:4.48\tP15:1.65..." — L1 so pagers drop it
  * instead of showing it as chat. Fits 60 B for up to four anchors.
  */
-static void tag_note_result(const char *id, float ifft)
+static void tag_note_result(const char *id, float ifft, float ifft_min)
 {
 	if (!in_anchor_set(id)) {
 		return;
@@ -470,6 +472,7 @@ static void tag_note_result(const char *id, float ifft)
 	}
 	a->measured_ms = now;
 	a->ifft = ifft;
+	a->ifft_min = ifft_min;
 	a->in_round = true;
 
 	int fresh = 0, done = 0;
@@ -493,10 +496,16 @@ static void tag_note_result(const char *id, float ifft)
 		if (!t->in_round) {
 			continue;
 		}
+		/* "<id>:<median>/<min>" - the visit's floor rides along since
+		 * 2026-11-05; the edge router takes the item with or without it.
+		 */
 		int cm = (int)(t->ifft * 100.0f + (t->ifft < 0 ? -0.5f : 0.5f));
+		int mn = (int)(t->ifft_min * 100.0f + (t->ifft_min < 0 ? -0.5f : 0.5f));
 		unsigned int a = cm < 0 ? (unsigned int)-cm : (unsigned int)cm;
-		int w = snprintf(line + n, sizeof(line) - n, "\t%s:%s%u.%02u", t->id,
-				 cm < 0 ? "-" : "", a / 100, a % 100);
+		unsigned int b = mn < 0 ? (unsigned int)-mn : (unsigned int)mn;
+		int w = snprintf(line + n, sizeof(line) - n, "\t%s:%s%u.%02u/%s%u.%02u", t->id,
+				 cm < 0 ? "-" : "", a / 100, a % 100, mn < 0 ? "-" : "", b / 100,
+				 b % 100);
 
 		if (w <= 0 || w >= (int)sizeof(line) - n) {
 			break; /* out of room: the rest goes in the next round */
@@ -1753,13 +1762,15 @@ static int session_run(void)
 		if (raw_distance(&last_result.raw)) {
 			last_result.d = last_result.raw;
 			cal_apply(&last_result.d);
+			last_result.ifft_min = raw_ifft_min() - (float)node_cfg_cs_cal_cm() / 100.0f;
 			strcpy(last_result.peer, current_peer_id);
 			cal_note(last_result.peer, last_result.raw.ifft);
 			atomic_set(&last_result_fresh, 1);
 			LOG_INF("sweep result: peer %s ifft %.2f m (raw %.2f)", last_result.peer,
 				(double)last_result.d.ifft, (double)last_result.raw.ifft);
 			if (touring()) {
-				tag_note_result(last_result.peer, last_result.d.ifft);
+				tag_note_result(last_result.peer, last_result.d.ifft,
+						last_result.ifft_min);
 			}
 		}
 
@@ -1927,6 +1938,24 @@ static bool raw_distance(struct cs_distance *out)
 	out->phase_slope = d.phase_slope;
 	out->rtt = d.rtt;
 	return true;
+}
+
+/* Lowest finite ifft in the sliding window, NAN when there is none. */
+static float raw_ifft_min(void)
+{
+	struct distance_estimate_buffer *buffer = &distance_estimate_buffers[0];
+	float m = NAN;
+
+	k_mutex_lock(&distance_estimate_buffer_mutex, K_FOREVER);
+	for (uint8_t i = 0; i < buffer->num_valid; i++) {
+		float v = buffer->estimates[i].ifft;
+
+		if (isfinite(v) && (!isfinite(m) || v < m)) {
+			m = v;
+		}
+	}
+	k_mutex_unlock(&distance_estimate_buffer_mutex);
+	return m;
 }
 
 bool cs_ranging_distance(struct cs_distance *out)

@@ -239,14 +239,19 @@ static void cs_bridge_thread(void *p1, void *p2, void *p3)
 			    k_uptime_get(), last_report_ms,
 			    (int32_t)CONFIG_APP_CS_LORA_REPORT_INTERVAL_S * 1000) &&
 		    (r = pending, have_pending = false, true)) {
-			char ifft[16], ps[16], rtt[16];
+			char ifft[16], ps[16], rtt[16], mn[16];
 			char line[LORA_MAX_LINE_BYTES + 1];
 
 			fmt_metres(ifft, sizeof(ifft), r.d.ifft);
 			fmt_metres(ps, sizeof(ps), r.d.phase_slope);
 			fmt_metres(rtt, sizeof(rtt), r.d.rtt);
-			(void)snprintf(line, sizeof(line), "CS ifft=%s ps=%s rtt=%s peer=%s",
-				       ifft, ps, rtt, r.peer);
+			fmt_metres(mn, sizeof(mn), r.ifft_min);
+			/* min= since 2026-11-05: the visit's floor, for the edge
+			 * router's multipath filter. Before peer= so a parser that
+			 * stops at rtt= still reads the rest.
+			 */
+			(void)snprintf(line, sizeof(line), "CS ifft=%s ps=%s rtt=%s min=%s peer=%s",
+				       ifft, ps, rtt, mn, r.peer);
 
 			if (lora_link_send_line(line) == 0) {
 				last_report_ms = k_uptime_get();

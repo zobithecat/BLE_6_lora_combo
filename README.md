@@ -101,7 +101,7 @@ CS 링크와 폰 링크는 identity와 역할로 구분한다 — initiator 쪽�
 | **`EVAC <id>` / `EVAC off`**, **`TAG on|off`** | 셸의 `pager evac` / `pager tag`와 같음 (`TAG on` = `CS tag`, `TAG off` = `CS dual`, 저장됨) |
 | **`CS off|anchor|dual|tag`** | **이 노드의 CS 역할.** settings에 저장돼 재부팅 후에도 유지. `off` = CS 안 함(광고·스캔 없음, 블루투스·메시·폰 대시보드는 그대로 — 엣지 라우터 P10용), `anchor` = 재기만 받음 + `SYS CALIB <s>` 동안 다른 앵커를 돌며 서로 잼, `dual` = 번갈아(기본), `tag` = 재기만 함, 방 앵커 순회. 응답 `{"t":"cfg","csmode":"…","applied":"now"}`, hello/`st`에 `csmode`. 셸 `pager csmode <모드>`. dual 빌드만 바뀌고, 고정 역할 빌드는 자기 역할만 보고 |
 
-`t:"cs"` 이벤트(방문 하나: `peer` `ifft` `ps` `rtt` **`raw`**)는 폰이 켜져 있는 동안 CS 보정 화면의
+`t:"cs"` 이벤트(방문 하나: `peer` `ifft` `ps` `rtt` **`raw`**, 그리고 `ifft_min` = 그 방문에서 돈 절차들의 최솟값 — 다중경로는 길게만 틀리므로 엣지 라우터가 바닥값도 받는다, 2026-11-05)는 폰이 켜져 있는 동안 CS 보정 화면의
 재료가 된다. 보정값은 `pager cs`에도 `(raw … m, offset … cm)`로 찍힌다.
 
 ## 하드웨어
