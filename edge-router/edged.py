@@ -19,6 +19,7 @@ import configparser
 import datetime
 import io
 import json
+import math
 import os
 import queue
 from collections import deque
@@ -138,7 +139,7 @@ PATTERNS = [
 
 # Text payloads of lora_message that are themselves structured.
 CS_REPORT_RE = re.compile(
-    r"CS ifft=(-?[\d.]+|-)m? ps=(-?[\d.]+|-)m? rtt=(-?[\d.]+|-)m?(?: peer=(\S+))?")
+    r"CS ifft=(-?[\d.]+|-)m? ps=(-?[\d.]+|-)m? rtt=(-?[\d.]+|-)m?(?: min=(-?[\d.]+|-)m?)?(?: peer=(\S+))?")
 
 
 def _num(s):
@@ -161,7 +162,7 @@ def parse_line(raw_line):
             if r:
                 ev["type"] = "cs_report"
                 ev.update(ifft=_num(r[1]), phase_slope=_num(r[2]), rtt=_num(r[3]),
-                          peer=r[4])
+                          ifft_min=_num(r[4]) if r[4] else None, peer=r[5])
         return ev
     return None
 
@@ -208,9 +209,12 @@ class State:
         # (node, anchor) -> deque of (ts, metres): the fix uses their median
         self.range_hist = {}
         self.fix_hist = {}
+        self.shown_hist = {}
+        self.parked = {}
+        self.move_alarm = {}
         # Calibration sessions (see calib_*): standing stations for one tag,
         # and the anchors' own SYS CALIB window.
-        self.calib = {"tag": None, "stations": {}, "active": None, "result": None,
+        self.calib = {"tag": None, "stations": {}, "spots": {}, "active": None, "result": None,
                       "auto": {"until": 0, "pairs": [], "result": None}}
         self.trail = deque(maxlen=4000)   # (ts, node, x, y, rms, n)
         self.zone_in = {}              # node -> bool
@@ -597,13 +601,15 @@ class State:
         if ev.get("rssi") is not None:
             n["rssi"] = ev["rssi"]
 
-    def note_pair(self, by, peer, ifft, ps, rtt, now):
-        """One measured pair. `by` measured `peer`; metres or None."""
+    def note_pair(self, by, peer, ifft, ps, rtt, now, ifft_min=None):
+        """One measured pair. `by` measured `peer`; metres or None. `ifft_min`
+        is the visit's lowest procedure (firmware from 2026-11-05), kept for
+        the record; the fix uses the visit median."""
         if not by or not peer or by == peer or peer in ("?", "P00"):
             return
         a, b = sorted((by, peer))
         m = self.cs_matrix.setdefault(a + "|" + b, {"a": a, "b": b, "n": 0})
-        m.update(ifft=ifft, ps=ps, rtt=rtt, ts=now, by=by, n=m["n"] + 1)
+        m.update(ifft=ifft, ps=ps, rtt=rtt, ifft_min=ifft_min, ts=now, by=by, n=m["n"] + 1)
         anchors = self.space["anchors"]
         # A negative range is the estimator failing, not a place: kept in the
         # matrix above for the record, never used for a fix or calibration.
@@ -619,30 +625,62 @@ class State:
             # The mesh uplink repeats one visit's result every heartbeat:
             # an identical value within a minute is that, not a new reading.
             if not (h and h[-1][1] == ifft and now - h[-1][0] < 60):
-                h.append((now, ifft))
+                h.append((now, ifft, ifft_min))
                 act = self.calib["active"]
                 if act and node == act["tag"] and now <= act["until"]:
-                    self.calib["stations"].setdefault(act["anchor"], []).append((aid, ifft))
+                    self.calib["stations"].setdefault(act["station"], []).append((aid, ifft))
             self.locate(node, now)
 
+    def range_correct(self, node, aid, m):
+        """Measured -> corrected metres: the tag's range model (scale and
+        offset from calibration at known spots), then the per-anchor offset."""
+        mdl = self.space.get("range_model", {}).get(node)
+        if mdl:
+            m = (m - mdl["c"]) / mdl["k"]
+        return m - self.range_offset_m(node, aid)
+
     def locate(self, node, now):
-        """Re-solve one node from its fresh ranges to the anchors."""
+        """Re-solve one node from its fresh ranges to the anchors.
+
+        Per anchor the low quartile of the readings in the window (multipath
+        only ever reads long), readings under RANGE_MIN_M dropped. The window
+        is fresh_s while the tag moves and PARKED_FRESH_S once its shown fix
+        has sat still; a short-window fix landing MOVE_M away twice in a row
+        ends the parked state and restarts the smoothing."""
         sp = self.space
-        ranges, used = [], {}
-        for aid, (ax, ay) in sp["anchors"].items():
-            h = self.range_hist.get((node, aid))
-            vals = [v for t, v in (h or ()) if now - t <= sp["fresh_s"]]
-            if not vals:
-                continue
-            d = _median(vals) - self.range_offset_m(node, aid)
-            ranges.append((aid, ax, ay, d))
-            used[aid] = round(d, 2)
         prev = self.pos.get(node)
-        fix = solve_xy_robust(ranges, sp["w"], sp["h"], sp["anchor_z"] - sp["tag_z"],
-                              (prev["raw"][0], prev["raw"][1]) if prev and "raw" in prev
-                              else ((prev["x"], prev["y"]) if prev else None),
-                              max_slant(sp),
-                              prefer_drop=(prev.get("dropped") or [None])[-1] if prev else None)
+        guess = (tuple(prev["raw"]) if prev and "raw" in prev
+                 else ((prev["x"], prev["y"]) if prev else None))
+        prefer = (prev.get("dropped") or [None])[-1] if prev else None
+
+        def fix_from(win):
+            ranges, used = [], {}
+            for aid, (ax, ay) in sp["anchors"].items():
+                h = self.range_hist.get((node, aid))
+                vals = [e[1] for e in (h or ()) if now - e[0] <= win and e[1] >= RANGE_MIN_M]
+                if not vals:
+                    continue
+                d = self.range_correct(node, aid, _q(vals, RANGE_Q))
+                ranges.append((aid, ax, ay, d))
+                used[aid] = round(d, 2)
+            f = solve_xy_robust(ranges, sp["w"], sp["h"], sp["anchor_z"] - sp["tag_z"],
+                                guess, max_slant(sp), prefer_drop=prefer)
+            return f, ranges, used
+
+        fix, ranges, used = fix_from(sp["fresh_s"])
+        parked = self.parked.get(node, False)
+        if parked:
+            moved = (fix is not None and prev is not None and
+                     math.hypot(fix[0] - prev["x"], fix[1] - prev["y"]) > MOVE_M)
+            self.move_alarm[node] = self.move_alarm.get(node, 0) + 1 if moved else 0
+            if self.move_alarm[node] >= 2:
+                parked = self.parked[node] = False
+                self.fix_hist.pop(node, None)
+                self.shown_hist.pop(node, None)
+            else:
+                lfix, lranges, lused = fix_from(PARKED_FRESH_S)
+                if lfix is not None:
+                    fix, ranges, used = lfix, lranges, lused
         if fix is None:
             if prev is not None:
                 prev["d"] = used
@@ -655,9 +693,19 @@ class State:
         recent = [(fx, fy) for t, fx, fy in fh if now - t <= POS_SMOOTH_S]
         x = _median([p[0] for p in recent])
         y = _median([p[1] for p in recent])
+        sh = self.shown_hist.setdefault(node, deque(maxlen=64))
+        sh.append((now, x, y))
+        if not parked:
+            rec = [(a, b) for t, a, b in sh if now - t <= PARKED_FOR_S]
+            covered = now - min((t for t, _, _ in sh if now - t <= PARKED_FOR_S), default=now)
+            if len(rec) >= 4 and covered >= PARKED_MIN_S and \
+                    max(math.hypot(a[0] - b[0], a[1] - b[1])
+                        for a in rec for b in rec) <= PARKED_SPAN_M:
+                parked = self.parked[node] = True
         self.pos[node] = {"x": round(x, 2), "y": round(y, 2), "rms": round(rms, 2),
                           "n": len(ranges) - len(dropped), "ts": now, "d": used,
-                          "dropped": dropped, "raw": [round(rx, 2), round(ry, 2)]}
+                          "dropped": dropped, "raw": [round(rx, 2), round(ry, 2)],
+                          "parked": parked}
         self.trail.append((now, node, round(x, 2), round(y, 2), round(rms, 2), len(ranges)))
         # Danger zone with hysteresis: in when inside, out only when clearly
         # outside, so a fix jittering on the line does not flicker.
@@ -683,18 +731,31 @@ class State:
         own bias from SYS CALIB."""
         sp = self.space
         per_tag = sp.get("offset_cm", {}).get(node)
-        if per_tag and aid in per_tag:
-            return per_tag[aid] / 100.0
+        if per_tag is not None or node in sp.get("range_model", {}):
+            return (per_tag or {}).get(aid, 0) / 100.0
         return sp.get("bias_cm", {}).get(aid, 0) / 100.0
 
-    def calib_mark(self, tag, anchor, dur_s, now):
-        if anchor not in self.space["anchors"]:
-            raise ValueError(f"anchor: one of {sorted(self.space['anchors'])}")
+    def calib_mark(self, tag, anchor, dur_s, now, x=None, y=None):
+        """Start collecting for `tag` standing under `anchor`, or at (x, y) -
+        any spot whose position is known. A station is keyed by the anchor
+        id or by its coordinates."""
+        sp = self.space
+        if anchor:
+            if anchor not in sp["anchors"]:
+                raise ValueError(f"anchor: one of {sorted(sp['anchors'])}")
+            key, (x, y) = anchor, sp["anchors"][anchor]
+        else:
+            if x is None or y is None or not (0 <= x <= sp["w"] and 0 <= y <= sp["h"]):
+                raise ValueError(f"x, y: inside the room, 0..{sp['w']} x 0..{sp['h']}")
+            key = f"{x:.2f},{y:.2f}"
         if self.calib["tag"] not in (None, tag):
             self.calib["stations"] = {}      # a different tag starts over
+            self.calib["spots"] = {}
         self.calib["tag"] = tag
-        self.calib["stations"].pop(anchor, None)
-        self.calib["active"] = {"tag": tag, "anchor": anchor, "until": now + dur_s}
+        self.calib["stations"].pop(key, None)
+        self.calib["spots"][key] = (x, y)
+        self.calib["active"] = {"tag": tag, "anchor": anchor, "station": key,
+                                "x": x, "y": y, "until": now + dur_s}
         return self.calib["active"]["until"]
 
     def calib_status(self, now):
@@ -702,16 +763,20 @@ class State:
         if act and now > act["until"]:
             self.calib["active"] = act = None
         st = {}
-        for aid in self.space["anchors"]:
-            smp = self.calib["stations"].get(aid, [])
-            st[aid] = {"n": len(smp), "anchors": len({a for a, _ in smp}),
-                       "done": len({a for a, _ in smp}) >= 3}
+        keys = list(self.space["anchors"]) + [k for k in self.calib["stations"]
+                                              if k not in self.space["anchors"]]
+        for key in keys:
+            smp = self.calib["stations"].get(key, [])
+            x, y = self.calib["spots"].get(key, self.space["anchors"].get(key, (None, None)))
+            st[key] = {"n": len(smp), "anchors": len({a for a, _ in smp}),
+                       "done": len({a for a, _ in smp}) >= 3, "x": x, "y": y}
         tag = self.calib["tag"]
         au = self.calib["auto"]
         return {"tag": tag,
                 "active": dict(act, left_s=int(act["until"] - now)) if act else None,
                 "stations": st,
                 "offset_cm": self.space.get("offset_cm", {}).get(tag, {}) if tag else {},
+                "range_model": self.space.get("range_model", {}).get(tag) if tag else None,
                 "bias_cm": self.space.get("bias_cm", {}),
                 "result": self.calib["result"],
                 "auto": {"left_s": max(0, int(au["until"] - now)),
@@ -725,10 +790,14 @@ class State:
                 if len({x for x, _ in v}) >= 3}
         if not tag or len(done) < 2:
             raise ValueError(f"{len(done)} station(s) with 3+ anchors heard; need 2 or more")
-        r = calib_station_solve(self.space, done)
+        r = calib_station_solve(self.space, done, self.calib["spots"])
         r["tag"] = tag
         r["ts"] = now
         self.space.setdefault("offset_cm", {})[tag] = r["offset_cm"]
+        self.space.setdefault("range_model", {})[tag] = r["model"]
+        for k in [k for k in self.range_hist if k[0] == tag]:
+            del self.range_hist[k]          # taken under the old correction
+        self.fix_hist.pop(tag, None)
         self.calib["result"] = r
         return r
 
@@ -738,10 +807,15 @@ class State:
         bias=True also drops the anchors' SYS CALIB biases."""
         tag = tag or self.calib["tag"]
         self.calib.update(stations={}, active=None, result=None)
+        self.calib["spots"] = {}
         if tag:
             self.space.get("offset_cm", {}).pop(tag, None)
+            self.space.get("range_model", {}).pop(tag, None)
             for k in [k for k in self.range_hist if k[0] == tag]:
                 del self.range_hist[k]
+            self.fix_hist.pop(tag, None)
+            self.shown_hist.pop(tag, None)
+            self.parked.pop(tag, None)
         if bias:
             self.space["bias_cm"] = {}
             self.calib["auto"]["result"] = None
@@ -815,8 +889,10 @@ class State:
                         p = ev["text"].split("\t")
                         for item in p[2:]:
                             aid, _, m = item.strip().partition(":")
+                            m, _, mn = m.partition("/")    # <median>[/<min of the visit>]
                             try:
-                                self.note_pair(p[1].strip(), aid, float(m), None, None, now)
+                                self.note_pair(p[1].strip(), aid, float(m), None, None, now,
+                                               ifft_min=float(mn) if mn else None)
                             except ValueError:
                                 pass
                     # !FS\t<id>\t<duty>\t<rpm> — fan status broadcast
@@ -912,7 +988,8 @@ class State:
                 # the measurer in the envelope ('from', 2026-10-19 boards).
                 if ev.get("src") and ev.get("peer"):
                     self.note_pair(ev["src"], ev["peer"], ev.get("ifft"),
-                                   ev.get("phase_slope"), ev.get("rtt"), now)
+                                   ev.get("phase_slope"), ev.get("rtt"), now,
+                                   ifft_min=ev.get("ifft_min"))
             elif t == "mesh_csr":
                 # CS uplink over the mesh — the anchor's own report arrives as
                 # group loopback, remote measurers arrive over the air. Keep
@@ -1064,27 +1141,37 @@ SPACE_DEFAULT = {
     "zone": [4.4, 2.3, 6.4, 4.3],        # x1 y1 x2 y2, the "danger" area
     "fresh_s": 90,                        # ranges older than this are ignored
     # Calibration, subtracted from raw ranges before solving (cm):
-    "offset_cm": {},   # {tag: {anchor: cm}} - standing under each anchor
+    "offset_cm": {},
+    "range_model": {},                    # per tag: {"k", "c"}, measured = k * true + c   # {tag: {anchor: cm}} - standing under each anchor
     "bias_cm": {},     # {anchor: cm} - anchors measuring each other (SYS CALIB)
 }
 ZONE_HYST_M = 0.3   # leave only when this far outside — CS jitters ±0.3 m
 
 
+def range_sigma(d):
+    """Expected error of one corrected range, metres: grows with distance
+    (P11 parked, 2026-11-05: 3 m anchor sd 0.2, 9-10 m anchors sd 1.0-1.8)."""
+    return RANGE_SIGMA_A + RANGE_SIGMA_B * max(0.0, d)
+
+
 def solve_xy(ranges, w, h, dz=0.0, guess=None):
-    """Least-squares 2-D position from [(ax, ay, d_slant), ...].
+    """Weighted least-squares 2-D position from [(ax, ay, d_slant), ...].
 
     Slant ranges are flattened first (anchor and tag heights differ; at
     close range that bias is the biggest single error). Gauss-Newton from
-    the anchors' centroid or the last fix, clamped to the room. Returns
-    (x, y, rms_residual_m) or None with fewer than three usable ranges.
-    Pure Python: four anchors, a handful of iterations, cheap on a Pi Zero.
+    the anchors' centroid or the last fix, clamped to the room, each range
+    weighted by 1/range_sigma(d) so a near anchor outvotes a far one.
+    Returns (x, y, rms_residual_m) - the rms is weighted, in units of sigma
+    times RANGE_SIGMA_A, so the old metre thresholds still read right - or
+    None with fewer than three usable ranges. Pure Python: four anchors, a
+    handful of iterations, cheap on a Pi Zero.
     """
     pts = []
     for ax, ay, d in ranges:
         if d is None or d != d:
             continue
         dp = (d * d - dz * dz) ** 0.5 if d > abs(dz) else 0.05
-        pts.append((ax, ay, dp))
+        pts.append((ax, ay, dp, RANGE_SIGMA_A / range_sigma(d)))
     if len(pts) < 3:
         return None
     x, y = guess if guess else (sum(p[0] for p in pts) / len(pts),
@@ -1092,10 +1179,10 @@ def solve_xy(ranges, w, h, dz=0.0, guess=None):
     for _ in range(25):
         jtj = [[0.0, 0.0], [0.0, 0.0]]
         jtr = [0.0, 0.0]
-        for ax, ay, dp in pts:
+        for ax, ay, dp, wt in pts:
             dx, dy = x - ax, y - ay
             r = max(1e-6, (dx * dx + dy * dy) ** 0.5)
-            gx, gy, res = dx / r, dy / r, r - dp
+            gx, gy, res = dx / r * wt, dy / r * wt, (r - dp) * wt
             jtj[0][0] += gx * gx; jtj[0][1] += gx * gy; jtj[1][1] += gy * gy
             jtr[0] += gx * res; jtr[1] += gy * res
         jtj[1][0] = jtj[0][1]
@@ -1108,8 +1195,8 @@ def solve_xy(ranges, w, h, dz=0.0, guess=None):
         y = min(max(y - sy, 0.0), h)
         if abs(sx) + abs(sy) < 1e-4:
             break
-    rms = (sum(((((x - ax) ** 2 + (y - ay) ** 2) ** 0.5) - dp) ** 2
-               for ax, ay, dp in pts) / len(pts)) ** 0.5
+    rms = (sum((((((x - ax) ** 2 + (y - ay) ** 2) ** 0.5) - dp) * wt) ** 2
+               for ax, ay, dp, wt in pts) / len(pts)) ** 0.5
     return x, y, rms
 
 
@@ -1119,7 +1206,19 @@ def solve_xy(ranges, w, h, dz=0.0, guess=None):
 # impossible (longer than the room's diagonal). Three defences, in order:
 # a per-(node, anchor) offset from calibration, the median of the last few
 # readings per anchor, and leave-one-out when four anchors disagree.
-RANGE_HIST_N = 5          # readings kept per (node, anchor) for the median
+RANGE_SIGMA_A = 0.3       # range error model, metres: sigma = A + B * d
+RANGE_SIGMA_B = 0.15
+RANGE_HIST_N = 12         # readings kept per (node, anchor): ~5 min at one visit per round
+RANGE_MIN_M = 1.0         # an ifft below this is the engine failing, not a place
+RANGE_Q = 0.25            # per-anchor statistic: multipath only ever reads long, so
+                          # a low quartile beats the median (P11 parked, 2026-11-05:
+                          # 8-10 m anchors read +2.3 m at the median, +0.2 at p25)
+PARKED_FRESH_S = 300      # range window once the tag has sat still...
+PARKED_SPAN_M = 1.0       # ...i.e. its shown fixes over PARKED_FOR_S stay within this
+PARKED_FOR_S = 120        # (and that history has to cover at least PARKED_MIN_S)
+PARKED_MIN_S = 90
+MOVE_M = 2.0              # short-window fix this far from the shown one, twice = it moved
+NEAR_M = 1.5              # calibration samples under this true range are near-field noise
 RANGE_SLACK_M = 1.0       # longer than the room's longest slant + this = damage
 LOO_RMS_M = 0.6           # above this with >= 4 anchors, try dropping one
 LOO_GAIN = 0.5            # ...and take the subset if it at least halves the rms
@@ -1181,46 +1280,121 @@ def _median(v):
     return None if n == 0 else (v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2)
 
 
-def calib_station_solve(sp, stations):
-    """Standing-under-the-anchors calibration for one tag.
+def _q(v, p):
+    """Linear-interpolated percentile, p in 0..1."""
+    v = sorted(v)
+    if not v:
+        return None
+    k = (len(v) - 1) * p
+    f = int(k)
+    c = min(f + 1, len(v) - 1)
+    return v[f] + (v[c] - v[f]) * (k - f)
 
-    `stations`: {anchor_stood_under: [(anchor_measured, metres), ...]}. The
-    tag's true position at each station is the anchor's own (x, y), so every
-    sample has a known true range. Per measured anchor the offset is the
-    median of (measured - true) over all stations - the tag+anchor bias
-    together, which is what the fix needs. Also the position error at each
-    station before and after, the number that says whether it helped."""
-    resid = {}
-    for under, samples in stations.items():
-        if under not in sp["anchors"]:
-            continue
-        ux, uy = sp["anchors"][under]
-        for aid, m in samples:
-            if aid in sp["anchors"] and m is not None:
-                resid.setdefault(aid, []).append(m - anchor_true_range(sp, aid, ux, uy))
-    offset_cm = {aid: int(round(_median(v) * 100)) for aid, v in resid.items() if v}
+
+def calib_station_solve(sp, stations, spots=None):
+    """Calibration of one tag from stations whose position is known: under an
+    anchor, or any spot given as (x, y).
+
+    `stations`: {station_key: [(anchor_measured, metres), ...]}, `spots`:
+    {station_key: (x, y)} (an anchor id keys its own position). Every sample
+    has a known true slant range, so the tag's error can be modelled:
+
+      measured = k * true + c          (one model per tag, fitted over all
+                                        stations and anchors - P11 read the
+                                        far anchors ~25 % long, the near one
+                                        right, 2026-11-05)
+      + per-anchor offset               (median residual, only when it makes
+                                        the leave-one-station-out error smaller)
+
+    Samples under NEAR_M true range are left out: standing under an anchor
+    puts that anchor in its near field, and that reading poisoned the
+    anchor's offset the first time round. Needs two stations; the scale is
+    fitted only when the true ranges span 3 m or more, else k = 1."""
+    anchors = sp["anchors"]
+    spots = dict(spots or {})
+    for aid, xy in anchors.items():
+        spots.setdefault(aid, xy)
     dz = sp["anchor_z"] - sp["tag_z"]
 
-    def station_err(apply):
+    pts = []                              # (station, anchor, true, measured)
+    for st, samples in stations.items():
+        if st not in spots:
+            continue
+        sx, sy = spots[st]
+        per = {}
+        for aid, m in samples:
+            if aid in anchors and m is not None and m >= RANGE_MIN_M:
+                per.setdefault(aid, []).append(m)
+        for aid, v in per.items():
+            tr = anchor_true_range(sp, aid, sx, sy)
+            if tr >= NEAR_M:
+                pts.append((st, aid, tr, _q(v, RANGE_Q)))
+
+    def fit(pts, scale):
+        xs = [p[2] for p in pts]
+        ys = [p[3] for p in pts]
+        k, c = 1.0, 0.0
+        if scale and len({p[0] for p in pts}) >= 2 and len(pts) >= 4 and max(xs) - min(xs) >= 3.0:
+            mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+            var = sum((x - mx) ** 2 for x in xs)
+            k = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / var
+            c = my - k * mx
+            if not 0.7 <= k <= 1.6:
+                k, c = 1.0, 0.0
+        if k == 1.0:
+            c = _median([y - x for x, y in zip(xs, ys)]) or 0.0
+        resid = {}
+        for st, aid, tr, m in pts:
+            resid.setdefault(aid, []).append((st, (m - c) / k - tr))
+        off = {aid: _median([r for _, r in v]) for aid, v in resid.items()
+               if len({st for st, _ in v}) >= 2}
+        return k, c, off
+
+    def station_err(pts_eval, k, c, off):
         errs = []
-        for under, samples in stations.items():
-            if under not in sp["anchors"]:
-                continue
-            per = {}
-            for aid, m in samples:
-                if aid in sp["anchors"] and m is not None:
-                    per.setdefault(aid, []).append(m - (offset_cm.get(aid, 0) / 100.0 if apply else 0))
-            rng = [(aid, *sp["anchors"][aid], _median(v)) for aid, v in per.items()]
+        for st in {p[0] for p in pts_eval}:
+            rng = [(aid, *anchors[aid], (m - c) / k - off.get(aid, 0.0))
+                   for s2, aid, tr, m in pts_eval if s2 == st]
             fix = solve_xy_robust(rng, sp["w"], sp["h"], dz, max_d=max_slant(sp))
             if fix:
-                ux, uy = sp["anchors"][under]
-                errs.append(((fix[0] - ux) ** 2 + (fix[1] - uy) ** 2) ** 0.5)
+                sx, sy = spots[st]
+                errs.append(((fix[0] - sx) ** 2 + (fix[1] - sy) ** 2) ** 0.5)
         return round(sum(errs) / len(errs), 2) if errs else None
 
-    return {"offset_cm": offset_cm,
-            "samples": {a: len(v) for a, v in resid.items()},
-            "stations_used": sorted(a for a in stations if a in sp["anchors"]),
-            "err_before_m": station_err(False), "err_after_m": station_err(True)}
+    def loso(scale, use_off):
+        errs = []
+        for st in {p[0] for p in pts}:
+            train = [p for p in pts if p[0] != st]
+            if not train:
+                continue
+            k, c, off = fit(train, scale)
+            e = station_err([p for p in pts if p[0] == st], k, c, off if use_off else {})
+            if e is not None:
+                errs.append(e)
+        return round(sum(errs) / len(errs), 2) if errs else None
+
+    # Four candidate models, simplest first; the one that predicts a
+    # station it was not fitted on best wins (ties go to the simpler one).
+    best = None
+    for scale, use_off in ((False, False), (False, True), (True, False), (True, True)):
+        e = loso(scale, use_off)
+        if e is not None and (best is None or e < best[0]):
+            best = (e, scale, use_off)
+    loso_err, scale, use_off = best if best else (None, False, False)
+    k, c, off = fit(pts, scale)
+    if not use_off:
+        off = {}
+    offset_cm = {aid: int(round(v * 100)) for aid, v in off.items()}
+    return {"model": {"k": round(k, 3), "c": round(c, 3)},
+            "offset_cm": offset_cm,
+            "offsets_used": use_off,
+            "scale_used": scale,
+            "samples": {aid: sum(1 for v in stations.values() for a2, _ in v if a2 == aid)
+                        for aid in {p[1] for p in pts}},
+            "stations_used": sorted(st for st in stations if st in spots),
+            "err_before_m": station_err(pts, 1.0, 0.0, {}),
+            "err_after_m": station_err(pts, k, c, off),
+            "loso_err_m": loso_err}
 
 
 def calib_anchor_solve(sp, pairs):
@@ -2443,9 +2617,10 @@ st.style.color=anyIn?'#ff7b72':'var(--fg)';
 const fmt=o=>Object.entries(o||{}).map(([k,v])=>`${esc(k)} ${v>0?'+':''}${v} cm`).join(' · ')||'없음';
 let h=`앵커 바이어스: ${fmt(c.bias_cm)}`;
 if(c.tag)h+=`<br>태그 ${esc(c.tag)} 오프셋: ${fmt(c.offset_cm)}`;
-if(c.active)h+=`<br><b>수집 중</b>: ${esc(c.tag)} @ ${esc(c.active.anchor)} 아래, ${c.active.left_s}초 남음`;
+if(c.active)h+=`<br><b>수집 중</b>: ${esc(c.tag)} @ ${esc(c.active.station)}, ${c.active.left_s}초 남음`;
+if(c.range_model)h+=`<br>거리 모델: 측정 = ${c.range_model.k} × 참값 ${c.range_model.c>=0?'+':''}${c.range_model.c} m`;
 const stn=Object.entries(c.stations||{}).filter(([k,v])=>v.n);if(stn.length)h+='<br>지점: '+stn.map(([k,v])=>`${esc(k)} ${v.n}개${v.done?' ✓':''}`).join(' · ');
-if(c.result)h+=`<br>위치 오차 ${c.result.err_before_m??'?'} m → ${c.result.err_after_m??'?'} m`;
+if(c.result)h+=`<br>위치 오차 ${c.result.err_before_m??'?'} m → ${c.result.err_after_m??'?'} m (지점 하나 빼고 검증 ${c.result.loso_err_m??'?'} m)`;
 const au=c.auto||{};if(au.left_s)h+=`<br><b>앵커 자동 보정 중</b>: ${au.left_s}초 남음, 앵커끼리 ${au.pairs}건`;
 else if(au.result)h+=`<br>자동 보정: ${au.result.error?esc(au.result.error):'앵커쌍 '+Object.keys(au.result.pairs||{}).length+'개'}`;
 cal.innerHTML=h;}
@@ -3871,11 +4046,13 @@ def make_handler(state, link, cfg):
                     with state._lock:
                         if self.path == "/calib/mark":
                             tag = str(req.get("tag", "")).strip().upper()
-                            anchor = str(req.get("anchor", "")).strip().upper()
-                            dur = max(10, min(300, int(req.get("dur_s", 60))))
+                            anchor = str(req.get("anchor", "")).strip().upper() or None
+                            dur = max(10, min(600, int(req.get("dur_s", 60))))
                             if not re.fullmatch(r"[A-Z][0-9A-F]{2}", tag):
                                 return self._json(400, {"error": "tag: a node id like P11"})
-                            until = state.calib_mark(tag, anchor, dur, now)
+                            x = float(req["x"]) if req.get("x") is not None else None
+                            y = float(req["y"]) if req.get("y") is not None else None
+                            until = state.calib_mark(tag, anchor, dur, now, x, y)
                             return self._json(200, {"ok": True, "until": until})
                         if self.path == "/calib/solve":
                             mode = str(req.get("mode", "stations"))
