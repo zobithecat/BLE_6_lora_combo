@@ -537,7 +537,11 @@ out:
 
 	static int consecutive_tx_failures;
 
-	if (err == -EAGAIN) {
+	/* Any failure counts, not only the TxDone timeout: a radio that came
+	 * up half-alive fails `lora_config` with -EIO instead, and no -EAGAIN
+	 * ever arrives to reboot it.
+	 */
+	if (err != 0) {
 		consecutive_tx_failures++;
 		if (consecutive_tx_failures >= TX_FAILURES_BEFORE_REBOOT) {
 			LOG_ERR("radio wedged (%d TX failures in a row) — rebooting",
