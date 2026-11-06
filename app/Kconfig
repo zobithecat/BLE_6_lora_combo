@@ -251,6 +251,27 @@ config APP_DASH_HISTORY
 	default 16
 	depends on APP_DASH
 
+config APP_CS_RAW
+	bool "Stream every CS procedure's raw tones to the phone (RAW characteristic)"
+	default y
+	depends on APP_DASH && BT_CHANNEL_SOUNDING
+	select CRC
+	help
+	  One record per Channel Sounding procedure - every tone's local and
+	  remote I/Q with both quality indicators, the RTT sum, the board's own
+	  distance estimates - queued in RAM and sent as GATT fragments while
+	  a phone is subscribed to the RAW characteristic (RAW_FORMAT.md).
+	  Nothing is recorded otherwise.
+
+config APP_CS_RAW_RING_BYTES
+	int "RAM ring for raw records (bytes)"
+	default 32768
+	depends on APP_CS_RAW
+	help
+	  About 1 KB per procedure. The slow tour makes ~2 a second, the
+	  always-connected mode ~20: size for a few seconds of phone link
+	  hiccup. Oldest records are dropped and counted when it overflows.
+
 config APP_TM_BEACON_S
 	int "!TM time beacon period (seconds, 0 = off)"
 	default 600
