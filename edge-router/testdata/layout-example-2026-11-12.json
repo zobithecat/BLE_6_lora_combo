@@ -1,0 +1,20 @@
+{
+ "note": "BLE 측위 시험 지점 배치도 2026-11-12 (예시값 - 실제 공간 실측 후 좌표를 고쳐 쓴다). 좌표 m, 중심 O (0,0). los: 앵커별 가시 여부.",
+ "anchors": [
+  {"id": "P14", "x": 0.0, "y": 5.0, "z": 1.2},
+  {"id": "P15", "x": -4.33, "y": -2.5, "z": 1.2},
+  {"id": "P16", "x": 4.33, "y": -2.5, "z": 1.2}
+ ],
+ "spots": {
+  "P1": {"x": 1.76, "y": 2.43, "z": 1.2, "ref_r_m": 3.0, "zone": "inner", "los": {"P14": true, "P15": true, "P16": true}},
+  "P2": {"x": -1.76, "y": 2.43, "z": 1.2, "ref_r_m": 3.0, "zone": "inner", "los": {"P14": true, "P15": true, "P16": true}},
+  "P3": {"x": -2.85, "y": -0.93, "z": 1.2, "ref_r_m": 3.0, "zone": "inner", "los": {"P14": true, "P15": true, "P16": true}},
+  "P4": {"x": 0.0, "y": -3.0, "z": 1.2, "ref_r_m": 3.0, "zone": "inner", "los": {"P14": true, "P15": false, "P16": true}},
+  "P5": {"x": 2.85, "y": -0.93, "z": 1.2, "ref_r_m": 3.0, "zone": "inner", "los": {"P14": true, "P15": false, "P16": true}},
+  "P6": {"x": 4.7, "y": 6.47, "z": 1.2, "ref_r_m": 8.0, "zone": "outer", "los": {"P14": true, "P15": true, "P16": true}},
+  "P7": {"x": -4.7, "y": 6.47, "z": 1.2, "ref_r_m": 8.0, "zone": "outer", "los": {"P14": true, "P15": true, "P16": true}},
+  "P8": {"x": -7.61, "y": -2.47, "z": 1.2, "ref_r_m": 8.0, "zone": "outer", "los": {"P14": true, "P15": true, "P16": false}},
+  "P9": {"x": 0.0, "y": -8.0, "z": 1.2, "ref_r_m": 8.0, "zone": "outer", "los": {"P14": false, "P15": false, "P16": false}},
+  "P10": {"x": 7.61, "y": -2.47, "z": 1.2, "ref_r_m": 8.0, "zone": "outer", "los": {"P14": false, "P15": false, "P16": false}}
+ }
+}

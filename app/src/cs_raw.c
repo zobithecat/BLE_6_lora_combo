@@ -74,7 +74,8 @@ static void ring_drop_oldest(void)
 
 /* ── Building ───────────────────────────────────────────────────────────── */
 
-void cs_raw_begin(const char *peer_id, uint16_t proc_counter, uint16_t visit, uint8_t csmode)
+void cs_raw_begin(const char *peer_id, uint16_t proc_counter, uint16_t visit, uint8_t csmode,
+		  uint16_t peer_serial)
 {
 	if (!atomic_get(&enabled)) {
 		rec_len = 0;
@@ -94,6 +95,7 @@ void cs_raw_begin(const char *peer_id, uint16_t proc_counter, uint16_t visit, ui
 	/* rec[23] n_tones, rec[24..33] chmap, rec[34..37] dropped, rec[38..39] hwm,
 	 * rec[40..47] rtt, rec[48..59] derived: at end
 	 */
+	sys_put_le16(peer_serial, &rec[60]);   /* v2; rec[62..63] reserved, zero */
 	rec_len = CS_RAW_HDR_LEN;
 	n_tones = 0;
 	memset(chmap, 0, sizeof(chmap));

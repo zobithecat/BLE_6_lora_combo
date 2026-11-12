@@ -11,8 +11,10 @@ All integers little-endian. Floats IEEE-754 binary32.
 
 Service: the phone link's NUS service (`6e400001-…`). New characteristic
 **RAW** `6e400004-b5a3-f393-e0a9-e50e24dcca9e`, notify only. Recording is
-on while the phone has notifications enabled on it (CCC); the queue is
-emptied when it unsubscribes. Record rate: slow tour ~2/s, fast mode
+on while the client has notifications enabled on it (CCC); the queue is
+emptied when it unsubscribes. **The client must also be subscribed to the
+JSON stream (TX `6e400003-…`)**: the board drains nothing to a link that has
+not subscribed there (`ble_dash_ready()`). Record rate: slow tour ~2/s, fast mode
 ~20/s, ~1 KB each.
 
 A record is split into fragments sized to the live MTU (ATT_MTU − 3 − 9):
@@ -33,18 +35,26 @@ record — **log the `seq`** (the board's `dropped` counter only covers its
 own ring). Concatenate payloads; verify the record CRC; append to the
 session file.
 
-## Record (version 1)
+## Record (version 2)
+
+Version 1 (PR #18) is the same without the last four header bytes (header
+length 60); parsers take the header length from the record.
+
+Who is who: `by` = the node that measured and recorded, the CS initiator;
+`peer` = the node it measured, the reflector. A tag touring anchors: `by`
+is the tag. The positioning test (anchors are initiators): `by` is the
+anchor and `peer` the mask.
 
 | off | size | field |
 |---|---|---|
 | 0 | u16 | magic `0x5243` ("CR") |
-| 2 | u8 | version = 1 |
-| 3 | u8 | header length = 60 |
+| 2 | u8 | version = 2 |
+| 3 | u8 | header length = 64 (60 in version 1) |
 | 4 | u16 | record length, header + tones + CRC |
-| 6 | char[4] | tag node id, NUL-padded ("P11") |
-| 10 | char[4] | anchor node id ("P14") |
+| 6 | char[4] | `by`: recording node id, NUL-padded ("P14") |
+| 10 | char[4] | `peer`: the node measured ("P11") |
 | 14 | u16 | CS procedure counter (controller's) |
-| 16 | u32 | tag uptime ms at record start |
+| 16 | u32 | recording node's uptime ms at record start |
 | 20 | u16 | visit number (links made since boot) |
 | 22 | u8 | csmode (0 off, 1 anchor, 2 dual, 3 tag) |
 | 23 | u8 | n_tones |
@@ -58,8 +68,22 @@ session file.
 | 48 | f32 | board `cs_de` ifft distance, m (NaN if none) |
 | 52 | f32 | board phase_slope distance, m |
 | 56 | f32 | board rtt distance, m |
-| 60 | 13 × n_tones | tones |
-| 60 + 13·n | u16 | CRC-16/CCITT-FALSE (init 0xFFFF) of bytes 0 … end−2 |
+| 60 | u16 | `peer_serial`: the reflector's visit serial for this link, 0xFFFF = none (v2) |
+| 62 | u16 | reserved, 0 (v2) |
+| hdr | 13 × n_tones | tones |
+| hdr + 13·n | u16 | CRC-16/CCITT-FALSE (init 0xFFFF) of bytes 0 … end−2 |
+
+### The visit serial
+
+A reflector counts the links it accepts and advertises the number of the
+next one as manufacturer data (`FF FF 'C' 'S' <u16 LE>`, next to its
+`CSR-<id>` name). The initiator that connects on that advertisement copies
+it into every record of that visit. When several initiators take turns on
+one reflector, the serial puts their separate files in one order without
+any shared clock: consecutive serials from the expected initiators are one
+fix ("bundle", `csraw.py --bundle`). The serial restarts at 0 when the
+reflector reboots; a capture session belongs to one reflector between
+reboots (`cs_collect.py` marks spots by serial range).
 
 Tone (13 B):
 
@@ -88,6 +112,28 @@ rise, left-null compensation, 3-point interpolation, distance =
 (idx + δ) · c / (2 · 512 · 1 MHz). `csraw.py --check` does this and compares
 with the record's `ifft` field; they must agree to float rounding. If they
 do not, the serialisation is wrong, not the physics.
+
+## Collecting from several initiators (positioning test)
+
+`edge-router/cs_collect.py` connects to every anchor's phone link from one
+computer, reassembles as above, writes `raw-<stamp>-<mask>-<anchor>.bin`
+per anchor and one sidecar `raw-<stamp>-<mask>.json`:
+
+```json
+{"format": 2, "node_id": "P11", "role": {"mask": "reflector", "anchors": "initiator"},
+ "anchors": [{"id": "P14", "x": 0.0, "y": 5.0, "z": 1.2}],
+ "offsets_cm": {"P14": {"offset_cm": 12, "visits": 10, "spread_cm": 20}},
+ "files": {"P14": {"name": "raw-…-P11-P14.bin", "records": 123, "sha256": "…",
+                   "dropped_seq": [], "bad_fragments": 0, "board_dropped": 0}},
+ "spots": [{"spot": "P3", "x": -2.85, "y": -0.93, "z": 1.2, "ref_r_m": 3.0,
+            "los": {"P14": true, "P15": true, "P16": true}, "heading_deg": 0,
+            "hold": "stand", "t0": "…", "t1": "…", "serial_from": 40, "serial_to": 55}]}
+```
+
+`node_id` is the mask (the sample under test). `offsets_cm` is per mask ×
+anchor: what that anchor reads long for that mask at a known distance
+(`csraw.py --calib`); the records themselves are never corrected.
+A spot covers the mask serials `serial_from … serial_to`.
 
 ## Session file
 

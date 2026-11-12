@@ -20,9 +20,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define CS_RAW_VERSION     1
+#define CS_RAW_VERSION     2
 #define CS_RAW_MAGIC       0x5243u          /* "CR" little-endian */
-#define CS_RAW_HDR_LEN     60
+#define CS_RAW_HDR_LEN     64
 #define CS_RAW_TONE_LEN    13
 #define CS_RAW_MAX_TONES   80               /* channel indices 0..79 */
 #define CS_RAW_MAX_REC     (CS_RAW_HDR_LEN + CS_RAW_MAX_TONES * CS_RAW_TONE_LEN + 2)
@@ -33,7 +33,8 @@
 #define CS_RAW_TONE_USED       BIT(2)       /* cs_de took it (both HIGH) */
 
 /* Start a record for one procedure. Discards an unfinished one. */
-void cs_raw_begin(const char *peer_id, uint16_t proc_counter, uint16_t visit, uint8_t csmode);
+void cs_raw_begin(const char *peer_id, uint16_t proc_counter, uint16_t visit, uint8_t csmode,
+		  uint16_t peer_serial);
 
 /* One tone (one antenna path) of a mode-2/3 step. */
 void cs_raw_tone(uint8_t channel, uint8_t mode, uint8_t ap_perm,

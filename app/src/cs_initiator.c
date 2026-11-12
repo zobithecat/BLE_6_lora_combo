@@ -141,6 +141,12 @@ static bool conn_is_mine(struct bt_conn *conn)
 static char pending_peer_id[NODE_ID_MAX_BYTES + 1] = "?";
 static char current_peer_id[NODE_ID_MAX_BYTES + 1] = "?";
 static uint16_t visit_no;   /* links made so far: tags a raw record's procedure to its visit */
+/* The reflector's visit serial from its advertisement (cs_reflector.c);
+ * 0xFFFF = it advertised none (older firmware).
+ */
+static uint16_t pending_peer_serial = 0xFFFF;
+static uint16_t current_peer_serial = 0xFFFF;
+static int64_t tour_holdoff_until_ms;
 
 /* The median at the moment a sweep visit ends — one result per visit, which
  * is what the LoRa/mesh uplinks report. A free-running 10 s timer reported
@@ -902,7 +908,8 @@ static void ranging_data_cb(struct bt_conn *conn, uint16_t ranging_counter, int 
 	memset(&m_cs_de_report, 0, sizeof(cs_de_report_t));
 	memset(m_n_iqs, 0, sizeof(m_n_iqs));
 #if defined(CONFIG_APP_CS_RAW)
-	cs_raw_begin(current_peer_id, ranging_counter, visit_no, (uint8_t)cs_ranging_mode());
+	cs_raw_begin(current_peer_id, ranging_counter, visit_no, (uint8_t)cs_ranging_mode(),
+		     current_peer_serial);
 #endif
 
 	bt_ras_rreq_rd_subevent_data_parse(&latest_peer_steps, &latest_local_steps, cs_config.role,
@@ -1162,6 +1169,7 @@ static void connected_cb(struct bt_conn *conn, uint8_t err)
 
 	connection = bt_conn_ref(conn);
 	strcpy(current_peer_id, pending_peer_id);
+	current_peer_serial = pending_peer_serial;
 	visit_no++;
 	/* Parsed by the edge daemon to attribute the distance lines that
 	 * follow until the next one of these.
@@ -1329,6 +1337,19 @@ static bool adv_name_cb(struct bt_data *data, void *user_data)
 	return false;
 }
 
+static bool adv_serial_cb(struct bt_data *data, void *user_data)
+{
+	uint16_t *out = user_data;
+
+	if (data->type == BT_DATA_MANUFACTURER_DATA && data->data_len == 6 &&
+	    data->data[0] == 0xFF && data->data[1] == 0xFF && data->data[2] == 'C' &&
+	    data->data[3] == 'S') {
+		*out = sys_get_le16(&data->data[4]);
+		return false;
+	}
+	return true;
+}
+
 static void scan_filter_match(struct bt_scan_device_info *device_info,
 			      struct bt_scan_filter_match *filter_match, bool connectable)
 {
@@ -1353,6 +1374,9 @@ static void scan_filter_match(struct bt_scan_device_info *device_info,
 	strcpy(pending_peer_id, "?");
 	net_buf_simple_save(device_info->adv_data, &st);
 	bt_data_parse(device_info->adv_data, adv_name_cb, pending_peer_id);
+	net_buf_simple_restore(device_info->adv_data, &st);
+	pending_peer_serial = 0xFFFF;
+	bt_data_parse(device_info->adv_data, adv_serial_cb, &pending_peer_serial);
 	net_buf_simple_restore(device_info->adv_data, &st);
 
 	tag_note_seen(pending_peer_id);
@@ -1908,6 +1932,18 @@ static void cs_initiator_thread(void *p1, void *p2, void *p3)
 		}
 #endif
 
+		/* Several initiators sharing one reflector (anchors measuring a
+		 * mask): after a visit, stay away long enough for the others to
+		 * have theirs, or the nearest one takes every turn.
+		 */
+		if (CONFIG_APP_CS_TOUR_HOLDOFF_S > 0 && touring()) {
+			int64_t left = tour_holdoff_until_ms - k_uptime_get();
+
+			if (left > 0) {
+				k_sleep(K_MSEC(left));
+			}
+		}
+
 		int ferr = scan_filters_apply();
 
 		if (ferr) {
@@ -1928,6 +1964,10 @@ static void cs_initiator_thread(void *p1, void *p2, void *p3)
 		LOG_INF("scanning for \"" CS_ADV_NAME_PREFIX "*\" reflectors");
 
 		err = session_run();
+		if (err == 0 && touring()) {
+			tour_holdoff_until_ms =
+				k_uptime_get() + CONFIG_APP_CS_TOUR_HOLDOFF_S * MSEC_PER_SEC;
+		}
 		if (err && err != -ENOTCONN && err != -ETIMEDOUT) {
 			LOG_WRN("ranging session ended (err %d)", err);
 			if (still_connected()) {

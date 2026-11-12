@@ -72,10 +72,22 @@ static char adv_name[sizeof(CS_ADV_NAME_PREFIX) + NODE_ID_MAX_BYTES];
 static const uint8_t ad_flags[] = { BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR };
 static const uint8_t ad_uuid[] = { BT_UUID_16_ENCODE(BT_UUID_RANGING_SERVICE_VAL) };
 
+/* Visit serial: counts the links this reflector has accepted, and rides in
+ * the advertisement as manufacturer data (0xFFFF "CS" <u16 LE>). Whoever
+ * connects on this advertisement reads it and writes it into its raw
+ * records (RAW_FORMAT.md, peer_serial) - so when several initiators take
+ * turns measuring one reflector, their separate recordings can be put in
+ * one order, and three consecutive serials from three anchors are one fix,
+ * without any clock in common.
+ */
+static uint16_t adv_serial;
+static uint8_t ad_mfg[] = { 0xFF, 0xFF, 'C', 'S', 0, 0 };
+
 static struct bt_data ad[] = {
 	BT_DATA(BT_DATA_FLAGS, ad_flags, sizeof(ad_flags)),
 	BT_DATA(BT_DATA_UUID16_ALL, ad_uuid, sizeof(ad_uuid)),
 	BT_DATA(BT_DATA_NAME_COMPLETE, adv_name, 0), /* length set at start */
+	BT_DATA(BT_DATA_MANUFACTURER_DATA, ad_mfg, sizeof(ad_mfg)),
 };
 
 /* After a full sweep visit, stay off the air for roughly one anchor cycle
@@ -298,6 +310,8 @@ static int advertising_start(void)
 				 node_cfg_node_id());
 
 		ad[2].data_len = (uint8_t)CLAMP(n, 0, (int)sizeof(adv_name) - 1);
+		ad_mfg[4] = (uint8_t)(adv_serial & 0xFF);
+		ad_mfg[5] = (uint8_t)(adv_serial >> 8);
 
 		err = bt_le_ext_adv_set_data(adv_set, ad, ARRAY_SIZE(ad), NULL, 0);
 		if (err) {
@@ -360,6 +374,8 @@ static void cs_reflector_thread(void *p1, void *p2, void *p3)
 		}
 
 		int64_t served_from_ms = k_uptime_get();
+
+		adv_serial++;   /* this link had the serial just advertised; the next gets a new one */
 
 		const struct bt_le_cs_set_default_settings_param default_settings = {
 			.enable_initiator_role = false,

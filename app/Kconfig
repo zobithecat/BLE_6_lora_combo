@@ -191,6 +191,16 @@ config APP_CS_ANCHOR_SET
 	  dual node that happens to advertise "CSR-<id>" - and starts from the
 	  list instead of discovering anchors first. Empty: any reflector.
 
+config APP_CS_TOUR_HOLDOFF_S
+	int "Touring: seconds to stay away from a reflector just measured"
+	default 0
+	help
+	  For several initiators sharing one reflector (the positioning test:
+	  three anchors measure one mask in turn). After a completed visit the
+	  node does not scan again for this long, so the others get the
+	  reflector before it does. About 1.6 x one visit cycle keeps a stable
+	  rotation with three. 0: scan again at once (a tag touring anchors).
+
 config APP_CS_ANCHOR
 	bool "Room anchor: reflect only, except during a calibration window"
 	default n
