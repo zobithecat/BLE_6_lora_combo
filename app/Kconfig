@@ -255,8 +255,18 @@ config APP_TM_BEACON_S
 	int "!TM time beacon period (seconds, 0 = off)"
 	default 600
 	help
-	  PROTOCOL.md §5 v1.25. Sent only once the phone has set the clock
-	  (dashboard TIME verb, BLE_LINK v1.3). Beacon-class under §8a, ttl 3.
+	  PROTOCOL.md §5 v1.25. Sent only once something has set the clock.
+	  This is the period for a phone-set (P) or relayed (R) clock; a direct
+	  one (G, N) uses APP_TM_BEACON_DIRECT_S. Beacon-class under §8a, ttl 3.
+
+config APP_TM_BEACON_DIRECT_S
+	int "!TM period for a direct clock, G or N (seconds, 0 = off)"
+	default 300
+	help
+	  PROTOCOL.md §5 v1.31: a node whose clock is direct and disciplined -
+	  the host's NTP pushed over serial (pager time, source N), or GNSS -
+	  beacons faster, so a node that boots nearby has the time within five
+	  minutes. Never below 300 s (spec MUST). Plus 0-10 s jitter.
 
 config APP_CS_LORA_REPORT_INTERVAL_S
 	int "CS measurement report interval over LoRa (seconds, 0 = off)"

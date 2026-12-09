@@ -958,7 +958,12 @@ static void handle_command(const char *cmd)
 	} else if (strncmp(cmd, "TIME ", 5) == 0) {
 		long long e = strtoll(cmd + 5, NULL, 10);
 
-		if (app_time_set(e, APP_TIME_SRC_PHONE) != 0) {
+		int terr = app_time_set(e, APP_TIME_SRC_PHONE);
+
+		/* -EALREADY: the host's NTP clock is fresher and outranks the
+		 * phone (PROTOCOL §5 v1.31) - kept, and nothing is said.
+		 */
+		if (terr != 0 && terr != -EALREADY) {
 			send_err("TIME <unix seconds>");
 		}
 	} else if (strncmp(cmd, "CSCAL", 5) == 0) {

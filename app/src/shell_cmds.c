@@ -10,6 +10,7 @@
  */
 
 #include "amsg.h"
+#include "app_time.h"
 #include "app_probe.h"
 #include "cs_ranging.h"
 #include "lora_link.h"
@@ -319,6 +320,57 @@ static int cmd_beacon(const struct shell *sh, size_t argc, char **argv)
 
 	lora_link_beacon_now();
 	shell_print(sh, "beacon queued for the next housekeeping tick");
+	return 0;
+}
+
+/* pager time [<epoch_s> [G|N|P]] - PROTOCOL §5 v1.31 host clock. The edge
+ * router's Pi pushes its NTP time here (source N) on link-up, at every board
+ * boot and hourly; a set queues one !TM at once (60 s cap). Without
+ * arguments: "<epoch> <src> <age_s>", or "-" when no clock is set.
+ */
+static int cmd_time(const struct shell *sh, size_t argc, char **argv)
+{
+	if (argc < 2) {
+		int64_t e;
+		char src;
+		uint32_t age;
+
+		if (app_time_get(&e, &src, &age)) {
+			shell_print(sh, "%lld %c %u", (long long)e, src, (unsigned int)age);
+		} else {
+			shell_print(sh, "-");
+		}
+		return 0;
+	}
+
+	char *end;
+	long long e = strtoll(argv[1], &end, 10);
+	char src = APP_TIME_SRC_NTP;
+
+	if (end == argv[1] || *end != '\0') {
+		shell_error(sh, "time: <epoch_s> must be Unix seconds");
+		return -EINVAL;
+	}
+	if (argc > 2) {
+		if (strlen(argv[2]) != 1 || strchr("GNP", argv[2][0]) == NULL) {
+			shell_error(sh, "time: source must be G, N or P");
+			return -EINVAL;
+		}
+		src = argv[2][0];
+	}
+
+	int err = app_time_set((int64_t)e, src);
+
+	if (err == -EALREADY) {
+		shell_print(sh, "time: kept - a better clock was set less than %d s ago",
+			    APP_TIME_KEEP_S);
+		return 0;
+	}
+	if (err) {
+		shell_error(sh, "time: refused (%d) - outside 2024-01-01 .. 2100-01-01", err);
+		return err;
+	}
+	shell_print(sh, "time set: %lld %c", e, src);
 	return 0;
 }
 
@@ -785,6 +837,8 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_pager,
 	SHELL_CMD(rssi, NULL, "Signal strength of the last received packet", cmd_rssi),
 	SHELL_CMD(rf, NULL, "Compiled LoRa PHY parameters and airtimes", cmd_rf),
 	SHELL_CMD(beacon, NULL, "Send a beacon now", cmd_beacon),
+	SHELL_CMD_ARG(time, NULL, "Wall clock: time [<epoch_s> [G|N|P]] (default N; §5 v1.31)",
+		      cmd_time, 1, 2),
 	SHELL_CMD_ARG(hold, NULL, "Defer HB/CS beacons <ms> (v1.15 §8a stream yield)",
 		      cmd_hold, 2, 0),
 	SHELL_CMD(cs, NULL, "Channel Sounding status and distance", cmd_cs),

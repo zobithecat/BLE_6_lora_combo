@@ -306,6 +306,11 @@ static void tm_thread(void *p1, void *p2, void *p3)
 	int64_t last_tx_ms = -300000;
 	int64_t next_ms = INT64_MAX;
 
+	BUILD_ASSERT(CONFIG_APP_TM_BEACON_S == 0 || CONFIG_APP_TM_BEACON_S >= 300,
+		     "PROTOCOL §5: !TM never below 300 s");
+	BUILD_ASSERT(CONFIG_APP_TM_BEACON_DIRECT_S == 0 || CONFIG_APP_TM_BEACON_DIRECT_S >= 300,
+		     "PROTOCOL §5: !TM never below 300 s");
+
 	while (true) {
 		k_sleep(K_SECONDS(1));
 
@@ -318,15 +323,21 @@ static void tm_thread(void *p1, void *p2, void *p3)
 			} else {
 				next_ms = MIN(next_ms, last_tx_ms + 60000);
 			}
-		} else if (CONFIG_APP_TM_BEACON_S > 0 && now >= next_ms) {
+		} else if (now >= next_ms) {
 			due = true;
 		}
 		if (!due) {
 			continue;
 		}
+		/* §5 v1.31: 300 s for a direct clock (G, N), 600 s otherwise */
+		char src = APP_TIME_SRC_NONE;
+
+		(void)app_time_get(NULL, &src, NULL);
+		int32_t period_s = app_time_src_direct(src) ? CONFIG_APP_TM_BEACON_DIRECT_S
+							    : CONFIG_APP_TM_BEACON_S;
+
 		/* §8a: a beacon yields to announced streams, at most one own period. */
-		if (lora_link_beacon_deferred(now, last_tx_ms,
-					      (int32_t)MAX(CONFIG_APP_TM_BEACON_S, 60) * 1000)) {
+		if (lora_link_beacon_deferred(now, last_tx_ms, (int32_t)MAX(period_s, 60) * 1000)) {
 			next_ms = now + 5000;
 			continue;
 		}
@@ -339,10 +350,9 @@ static void tm_thread(void *p1, void *p2, void *p3)
 		}
 		if (lora_link_send_line_ttl(line, RELAY_TTL_MESH) == 0) {
 			last_tx_ms = k_uptime_get();
-			next_ms = CONFIG_APP_TM_BEACON_S > 0
-					  ? last_tx_ms + (int64_t)CONFIG_APP_TM_BEACON_S * 1000 +
-						    sys_rand32_get() % 10000
-					  : INT64_MAX;
+			next_ms = period_s > 0 ? last_tx_ms + (int64_t)period_s * 1000 +
+							 sys_rand32_get() % 10000
+					       : INT64_MAX;
 			LOG_INF("sent %s", line);
 		} else {
 			next_ms = now + 10000;

@@ -15,12 +15,41 @@ static int64_t time_uptime_at_set; /* k_uptime_get() then, ms */
 static char time_src = APP_TIME_SRC_NONE;
 static atomic_t beacon_now;
 
+static int src_rank(char src)
+{
+	switch (src) {
+	case APP_TIME_SRC_GNSS:
+		return 3;
+	case APP_TIME_SRC_NTP:
+		return 2;
+	case APP_TIME_SRC_PHONE:
+		return 1;
+	case APP_TIME_SRC_RELAY:
+		return 0;
+	default:
+		return -1;
+	}
+}
+
+bool app_time_src_direct(char src)
+{
+	return src == APP_TIME_SRC_GNSS || src == APP_TIME_SRC_NTP;
+}
+
 int app_time_set(int64_t epoch_s, char src)
 {
 	if (epoch_s < 1704067200LL || epoch_s > 4102444800LL) { /* 2024-01-01 .. 2100-01-01 */
 		return -EINVAL;
 	}
+	if (src_rank(src) < 0) {
+		return -EINVAL;
+	}
 	k_mutex_lock(&time_mtx, K_FOREVER);
+	if (time_valid && src_rank(src) < src_rank(time_src) &&
+	    k_uptime_get() - time_uptime_at_set < (int64_t)APP_TIME_KEEP_S * 1000) {
+		k_mutex_unlock(&time_mtx);
+		return -EALREADY;
+	}
 	time_valid = true;
 	time_epoch_at_set = epoch_s;
 	time_uptime_at_set = k_uptime_get();

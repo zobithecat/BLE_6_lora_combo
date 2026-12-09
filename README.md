@@ -94,7 +94,7 @@ CS 링크와 폰 링크는 identity와 역할로 구분한다 — initiator 쪽�
 | --- | --- |
 | `GET` `MSG <text>` `ID <name>` `BCN` | Profile B 그대로 (`BCN` = HB 즉시, `MSG`는 `[이름] ` 접두 후 송신) |
 | **`CSCAL <true_m>` / `CSCAL clear`** | **CS 거리 보정.** 두 노드를 아는 거리(1 m)에 두고 방문이 2회 이상 끝난 뒤 보내면, 최근 120 s 동안 그 피어에게 잰 raw ifft의 중앙값 − 참값을 cm로 settings(ZMS)에 저장하고 이후 모든 ifft/phase-slope에서 뺀다(rtt는 그대로). `t:"cfg"`로 `cs_cal_cm`·`samples`·`peer` 응답. reflector는 재지 않으므로 `err` — 셸은 `pager cscal <m>|clear|show` |
-| **`TIME <epoch_s>`** | 폰의 시계. `epoch − uptime`으로 기억해 `st.time`에 보이고 `!TM`(PROTOCOL v1.25)으로 600 s마다 + 설정 직후 1회 방송 (`src=P`) |
+| **`TIME <epoch_s>`** | 폰의 시계. `epoch − uptime`으로 기억해 `st.time`에 보이고 `!TM`(PROTOCOL v1.25)으로 600 s마다 + 설정 직후 1회 방송 (`src=P`). 호스트가 넣은 `N` 시계가 7200 s 안쪽이면 무시한다(v1.31) |
 | **`NODEID <id>`** | 라우팅 id 저장 (`[A-Z][0-9A-F]{2}`, 재부팅 후 BLE 이름·메시 주소 반영) |
 | **`RELAY 1` / `RELAY 0`** | **LoRa 릴레이 역할**(기본 꺼짐). 켜면 §4 문법을 통과한 새 프레임 중 ttl > 1인 것을 src·pktid 그대로 ttl − 1로 재전송 — 재전송마다 CAD(LBT, 비지속 백오프), 사전 대기 없음(§8), 내 `[SOF]`…`[EOF]` 중엔 대기(§5), 5 s 넘게 밀린 건 버림. settings(ZMS) 저장·즉시 적용. 응답 `t:"cfg"` `relay`, `hello.relay`, `st.relay`·`st.fwd`. 셸 `pager relay on\|off` |
 | **`TTL <1-3>`** | 이 노드가 **내보내는** 프레임의 ttl 상한(기본 3, 저장·즉시 적용). `min(요청, 상한)` — HB와 더 낮은 응답 ttl은 그대로, 재전송은 언제나 받은 ttl − 1. 3이 상한: 받는 쪽이 ttl > 3을 손상으로 버린다(§4). 응답 `t:"cfg"` `ttl`, `hello.ttl`·`st.ttl`. 셸 `pager ttl n` |
@@ -195,6 +195,7 @@ screen /dev/tty.usbserial-XXXX 115200
 | `pager rf` | 컴파일된 PHY 파라미터와 페이로드별 ToA |
 | `pager cs` | Channel Sounding 상태와 세 가지 거리 추정치 |
 | `pager beacon` | 비컨 즉시 송신 |
+| `pager time [<epoch_s> [G\|N\|P]]` | 벽시계 조회/설정 (PROTOCOL v1.31). 출처 기본 `N`, 설정 직후 `!TM` 1회. 인자 없으면 `epoch src age`, 없으면 `-`. 엣지 라우터 Pi가 NTP 동기 중일 때만 링크 연결·보드 부팅·매시간 넣는다. `G`/`N` 시계는 `!TM`을 300 s마다, `P`/`R`은 600 s마다 |
 | `pager cfg node-id [<id>]` | 메시 노드 주소 조회/설정 (NVS 영속) |
 | `pager cfg sender-id [<id>]` | 표시 이름 조회/설정 |
 
