@@ -65,6 +65,9 @@ static float raw_ifft_min(void);
 #include <bluetooth/services/ras.h>
 
 #include <zephyr/logging/log.h>
+#if defined(CONFIG_APP_CS_RAW)
+#include "cs_raw.h"
+#endif
 LOG_MODULE_REGISTER(cs_initiator, CONFIG_APP_LOG_LEVEL);
 
 #define CS_THREAD_STACK_SIZE 4096
@@ -137,6 +140,7 @@ static bool conn_is_mine(struct bt_conn *conn)
 #define CS_ADV_NAME_PREFIX "CSR-"
 static char pending_peer_id[NODE_ID_MAX_BYTES + 1] = "?";
 static char current_peer_id[NODE_ID_MAX_BYTES + 1] = "?";
+static uint16_t visit_no;   /* links made so far: tags a raw record's procedure to its visit */
 
 /* The median at the moment a sweep visit ends — one result per visit, which
  * is what the LoRa/mesh uplinks report. A free-running 10 s timer reported
@@ -763,6 +767,50 @@ static void extract_rtt_timings(cs_de_report_t *p_report,
 	p_report->rtt_count++;
 }
 
+#if defined(CONFIG_APP_CS_RAW)
+/* Raw record: every tone of a mode-2/3 step as reported, whatever its
+ * quality (extract_pcts above keeps only the HIGH/HIGH ones - the record is
+ * for seeing what it threw away).
+ */
+static void raw_tones(const cs_de_report_t *p_report, uint8_t channel, uint8_t mode,
+		      uint8_t antenna_permutation_index,
+		      const struct bt_hci_le_cs_step_data_tone_info *local_tone_info,
+		      const struct bt_hci_le_cs_step_data_tone_info *remote_tone_info)
+{
+	for (uint8_t tone_index = 0; tone_index < p_report->n_ap; tone_index++) {
+		struct bt_le_cs_iq_sample l =
+			bt_le_cs_parse_pct(local_tone_info[tone_index].phase_correction_term);
+		struct bt_le_cs_iq_sample r =
+			bt_le_cs_parse_pct(remote_tone_info[tone_index].phase_correction_term);
+
+		cs_raw_tone(channel, mode, antenna_permutation_index, l.i, l.q, r.i, r.q,
+			    local_tone_info[tone_index].quality_indicator,
+			    remote_tone_info[tone_index].quality_indicator);
+	}
+}
+
+static void raw_rtt(const cs_de_report_t *p_report,
+		    const struct bt_hci_le_cs_step_data_mode_1 *local_rtt_data,
+		    const struct bt_hci_le_cs_step_data_mode_1 *peer_rtt_data)
+{
+	bool usable = local_rtt_data->packet_quality_aa_check ==
+			      BT_HCI_LE_CS_PACKET_QUALITY_AA_CHECK_SUCCESSFUL &&
+		      peer_rtt_data->packet_quality_aa_check ==
+			      BT_HCI_LE_CS_PACKET_QUALITY_AA_CHECK_SUCCESSFUL &&
+		      local_rtt_data->tod_toa_reflector != BT_HCI_LE_CS_TIME_DIFFERENCE_NOT_AVAILABLE &&
+		      peer_rtt_data->tod_toa_reflector != BT_HCI_LE_CS_TIME_DIFFERENCE_NOT_AVAILABLE;
+	int32_t half_ns = (p_report->role == BT_CONN_LE_CS_ROLE_INITIATOR)
+				  ? local_rtt_data->toa_tod_initiator - peer_rtt_data->tod_toa_reflector
+				  : peer_rtt_data->toa_tod_initiator - local_rtt_data->tod_toa_reflector;
+
+	cs_raw_rtt(half_ns, usable, (int8_t)local_rtt_data->packet_rssi,
+		   (int8_t)peer_rtt_data->packet_rssi);
+}
+#else
+#define raw_tones(...) do { } while (0)
+#define raw_rtt(...)   do { } while (0)
+#endif
+
 static bool process_ranging_header(struct ras_ranging_header *ranging_header, void *user_data)
 {
 	cs_de_report_t *p_report = (cs_de_report_t *)user_data;
@@ -788,10 +836,15 @@ static bool process_step_data(struct bt_le_cs_subevent_step *local_step,
 		extract_pcts(p_report, local_step->channel - CHANNEL_INDEX_OFFSET,
 			     local_step_data->antenna_permutation_index,
 			     local_step_data->tone_info, peer_step_data->tone_info);
+		raw_tones(p_report, local_step->channel, local_step->mode,
+			  local_step_data->antenna_permutation_index,
+			  local_step_data->tone_info, peer_step_data->tone_info);
 	} else if (local_step->mode == BT_HCI_OP_LE_CS_MAIN_MODE_1) {
 		extract_rtt_timings(p_report,
 				    (struct bt_hci_le_cs_step_data_mode_1 *)local_step->data,
 				    (struct bt_hci_le_cs_step_data_mode_1 *)peer_step->data);
+		raw_rtt(p_report, (const struct bt_hci_le_cs_step_data_mode_1 *)local_step->data,
+			(const struct bt_hci_le_cs_step_data_mode_1 *)peer_step->data);
 	} else if (local_step->mode == BT_HCI_OP_LE_CS_MAIN_MODE_3) {
 		struct bt_hci_le_cs_step_data_mode_3 *local_step_data =
 			(struct bt_hci_le_cs_step_data_mode_3 *)local_step->data;
@@ -805,6 +858,11 @@ static bool process_step_data(struct bt_le_cs_subevent_step *local_step,
 		extract_rtt_timings(p_report,
 				    (struct bt_hci_le_cs_step_data_mode_1 *)local_step_data,
 				    (struct bt_hci_le_cs_step_data_mode_1 *)peer_step_data);
+		raw_tones(p_report, local_step->channel, local_step->mode,
+			  local_step_data->antenna_permutation_index,
+			  local_step_data->tone_info, peer_step_data->tone_info);
+		raw_rtt(p_report, (const struct bt_hci_le_cs_step_data_mode_1 *)local_step_data,
+			(const struct bt_hci_le_cs_step_data_mode_1 *)peer_step_data);
 	}
 
 	return true;
@@ -843,6 +901,9 @@ static void ranging_data_cb(struct bt_conn *conn, uint16_t ranging_counter, int 
 
 	memset(&m_cs_de_report, 0, sizeof(cs_de_report_t));
 	memset(m_n_iqs, 0, sizeof(m_n_iqs));
+#if defined(CONFIG_APP_CS_RAW)
+	cs_raw_begin(current_peer_id, ranging_counter, visit_no, (uint8_t)cs_ranging_mode());
+#endif
 
 	bt_ras_rreq_rd_subevent_data_parse(&latest_peer_steps, &latest_local_steps, cs_config.role,
 					   process_ranging_header, NULL, process_step_data,
@@ -868,7 +929,17 @@ static void ranging_data_cb(struct bt_conn *conn, uint16_t ranging_counter, int 
 
 	k_sem_give(&sem_local_steps);
 
-	if (cs_de_calc(&m_cs_de_report) != CS_DE_QUALITY_OK) {
+	cs_de_quality_t quality = cs_de_calc(&m_cs_de_report);
+
+#if defined(CONFIG_APP_CS_RAW)
+	/* The record goes out whatever the estimator thought of it: a
+	 * procedure cs_de rejected is exactly one worth looking at.
+	 */
+	cs_raw_end(m_cs_de_report.distance_estimates[0].ifft,
+		   m_cs_de_report.distance_estimates[0].phase_slope,
+		   m_cs_de_report.distance_estimates[0].rtt);
+#endif
+	if (quality != CS_DE_QUALITY_OK) {
 		return;
 	}
 
@@ -1091,6 +1162,7 @@ static void connected_cb(struct bt_conn *conn, uint8_t err)
 
 	connection = bt_conn_ref(conn);
 	strcpy(current_peer_id, pending_peer_id);
+	visit_no++;
 	/* Parsed by the edge daemon to attribute the distance lines that
 	 * follow until the next one of these.
 	 */
