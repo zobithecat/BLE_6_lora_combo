@@ -25,6 +25,7 @@ import queue
 from collections import deque
 import re
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -120,6 +121,11 @@ PATTERNS = [
     ("boot",
      re.compile(r"\*\*\* Booting nRF Connect SDK ([^*]+?) \*\*\*"),
      lambda m: {"ncs": m[1].strip()}),
+    # The board's own !TM beacon (main.c tm_thread logs every one it sends):
+    # our clock on air, for the frame log and our own row in /status clocks.
+    ("tm_tx",
+     re.compile(r"I: sent (!TM\t.+)$"),
+     lambda m: {"text": m[1]}),
     ("sys_applied",
      re.compile(r"I: sweep retuned: (\d+) s connected / (\d+) s mesh gap"),
      lambda m: {"connected_s": int(m[1]), "gap_s": int(m[2])}),
@@ -270,6 +276,11 @@ class State:
         # PROTOCOL v1.24-v1.27 planes (2026-10-19)
         self.positions = {}        # id -> !POS row + arrival
         self.clocks = {}           # id -> !TM row + arrival
+        # PROTOCOL §5 v1.31 host clock: when to push our NTP time to the
+        # board next (set by port_open / boot), and what the last push did.
+        self.clock_push_due = None
+        self.clock_push = {"last_ts": None, "last_epoch": None, "synced": None,
+                           "pushes": 0, "skipped": 0, "error": None}
         self.probes = deque(maxlen=400)   # !TX rows heard (CSV export)
         self.sos = {}              # "id/alarm" -> !SOS row, copies counted
         self.amsgs = []            # ring: addressed messages heard / sent
@@ -903,6 +914,16 @@ class State:
             if t == "boot":
                 self.board_boots += 1
                 self.cs_connected = False
+                # The board's clock lives in RAM: hand it ours again.
+                self.clock_push_due = time.monotonic()
+            elif t == "port_open":
+                self.clock_push_due = time.monotonic()
+            elif t == "tm_tx":
+                self.note_frame("tx", ev["text"], ttl=3)
+                r = parse_tm(ev["text"])
+                if r and r["epoch"]:
+                    self.clocks[r["id"]] = dict(r, rssi=None, snr=None, hops=0, ts=now,
+                                                offset_s=round(r["epoch"] - now), own=True)
             elif t == "cs_distance":
                 self.cs_connected = True
                 self.last_distance = {"ifft": ev["ifft"], "phase_slope": ev["phase_slope"],
@@ -1110,6 +1131,7 @@ class State:
                 "lora_messages": self.lora_messages,
                 "positions": self.positions,
                 "clocks": self.clocks,
+                "clock_push": dict(self.clock_push),
                 "probes": list(self.probes)[-60:],
                 "probe_count": len(self.probes),
                 "sos": self.sos,
@@ -2972,7 +2994,7 @@ const tt=document.getElementById('tmtab');const tmE=Object.values(d.clocks||{});
 tt.innerHTML='<tr><th>노드</th><th>노드 시계 (수신 시점)</th><th>출처</th><th>동기 나이</th><th>tz</th><th>이 Pi와 차이</th><th>수신</th></tr>';
 if(!tmE.length)tt.innerHTML+='<tr><td colspan=7 style="color:var(--dim)">들린 시계 없음</td></tr>';
 for(const c of tmE.sort((a,b)=>b.ts-a.ts)){const srcN={G:'GNSS',N:'NTP',P:'폰',R:'중계'}[c.src]||c.src;
-tt.innerHTML+=`<tr><td><b>${esc(c.id)}</b></td><td>${new Date(c.epoch*1e3).toLocaleString('ko-KR')}</td><td>${esc(srcN)}</td><td>${c.age_s!=null?c.age_s+' s':'—'}</td><td>${esc(c.tz)}</td><td>${c.offset_s>0?'+':''}${c.offset_s} s</td><td>${age(c.ts)}</td></tr>`;}
+tt.innerHTML+=`<tr><td><b>${esc(c.id)}</b>${c.own?' <span style="color:var(--dim)">(이 노드)</span>':''}</td><td>${new Date(c.epoch*1e3).toLocaleString('ko-KR')}</td><td>${esc(srcN)}</td><td>${c.age_s!=null?c.age_s+' s':'—'}</td><td>${esc(c.tz)}</td><td>${c.offset_s>0?'+':''}${c.offset_s} s</td><td>${age(c.ts)}</td></tr>`;}
 const prb=d.probes||[];const ps=document.getElementById('probesum');const ptab=document.getElementById('probetab');
 if(!prb.length){ps.textContent='아직 없음';ptab.innerHTML='';}else{
 const runs={};for(const p of prb){const k=p.src+'/'+p.run;const r=runs[k]=runs[k]||{src:p.src,run:p.run,n:0,maxseq:0,rssi:[],last:0};r.n++;r.maxseq=Math.max(r.maxseq,p.seq||0);if(p.rssi!=null)r.rssi.push(p.rssi);r.last=Math.max(r.last,p.ts);}
@@ -3770,6 +3792,90 @@ def gopher_broadcast(state, link, cfg, force=False, req_ttl=None):
 REPEAT_MIN_INTERVAL_S = 15   # each chat send costs ~4-5 s of air ([SOF]+chunks+[EOF])
 
 
+# ── Host clock (PROTOCOL §5 v1.31) ───────────────────────────────────────────
+#
+# The board's wall clock comes from outside and lives in RAM. This Pi keeps
+# NTP all day, so it hands the board its time (`pager time <epoch> N`) when
+# the serial link opens, after every board boot, and hourly - and only while
+# its own clock is synchronised: a host that does not know the time says
+# nothing, as a node does. The board then beacons !TM every 300 s.
+
+CLOCK_PUSH_PERIOD_S = 3600
+CLOCK_PUSH_SETTLE_S = 3     # after port_open / boot: let the shell come up
+CLOCK_PUSH_RETRY_S = 60     # while this host is not synchronised
+
+
+def host_clock_synced():
+    """True when this machine's clock is NTP-synchronised, False when it is
+    not, None when neither timedatectl nor chrony could tell."""
+    try:
+        out = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+                             capture_output=True, text=True, timeout=5)
+        v = out.stdout.strip().lower()
+        if out.returncode == 0 and v in ("yes", "no"):
+            return v == "yes"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        out = subprocess.run(["chronyc", "tracking"], capture_output=True, text=True,
+                             timeout=5)
+        if out.returncode == 0:
+            m = re.search(r"^Leap status\s*:\s*(.+)$", out.stdout, re.M)
+            if m:
+                return m[1].strip() == "Normal"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def clock_push_step(state, link, now, synced=None, wall=None):
+    """One decision: push now or not. Returns the command sent, or None.
+    now is time.monotonic(); synced/wall are injectable for tests."""
+    with state._lock:
+        due = state.clock_push_due
+        last = state.clock_push["last_ts"]
+    want = (due is not None and now - due >= CLOCK_PUSH_SETTLE_S) or \
+           (due is None and last is not None and now - last >= CLOCK_PUSH_PERIOD_S) or \
+           (due is None and last is None and state.port_connected)
+    if not want:
+        return None
+    if synced is None:
+        synced = host_clock_synced()
+    epoch = int(wall if wall is not None else time.time())
+    with state._lock:
+        state.clock_push["synced"] = synced
+        state.clock_push_due = None
+        if not synced:
+            # Unsynced (or unknown): stay quiet and look again in a minute -
+            # a Pi with no RTC boots unsynced and gets NTP a little later.
+            state.clock_push["skipped"] += 1
+            state.clock_push_due = now + CLOCK_PUSH_RETRY_S - CLOCK_PUSH_SETTLE_S
+            return None
+    cmd = f"pager time {epoch} N"
+    try:
+        link.slow_send(cmd)
+    except Exception as e:
+        with state._lock:
+            state.clock_push["error"] = str(e)
+            state.clock_push_due = now      # try again once the port is back
+        return None
+    with state._lock:
+        state.clock_push.update(last_ts=now, last_epoch=epoch, error=None,
+                                pushes=state.clock_push["pushes"] + 1)
+    return cmd
+
+
+def clock_push_thread(state, link):
+    while True:
+        time.sleep(1)
+        try:
+            cmd = clock_push_step(state, link, time.monotonic())
+            if cmd:
+                print(f"clock: {cmd}", flush=True)
+        except Exception as e:
+            print(f"clock: push failed ({e})", flush=True)
+
+
 def repeat_thread(state, link):
     """Repeating LoRa chat broadcast: one slot, configured via POST /repeat.
     Volatile — a daemon restart clears it."""
@@ -4538,6 +4644,7 @@ def main():
 
     threading.Thread(target=baro_thread, args=(state, cfg), daemon=True).start()
     threading.Thread(target=repeat_thread, args=(state, link), daemon=True).start()
+    threading.Thread(target=clock_push_thread, args=(state, link), daemon=True).start()
     _am = cache_load(state, "amsg.json")
     if isinstance(_am, dict):
         state.amsg_mid = int(_am.get("mid", 0))
