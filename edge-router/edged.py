@@ -126,6 +126,11 @@ PATTERNS = [
     ("tm_tx",
      re.compile(r"I: sent (!TM\t.+)$"),
      lambda m: {"text": m[1]}),
+    # The board's answer to our `pager time` (shell_cmds.c cmd_time): taken
+    # or kept (it holds a better clock) both mean the push arrived.
+    ("time_ack",
+     re.compile(r"^time(?: set: (\d+) ([GNP])|: kept\b)"),
+     lambda m: {"epoch": int(m[1]) if m[1] else None, "src": m[2]}),
     ("sys_applied",
      re.compile(r"I: sweep retuned: (\d+) s connected / (\d+) s mesh gap"),
      lambda m: {"connected_s": int(m[1]), "gap_s": int(m[2])}),
@@ -279,8 +284,11 @@ class State:
         # PROTOCOL §5 v1.31 host clock: when to push our NTP time to the
         # board next (set by port_open / boot), and what the last push did.
         self.clock_push_due = None
+        self.clock_push_ack_by = None    # monotonic deadline for the board's answer
+        self.clock_push_resend = False   # the pending push repeats one that went unanswered
         self.clock_push = {"last_ts": None, "last_epoch": None, "synced": None,
-                           "pushes": 0, "skipped": 0, "error": None}
+                           "pushes": 0, "skipped": 0, "error": None,
+                           "acked": None, "unacked": 0}
         self.probes = deque(maxlen=400)   # !TX rows heard (CSV export)
         self.sos = {}              # "id/alarm" -> !SOS row, copies counted
         self.amsgs = []            # ring: addressed messages heard / sent
@@ -916,8 +924,13 @@ class State:
                 self.cs_connected = False
                 # The board's clock lives in RAM: hand it ours again.
                 self.clock_push_due = time.monotonic()
+                self.clock_push_ack_by, self.clock_push_resend = None, False
             elif t == "port_open":
                 self.clock_push_due = time.monotonic()
+                self.clock_push_ack_by, self.clock_push_resend = None, False
+            elif t == "time_ack":
+                self.clock_push_ack_by = None
+                self.clock_push.update(acked=True, unacked=0)
             elif t == "tm_tx":
                 self.note_frame("tx", ev["text"], ttl=3)
                 r = parse_tm(ev["text"])
@@ -3803,6 +3816,14 @@ REPEAT_MIN_INTERVAL_S = 15   # each chat send costs ~4-5 s of air ([SOF]+chunks+
 CLOCK_PUSH_PERIOD_S = 3600
 CLOCK_PUSH_SETTLE_S = 3     # after port_open / boot: let the shell come up
 CLOCK_PUSH_RETRY_S = 60     # while this host is not synchronised
+# The board answers `time set: ...` (or `time: kept ...`). A push with no
+# answer is sent again: P10, 2026-12-09, power-cycled - the port came back
+# 8 s into its boot, the push 3 s later, and the board never took it; with
+# nothing to resend it, the next try would have been the hourly one. A board
+# that never answers (firmware without `pager time`) gets a few tries per
+# push, not one every few seconds for ever.
+CLOCK_PUSH_ACK_S = 10
+CLOCK_PUSH_ACK_TRIES = 3
 
 
 def host_clock_synced():
@@ -3832,9 +3853,17 @@ def clock_push_step(state, link, now, synced=None, wall=None):
     """One decision: push now or not. Returns the command sent, or None.
     now is time.monotonic(); synced/wall are injectable for tests."""
     with state._lock:
+        if state.clock_push_ack_by is not None and now >= state.clock_push_ack_by:
+            # No answer to the last push.
+            state.clock_push_ack_by = None
+            state.clock_push["acked"] = False
+            state.clock_push["unacked"] += 1
+            if state.clock_push["unacked"] < CLOCK_PUSH_ACK_TRIES and state.clock_push_due is None:
+                state.clock_push_due = now - CLOCK_PUSH_SETTLE_S   # again, now
+                state.clock_push_resend = True
         due = state.clock_push_due
         last = state.clock_push["last_ts"]
-    want = (due is not None and now - due >= CLOCK_PUSH_SETTLE_S) or \
+    want =(due is not None and now - due >= CLOCK_PUSH_SETTLE_S) or \
            (due is None and last is not None and now - last >= CLOCK_PUSH_PERIOD_S) or \
            (due is None and last is None and state.port_connected)
     if not want:
@@ -3860,8 +3889,12 @@ def clock_push_step(state, link, now, synced=None, wall=None):
             state.clock_push_due = now      # try again once the port is back
         return None
     with state._lock:
-        state.clock_push.update(last_ts=now, last_epoch=epoch, error=None,
+        state.clock_push.update(last_ts=now, last_epoch=epoch, error=None, acked=None,
                                 pushes=state.clock_push["pushes"] + 1)
+        if not state.clock_push_resend:
+            state.clock_push["unacked"] = 0   # a fresh trigger gets fresh tries
+        state.clock_push_resend = False
+        state.clock_push_ack_by = now + CLOCK_PUSH_ACK_S
     return cmd
 
 
