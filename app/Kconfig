@@ -191,6 +191,16 @@ config APP_CS_ANCHOR_SET
 	  dual node that happens to advertise "CSR-<id>" - and starts from the
 	  list instead of discovering anchors first. Empty: any reflector.
 
+config APP_CS_TOUR_HOLDOFF_S
+	int "Touring: seconds to stay away from a reflector just measured"
+	default 0
+	help
+	  For several initiators sharing one reflector (the positioning test:
+	  three anchors measure one mask in turn). After a completed visit the
+	  node does not scan again for this long, so the others get the
+	  reflector before it does. About 1.6 x one visit cycle keeps a stable
+	  rotation with three. 0: scan again at once (a tag touring anchors).
+
 config APP_CS_ANCHOR
 	bool "Room anchor: reflect only, except during a calibration window"
 	default n
@@ -250,6 +260,27 @@ config APP_DASH_HISTORY
 	int "Chat/alert lines kept for the next phone"
 	default 16
 	depends on APP_DASH
+
+config APP_CS_RAW
+	bool "Stream every CS procedure's raw tones to the phone (RAW characteristic)"
+	default y
+	depends on APP_DASH && BT_CHANNEL_SOUNDING
+	select CRC
+	help
+	  One record per Channel Sounding procedure - every tone's local and
+	  remote I/Q with both quality indicators, the RTT sum, the board's own
+	  distance estimates - queued in RAM and sent as GATT fragments while
+	  a phone is subscribed to the RAW characteristic (RAW_FORMAT.md).
+	  Nothing is recorded otherwise.
+
+config APP_CS_RAW_RING_BYTES
+	int "RAM ring for raw records (bytes)"
+	default 32768
+	depends on APP_CS_RAW
+	help
+	  About 1 KB per procedure. The slow tour makes ~2 a second, the
+	  always-connected mode ~20: size for a few seconds of phone link
+	  hiccup. Oldest records are dropped and counted when it overflows.
 
 config APP_TM_BEACON_S
 	int "!TM time beacon period (seconds, 0 = off)"

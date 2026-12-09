@@ -29,6 +29,17 @@ LOG_MODULE_REGISTER(ble_dash, CONFIG_APP_LOG_LEVEL);
 static const struct bt_uuid_128 nus_svc_uuid = BT_UUID_INIT_128(NUS_UUID_SVC);
 static const struct bt_uuid_128 nus_rx_uuid = BT_UUID_INIT_128(NUS_UUID_RX);
 static const struct bt_uuid_128 nus_tx_uuid = BT_UUID_INIT_128(NUS_UUID_TX);
+#if defined(CONFIG_APP_CS_RAW)
+/* RAW: binary fragments of Channel Sounding raw records (RAW_FORMAT.md),
+ * notify only, on while the phone is subscribed. Same service, so one
+ * discovery finds it.
+ */
+#define NUS_UUID_RAW BT_UUID_128_ENCODE(0x6e400004, 0xb5a3, 0xf393, 0xe0a9, 0xe50e24dcca9e)
+static const struct bt_uuid_128 nus_raw_uuid = BT_UUID_INIT_128(NUS_UUID_RAW);
+#include "cs_raw.h"
+#include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/crc.h>
+#endif
 
 static uint8_t dash_id = BT_ID_DEFAULT;
 static bool started;
@@ -126,6 +137,14 @@ static void tx_ccc_changed(const struct bt_gatt_attr *attr, uint16_t value)
 	LOG_INF("phone %s", on ? "subscribed" : "unsubscribed");
 }
 
+#if defined(CONFIG_APP_CS_RAW)
+static void raw_ccc_changed(const struct bt_gatt_attr *attr, uint16_t value)
+{
+	ARG_UNUSED(attr);
+	cs_raw_set_enabled((value & BT_GATT_CCC_NOTIFY) != 0);
+}
+#endif
+
 /* With a passkey configured, writing — i.e. transmitting into the mesh under
  * this node's name — needs an authenticated link. Notifications stay open:
  * the status and the received chat are plaintext on the air anyway
@@ -142,12 +161,18 @@ BT_GATT_SERVICE_DEFINE(nus_svc,
 	BT_GATT_CHARACTERISTIC(&nus_tx_uuid.uuid, BT_GATT_CHRC_NOTIFY, BT_GATT_PERM_NONE, NULL,
 			       NULL, NULL),
 	BT_GATT_CCC(tx_ccc_changed, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
+#if defined(CONFIG_APP_CS_RAW)
+	BT_GATT_CHARACTERISTIC(&nus_raw_uuid.uuid, BT_GATT_CHRC_NOTIFY, BT_GATT_PERM_NONE, NULL,
+			       NULL, NULL),
+	BT_GATT_CCC(raw_ccc_changed, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
+#endif
 	BT_GATT_CHARACTERISTIC(&nus_rx_uuid.uuid,
 			       BT_GATT_CHRC_WRITE | BT_GATT_CHRC_WRITE_WITHOUT_RESP, RX_PERM, NULL,
 			       rx_write, NULL),
 );
 
-#define NUS_TX_ATTR (&nus_svc.attrs[2])
+#define NUS_TX_ATTR  (&nus_svc.attrs[2])
+#define NUS_RAW_ATTR (&nus_svc.attrs[5])
 
 /* ── Advertising ────────────────────────────────────────────────────────── */
 
@@ -491,6 +516,78 @@ uint16_t ble_dash_mtu(void)
 	return mtu;
 }
 
+#if defined(CONFIG_APP_CS_RAW)
+/* Raw records go out on the RAW characteristic as fragments (RAW_FORMAT.md):
+ *   u8 0xA5, u16 seq, u8 idx, u8 cnt, u16 len, payload[len], u16 crc16(payload)
+ * One record at a time, split to the live MTU, same credits and 6 ms gap
+ * as the JSON stream; the JSON stream goes first on every tick.
+ */
+#define RAW_FRAG_HDR 7
+#define RAW_FRAG_CRC 2
+
+static uint8_t raw_rec[CS_RAW_MAX_REC];
+static size_t raw_rec_len, raw_rec_off;
+static uint16_t raw_seq;
+static uint8_t raw_idx, raw_cnt;
+
+static void raw_tick(struct bt_conn *c, size_t frag_max)
+{
+	if (!cs_raw_enabled()) {
+		raw_rec_len = 0;
+		return;
+	}
+	size_t payload_max = frag_max > RAW_FRAG_HDR + RAW_FRAG_CRC + 16
+				     ? frag_max - RAW_FRAG_HDR - RAW_FRAG_CRC
+				     : 0;
+
+	if (payload_max == 0) {
+		return;
+	}
+	while ((k_uptime_get() - last_frag_ms) >= FRAG_GAP_MS) {
+		if (raw_rec_len == 0) {
+			raw_rec_len = cs_raw_pop(raw_rec, sizeof(raw_rec), &raw_seq);
+			if (raw_rec_len == 0) {
+				return;
+			}
+			raw_rec_off = 0;
+			raw_idx = 0;
+			raw_cnt = (uint8_t)DIV_ROUND_UP(raw_rec_len, payload_max);
+		}
+		size_t n = MIN(payload_max, raw_rec_len - raw_rec_off);
+		uint8_t frag[RAW_FRAG_HDR + FRAG_MAX + RAW_FRAG_CRC];
+
+		frag[0] = 0xA5;
+		sys_put_le16(raw_seq, &frag[1]);
+		frag[3] = raw_idx;
+		frag[4] = raw_cnt;
+		sys_put_le16((uint16_t)n, &frag[5]);
+		memcpy(&frag[RAW_FRAG_HDR], &raw_rec[raw_rec_off], n);
+		sys_put_le16(crc16_ccitt(0xFFFF, &frag[RAW_FRAG_HDR], n), &frag[RAW_FRAG_HDR + n]);
+
+		if (k_sem_take(&credits, K_NO_WAIT) != 0) {
+			return;
+		}
+		struct bt_gatt_notify_params params = {
+			.attr = NUS_RAW_ATTR,
+			.data = frag,
+			.len = RAW_FRAG_HDR + n + RAW_FRAG_CRC,
+			.func = notify_sent,
+		};
+
+		if (bt_gatt_notify_cb(c, &params) != 0) {
+			k_sem_give(&credits);
+			return; /* same fragment next tick */
+		}
+		last_frag_ms = k_uptime_get();
+		raw_rec_off += n;
+		raw_idx++;
+		if (raw_rec_off >= raw_rec_len) {
+			raw_rec_len = 0;
+		}
+	}
+}
+#endif
+
 void ble_dash_tick(void)
 {
 	if (!ble_dash_ready()) {
@@ -545,6 +642,9 @@ void ble_dash_tick(void)
 		k_mutex_unlock(&fifo_mtx);
 		last_frag_ms = k_uptime_get();
 	}
+#if defined(CONFIG_APP_CS_RAW)
+	raw_tick(c, frag_max);
+#endif
 
 	bt_conn_unref(c);
 }
