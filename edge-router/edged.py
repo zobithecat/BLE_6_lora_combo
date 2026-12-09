@@ -22,6 +22,7 @@ import json
 import math
 import os
 import queue
+import random
 from collections import deque
 import re
 import socket
@@ -286,6 +287,8 @@ class State:
         self.clock_push_due = None
         self.clock_push_ack_by = None    # monotonic deadline for the board's answer
         self.clock_push_resend = False   # the pending push repeats one that went unanswered
+        self.cal_table = None            # CalTable (v1.32 !CAL), set by main()
+        self.cal_tx = {"lines": 0, "last_ts": None, "next_s": {}}
         self.clock_push = {"last_ts": None, "last_epoch": None, "synced": None,
                            "pushes": 0, "skipped": 0, "error": None,
                            "acked": None, "unacked": 0}
@@ -1145,6 +1148,8 @@ class State:
                 "positions": self.positions,
                 "clocks": self.clocks,
                 "clock_push": dict(self.clock_push),
+                "cal": dict(self.cal_tx, table=self.cal_table.summary()
+                            if self.cal_table else {}),
                 "probes": list(self.probes)[-60:],
                 "probe_count": len(self.probes),
                 "sos": self.sos,
@@ -3909,6 +3914,244 @@ def clock_push_thread(state, link):
             print(f"clock: push failed ({e})", flush=True)
 
 
+# ── CS calibration plane (PROTOCOL §5 v1.32) ─────────────────────────────────
+#
+# This router holds the room's Channel Sounding calibration (space.json:
+# range_model and offset_cm per tag, bias_cm per anchor) and hands each tag
+# its own model over LoRa as !CAL, so the distance a tag shows (proximity
+# LED, its !CS line) is the one this router solves with. The router itself
+# keeps solving from the raw ranges with its model applied once.
+#
+#   !CAL\t<tag|*>\t<rev>\t<k>\t<anchor>:<cm>[\t<anchor>:<cm>...]
+#   tag:  d = raw * 1000 / k - cm / 100
+#
+# The edged model is corrected = (m - c) / k - offset, so k -> k*1000 and
+# cm = 100 * c / k + offset_cm. The anchors' own SYS CALIB biases go out as
+# the "*" line. Only what was fitted is sent; an anchor (or a whole tag)
+# that drops out of the table is sent as 0 for a day, never just left out -
+# receivers keep entries until told otherwise. rev is per tag, persisted.
+
+CAL_PERIOD_S = 600
+CAL_JITTER_S = 10
+CAL_CHANGE_S = 60          # a changed table goes out within this
+CAL_START_S = (20, 90)     # first send after the daemon starts
+CAL_LINE_GAP_S = 3.0       # between the lines of one send
+CAL_LINE_MAX = 60
+CAL_RETIRE_S = 86400
+CAL_K_RANGE = (500, 2000)
+CAL_CM_MAX = 2000
+_CAL_ID = re.compile(r"[A-Z][0-9A-F]{2}")
+
+
+def cal_desired(space):
+    """space -> {tag or "*": (k1000, {anchor: cm})}, fitted values only."""
+    out = {}
+    room = list((space.get("anchors") or {}).keys())
+    models = space.get("range_model") or {}
+    offs = space.get("offset_cm") or {}
+    for tag in sorted(set(models) | set(offs)):
+        if not _CAL_ID.fullmatch(str(tag)):
+            continue
+        m = models.get(tag) or {}
+        k1000 = int(round(float(m.get("k", 1.0)) * 1000))
+        if not CAL_K_RANGE[0] <= k1000 <= CAL_K_RANGE[1]:
+            print(f"cal: {tag} k={k1000} outside {CAL_K_RANGE}, not sent", flush=True)
+            continue
+        c = float(m.get("c", 0.0))
+        off = offs.get(tag) or {}
+        cms = {}
+        for a in sorted(set(room) | set(off)):
+            if not _CAL_ID.fullmatch(str(a)):
+                continue
+            cm = int(round(100.0 * c * 1000 / k1000 + float(off.get(a, 0))))
+            if abs(cm) <= CAL_CM_MAX:
+                cms[a] = cm
+        if cms:
+            out[tag] = (k1000, cms)
+    bias = {a: int(round(float(v))) for a, v in (space.get("bias_cm") or {}).items()
+            if _CAL_ID.fullmatch(str(a)) and abs(float(v)) <= CAL_CM_MAX}
+    if bias:
+        out["*"] = (1000, bias)
+    return out
+
+
+class CalTable:
+    """What this router has told the tags, per tag: rev, k, the anchors'
+    cm, and anchors retired (sent as 0) with when. Persisted (rev must not
+    rewind across restarts: receivers take only a higher one)."""
+
+    def __init__(self, path):
+        self.path = path
+        self._lock = threading.Lock()
+        self.tags = {}
+        try:
+            with open(path) as fh:
+                self.tags = json.load(fh).get("tags", {})
+        except Exception:
+            self.tags = {}
+
+    def _save(self):
+        if not self.path:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump({"tags": self.tags}, fh)
+            os.replace(tmp, self.path)
+        except Exception as e:
+            print(f"cal: persist failed ({e})", flush=True)
+
+    def reconcile(self, desired, now):
+        """Bring the table to `desired`; returns the tags whose values
+        changed (their rev went up)."""
+        changed = []
+        with self._lock:
+            for tag in sorted(set(desired) | set(self.tags)):
+                cur = self.tags.get(tag)
+                want = desired.get(tag)
+                if want is None and cur is None:
+                    continue
+                if want is None:
+                    # the whole tag is gone: every anchor to 0, k back to 1.0
+                    k, cms = 1000, {}
+                else:
+                    k, cms = want
+                old_cm = dict(cur["cm"]) if cur else {}
+                retired = dict(cur["retired"]) if cur else {}
+                for a in old_cm:
+                    if a not in cms:
+                        retired[a] = now
+                for a in list(retired):
+                    if a in cms or now - retired[a] > CAL_RETIRE_S:
+                        retired.pop(a)
+                if want is None and not retired:
+                    self.tags.pop(tag, None)        # retired long enough: forget
+                    continue
+                if cur and cur["k"] == k and old_cm == cms and set(retired) <= set(cur["retired"]):
+                    cur["retired"] = retired        # only expiries: no new rev
+                    continue
+                rev = (cur["rev"] if cur else 0) + 1
+                self.tags[tag] = {"rev": rev, "k": k, "cm": cms, "retired": retired}
+                changed.append(tag)
+            if changed:
+                self._save()
+        return changed
+
+    def lines(self, tag):
+        """The !CAL lines for one tag: each <= CAL_LINE_MAX bytes and each a
+        complete fragment (same header on every one)."""
+        with self._lock:
+            t = self.tags.get(tag)
+            if not t:
+                return []
+            head = f"!CAL\t{tag}\t{b36(t['rev'])}\t{t['k']}"
+            items = [f"{a}:{v}" for a, v in sorted(t["cm"].items())]
+            items += [f"{a}:0" for a in sorted(t["retired"])]
+        out, cur = [], head
+        for it in items:
+            if len(cur) + 1 + len(it) > CAL_LINE_MAX and cur != head:
+                out.append(cur)
+                cur = head
+            cur += "\t" + it
+        if cur != head:
+            out.append(cur)
+        return out
+
+    def summary(self):
+        with self._lock:
+            return {tag: {"rev": b36(t["rev"]), "k": t["k"], "cm": dict(t["cm"]),
+                          "retired": sorted(t["retired"])}
+                    for tag, t in self.tags.items()}
+
+
+def cal_step(state, link, due, now, wall=None, rng=random.random, send=None):
+    """One pass of the !CAL sender. due: {tag: monotonic time of its next
+    send}, kept by the caller. Returns the lines sent."""
+    table = state.cal_table
+    wall = time.time() if wall is None else wall
+    with state._lock:
+        desired = cal_desired(state.space)
+    for tag in table.reconcile(desired, wall):
+        soon = now + 2 + rng() * (CAL_CHANGE_S - 2)
+        due[tag] = min(due.get(tag, soon), soon)
+        print(f"cal: {tag} changed -> rev {table.summary().get(tag, {}).get('rev')}", flush=True)
+    for tag in list(due):
+        if tag not in table.tags:
+            due.pop(tag)
+    for tag in table.tags:
+        due.setdefault(tag, now + CAL_START_S[0] + rng() * (CAL_START_S[1] - CAL_START_S[0]))
+    sent = []
+    if not state.port_connected:
+        return sent
+    for tag in sorted(due):
+        if now < due[tag]:
+            continue
+        # §8a: a beacon-class line yields to a running stream, but not past
+        # one of its own periods
+        late = now - due[tag]
+        busy = time.time() < state.nav_until or state.stream_lock.locked()
+        if busy and late < CAL_PERIOD_S:
+            continue
+        for i, line in enumerate(table.lines(tag)):
+            if i and send is None:
+                time.sleep(CAL_LINE_GAP_S)
+            (send or send_l1_line)(link, line, RELAY_TTL_MESH)
+            sent.append(line)
+            print(f"tx: cal {line!r}", flush=True)
+        due[tag] = now + CAL_PERIOD_S + rng() * CAL_JITTER_S
+    if sent:
+        with state._lock:
+            state.cal_tx["lines"] += len(sent)
+            state.cal_tx["last_ts"] = wall
+    with state._lock:
+        state.cal_tx["next_s"] = {t: max(0, int(d - now)) for t, d in due.items()}
+    return sent
+
+
+def cal_thread(state, link):
+    due = {}
+    while True:
+        time.sleep(1)
+        try:
+            cal_step(state, link, due, time.monotonic())
+        except Exception as e:
+            print(f"cal: {e}", flush=True)
+
+
+def cal_set(state, tag, k=None, c=None, offset_cm=None, clear=False):
+    """POST /cal: a tag's model fitted somewhere else (the track viewer on
+    the Pi 5 measures the fast tags; this router broadcasts). Called under
+    state._lock."""
+    tag = str(tag or "").strip().upper()
+    if not _CAL_ID.fullmatch(tag):
+        raise ValueError("tag: a node id like P11")
+    sp = state.space
+    if clear:
+        sp.get("range_model", {}).pop(tag, None)
+        sp.get("offset_cm", {}).pop(tag, None)
+    else:
+        k = float(1.0 if k is None else k)
+        c = float(0.0 if c is None else c)
+        if not CAL_K_RANGE[0] <= round(k * 1000) <= CAL_K_RANGE[1]:
+            raise ValueError("k: 0.5 .. 2.0")
+        if abs(c) > CAL_CM_MAX / 100.0:
+            raise ValueError("c: within +-20 m")
+        off = {}
+        for a, v in (offset_cm or {}).items():
+            a = str(a).strip().upper()
+            if not _CAL_ID.fullmatch(a) or abs(float(v)) > CAL_CM_MAX:
+                raise ValueError(f"offset_cm: bad entry {a}")
+            off[a] = int(round(float(v)))
+        sp.setdefault("range_model", {})[tag] = {"k": round(k, 3), "c": round(c, 3)}
+        sp.setdefault("offset_cm", {})[tag] = off
+    for key in [key for key in state.range_hist if key[0] == tag]:
+        del state.range_hist[key]           # taken under the old correction
+    state.pf.pop(tag, None)
+    return {"tag": tag, "range_model": sp.get("range_model", {}).get(tag),
+            "offset_cm": sp.get("offset_cm", {}).get(tag)}
+
+
 def repeat_thread(state, link):
     """Repeating LoRa chat broadcast: one slot, configured via POST /repeat.
     Volatile — a daemon restart clears it."""
@@ -4140,6 +4383,11 @@ def make_handler(state, link, cfg):
                 return
             if self.path == "/status":
                 self._json(200, state.snapshot())
+            elif self.path == "/cal":
+                with state._lock:
+                    body = {k: state.space.get(k, {}) for k in ("range_model", "offset_cm", "bias_cm")}
+                body["table"] = state.cal_table.summary() if state.cal_table else {}
+                self._json(200, body)
             elif self.path in ("/", "/index.html"):
                 body = DASHBOARD_HTML.encode()
                 self.send_response(200)
@@ -4252,6 +4500,21 @@ def make_handler(state, link, cfg):
             # tag is held under for dur_s, repeat per corner, then solve.
             # Auto: the anchors measure each other for dur_s (SYS CALIB),
             # then solve. Results go into space.json.
+            # v1.32: a tag's model fitted elsewhere (the Pi 5 track viewer):
+            # {"tag","k","c","offset_cm":{anchor: cm}} or {"tag","clear":true}.
+            # Kept in space.json and broadcast as !CAL.
+            if self.path == "/cal":
+                try:
+                    n = int(self.headers.get("Content-Length", 0))
+                    req = json.loads(self.rfile.read(n)) if n else {}
+                    with state._lock:
+                        r = cal_set(state, req.get("tag"), req.get("k"), req.get("c"),
+                                    req.get("offset_cm"), bool(req.get("clear")))
+                        snap = dict(state.space)
+                    cache_save(state, "space", snap)
+                    return self._json(200, dict(r, ok=True))
+                except (ValueError, TypeError) as e:
+                    return self._json(400, {"error": str(e)})
             if self.path.startswith("/calib/"):
                 try:
                     n = int(self.headers.get("Content-Length", 0))
@@ -4510,6 +4773,7 @@ def main():
     state.seq_ctr = Counter(os.path.join(var, "gopher_seq"))
     state.alert_ctr = Counter(os.path.join(var, "alert_id"))
     state.book_seq = Counter(os.path.join(var, "book_seq"))
+    state.cal_table = CalTable(os.path.join(var, "cal.json"))   # v1.32 !CAL revs
     # What this router advertises must survive the upstream being away
     # (news.json / books.json live here — see cache_save).
     state.state_dir = var
@@ -4678,6 +4942,7 @@ def main():
     threading.Thread(target=baro_thread, args=(state, cfg), daemon=True).start()
     threading.Thread(target=repeat_thread, args=(state, link), daemon=True).start()
     threading.Thread(target=clock_push_thread, args=(state, link), daemon=True).start()
+    threading.Thread(target=cal_thread, args=(state, link), daemon=True).start()
     _am = cache_load(state, "amsg.json")
     if isinstance(_am, dict):
         state.amsg_mid = int(_am.get("mid", 0))
