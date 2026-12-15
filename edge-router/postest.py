@@ -22,12 +22,13 @@ carries the SHA-256 of both.
 One fix = one new range from every anchor ("a set"). A set that cannot be
 used (an anchor did not answer in time, an estimate failed, a range longer
 than the room) is counted as an excluded attempt and measured again; the
-attempt and valid counts are both reported. Each fix is estimated from its
-own set only (`filter: independent`): the weighted least-squares solver
-seeds the particle filter, the set's ranges condition it, and the filter's
-estimate is the fix. `filter: sequential` instead carries one filter across
-a spot's sets - what the live dashboard does for a parked tag - and is there
-for comparison, not for the test.
+attempt and valid counts are both reported. Every fix is given twice:
+unfiltered (the weighted least-squares solver's answer for that set alone)
+and filtered. The filter is one particle filter per spot, started at the
+first set's solver answer and carried through the spot's sets in order
+(`filter: sequential`, what the dashboard does for a parked tag); fix k is
+its estimate after set k, so it has seen sets 1..k of that spot and nothing
+else. `filter: independent` instead starts a new filter at every set.
 
 Pure Python like the rest of the edge router. Runs inside edged (live
 collection, /postest) or on its own:
@@ -75,7 +76,7 @@ SITE_DEFAULT = {
         "range_slack_m": 1.0,     # longer than the room's longest slant + this = damage
         "set_timeout_s": 30.0,    # a set not completed within this: an anchor did not answer
     },
-    "estimator": {"filter": "independent", "particles": 500, "seed": 20261215},
+    "estimator": {"filter": "sequential", "particles": 500, "seed": 20261215},
 }
 
 
@@ -434,8 +435,10 @@ def csv_body(site, records, result):
     for a in anchors:
         b += _row(f"앵커 {a} 좌표(m)", f"({site['anchors'][a][0]:g}, {site['anchors'][a][1]:g})")
     b += _row("위치당 측정 횟수", site["trials_per_point"])
-    b += _row("위치 추정", "조마다 가중 최소제곱 초기화 후 파티클 필터, 그 조의 거리만 사용"
-              if es["filter"] == "independent" else "시료 위치마다 파티클 필터를 이어서 적용(비교용)")
+    b += _row("필터 미적용 위치", "조마다 그 조의 거리를 가중 최소제곱으로 푼 좌표")
+    b += _row("필터 적용 위치", "시료 위치마다 파티클 필터 하나를 첫 조에서 시작해 조 순서대로 이어서 적용"
+              "(회차 k는 그 위치의 1~k번째 조까지 반영)" if es["filter"] == "sequential"
+              else "조마다 파티클 필터를 새로 시작, 그 조의 거리만 사용")
     b += _row("파티클 수 / 난수 시드", f"{es['particles']} / {es['seed']}")
     b += _row("거리 보정값", json.dumps(site["calibration"], ensure_ascii=False, sort_keys=True))
     ex = site["exclusion"]
@@ -902,7 +905,7 @@ svg{width:100%;height:auto;border:1px solid var(--line);border-radius:6px;backgr
 <th colspan="4">필터 적용 (m)</th><th colspan="4">필터 미적용 (m)</th></tr>
 <tr><th class="num">CEP50</th><th class="num">평균</th><th class="num">최소</th><th class="num">최대</th>
 <th class="num">CEP50</th><th class="num">평균</th><th class="num">최소</th><th class="num">최대</th></tr></thead><tbody></tbody></table>
-<p class="note">필터 미적용: 같은 조의 거리를 가중 최소제곱으로 푼 좌표 그대로. 판정은 필터 적용 결과로 합니다. 지도: 진한 점 = 필터 적용, × = 필터 미적용.</p>
+<p class="note">필터 미적용: 그 조의 거리만 가중 최소제곱으로 푼 좌표 그대로. 판정은 필터 적용 결과로 합니다. 지도: 진한 점 = 필터 적용, × = 필터 미적용.</p>
 </div></section>
 </main>
 <script>
@@ -941,7 +944,7 @@ function render(full) {
   const cal = s.calibration, hasCal = Object.values(cal).some(v => Object.keys(v).length);
   $('calInfo').textContent = hasCal ? JSON.stringify(cal) : '없음';
   $('exInfo').textContent = `조 완성 ${s.exclusion.set_timeout_s}초 초과 · 거리 추정 실패 · ${s.exclusion.min_range_m} m 미만 · 공간 최대 거리 + ${s.exclusion.range_slack_m} m 초과`;
-  $('estInfo').textContent = (s.estimator.filter === 'independent' ? '조마다 가중 최소제곱 초기화 후 파티클 필터(그 조의 거리만 사용)' : '시료 위치마다 파티클 필터를 이어서 적용(비교용)') + ` · 파티클 ${s.estimator.particles} · 시드 ${s.estimator.seed}`;
+  $('estInfo').textContent = (s.estimator.filter === 'sequential' ? '시료 위치마다 파티클 필터를 첫 조에서 시작해 이어서 적용(회차 k는 1~k번째 조까지 반영)' : '조마다 파티클 필터를 새로 시작(그 조의 거리만 사용)') + ` · 파티클 ${s.estimator.particles} · 시드 ${s.estimator.seed}`;
   const need = s.trials_per_point * s.points.length;
   $('critInfo').textContent = $('critHead').textContent = `전체 ${need}회 위치 오차(필터 적용)의 CEP50 ≤ ${s.pass_cep50_m} m`;
   const locked = !!c;

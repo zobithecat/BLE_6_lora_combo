@@ -154,9 +154,9 @@ class EvaluateTests(unittest.TestCase):
         site = small_site()
         res = postest.evaluate(site, postest.simulate(site, seed=5))
         errs = [t["err"] for t in res["trials"]]
-        self.assertAlmostEqual(res["overall"]["cep50"], postest.median(errs), places=3)
+        self.assertAlmostEqual(res["overall"]["cep50"], postest.median(errs), delta=0.001)   # both rounded to mm
         one = [t["err"] for t in res["trials"] if t["point"] == 2]
-        self.assertAlmostEqual(res["points"][1]["cep50"], postest.median(one), places=3)
+        self.assertAlmostEqual(res["points"][1]["cep50"], postest.median(one), delta=0.001)
 
     def test_unfiltered_result_is_the_solvers_and_sits_beside_the_filtered(self):
         site = small_site()
@@ -195,8 +195,34 @@ class EvaluateTests(unittest.TestCase):
         other = postest.simulate(site, seed=10)
         self.assertNotEqual(a, postest.csv_body(site, other, postest.evaluate(site, other)))
 
-    def test_each_fix_uses_its_own_set_only(self):
+    def test_default_filter_runs_through_the_spot_and_never_looks_ahead(self):
         site = small_site()
+        self.assertEqual(site["estimator"]["filter"], "sequential")
+        recs = postest.simulate(site, seed=4, fail_every=0)
+        res = postest.evaluate(site, recs)
+        n = len(site["anchors"])
+        # Cut spot 1 after its 6th set: the fixes up to there stay exactly as they were.
+        keep, seen = [], 0
+        for r in recs:
+            if r.get("type") == "range" and r["point"] == 1:
+                seen += 1
+                if seen > 6 * n:
+                    continue
+            keep.append(r)
+        cut = postest.evaluate(site, keep)
+        pick = lambda res: [(t["x"], t["y"]) for t in res["trials"] if t["point"] == 1]
+        m = len(pick(cut))                       # a set with an impossible range is not a fix
+        self.assertTrue(4 <= m <= 6)
+        self.assertEqual(pick(res)[:m], pick(cut))
+        # and another spot's record does not reach it
+        other = [r for r in recs if r.get("point") != 2]
+        self.assertEqual(pick(res), pick(postest.evaluate(site, other)))
+        # it is a different thing from the unfiltered fix, and steadier on a still tag
+        o = res["overall"]
+        self.assertLess(o["cep50"], o["raw"]["cep50"])
+
+    def test_independent_filter_uses_its_own_set_only(self):
+        site = small_site(estimator={"filter": "independent", "particles": 500, "seed": 1})
         recs = postest.simulate(site, seed=4, fail_every=0)
         res = postest.evaluate(site, recs)
         first = res["trials"][0]
@@ -211,8 +237,8 @@ class EvaluateTests(unittest.TestCase):
         alone = postest.evaluate(site, keep)["trials"][0]
         self.assertEqual((first["x"], first["y"]), (alone["x"], alone["y"]))
 
-    def test_sequential_filter_is_selectable(self):
-        site = small_site(estimator={"filter": "sequential", "particles": 300, "seed": 1})
+    def test_independent_filter_is_selectable(self):
+        site = small_site(estimator={"filter": "independent", "particles": 300, "seed": 1})
         res = postest.evaluate(site, postest.simulate(site, seed=3))
         self.assertEqual(res["overall"]["n"], 60)
         self.assertLess(res["overall"]["cep50"], 2.0)
