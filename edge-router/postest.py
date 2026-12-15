@@ -305,7 +305,8 @@ def _solver():
 
 
 def estimate_point(site, point, attempts, solver=None):
-    """One fix per valid attempt of a spot: [(attempt, x, y, dropped)]."""
+    """One fix per valid attempt of a spot: [(attempt, x, y, dropped, raw)].
+    raw is the solver's own (x, y) before any filtering, or None if it found none."""
     solver = solver or _solver()
     es = site["estimator"]
     w, h = site["room"]["w"], site["room"]["h"]
@@ -336,7 +337,7 @@ def estimate_point(site, point, attempts, solver=None):
         for _, ax, ay, d in rs:
             f.update(ax, ay, d)
         est = f.estimate()
-        out.append((at, est["x"], est["y"], dropped))
+        out.append((at, est["x"], est["y"], dropped, (fix[0], fix[1]) if fix else None))
     return out
 
 
@@ -358,25 +359,35 @@ def _stats(errs):
 def evaluate(site, records, solver=None):
     """Everything the result file says, from the site file and the raw record."""
     want = site["trials_per_point"]
-    trials, points, all_errs = [], [], []
+    trials, points, all_errs, all_raw = [], [], [], []
     for p in site["points"]:
         attempts, extra = bundle(site, records, p["id"])
-        errs, excluded = [], {}
+        errs, raw_errs, excluded = [], [], {}
         for at in attempts:
             if not at["valid"]:
                 excluded[at["reason"]] = excluded.get(at["reason"], 0) + 1
-        for k, (at, x, y, dropped) in enumerate(estimate_point(site, p["id"], attempts, solver), 1):
+        for k, (at, x, y, dropped, raw) in enumerate(estimate_point(site, p["id"], attempts, solver), 1):
             err = math.hypot(x - p["x"], y - p["y"])
             errs.append(err)
+            raw_err = math.hypot(raw[0] - p["x"], raw[1] - p["y"]) if raw else None
+            if raw:
+                raw_errs.append(raw_err)
             trials.append({"point": p["id"], "trial": k, "attempt": at["attempt"], "ts": at["ts"],
                            "ranges": at["ranges"], "x": round(x, 3), "y": round(y, 3),
-                           "err": round(err, 3), "dropped": dropped})
+                           "err": round(err, 3), "dropped": dropped,
+                           "raw_x": round(raw[0], 3) if raw else None,
+                           "raw_y": round(raw[1], 3) if raw else None,
+                           "raw_err": round(raw_err, 3) if raw else None})
         st = _stats(errs)
+        # The same fixes without the particle filter: the solver's answer as it is.
+        st["raw"] = _stats(raw_errs)
+        all_raw += raw_errs
         st.update(id=p["id"], x=p["x"], y=p["y"], attempts=len(attempts), valid=len(errs),
                   excluded=excluded, extra_ranges=extra, complete=len(errs) >= want)
         points.append(st)
         all_errs += errs
     overall = _stats(all_errs)
+    overall["raw"] = _stats(all_raw)
     need = want * len(site["points"])
     complete = all(p["complete"] for p in points)
     if not complete:
@@ -384,7 +395,7 @@ def evaluate(site, records, solver=None):
     else:
         verdict = "합격" if overall["cep50"] <= site["pass_cep50_m"] else "불합격"
     overall.update(required=need, complete=complete, verdict=verdict,
-                   criterion=f"전체 {need}회 위치 오차의 CEP50 ≤ {site['pass_cep50_m']:g} m")
+                   criterion=f"전체 {need}회 위치 오차(필터 적용)의 CEP50 ≤ {site['pass_cep50_m']:g} m")
     hdr = records[0] if records and records[0].get("type") == "postest_raw" else {}
     return {"points": points, "trials": trials, "overall": overall,
             "discards": [r for r in records if r.get("type") == "discard"],
@@ -433,20 +444,26 @@ def csv_body(site, records, result):
     b += "\r\n"
     b += _row("번호", "시료 위치", "회차", "시도 번호", "수집 시각(UTC)",
               *[f"거리 {a}(m)" for a in anchors],
-              "추정 x(m)", "추정 y(m)", "참값 x(m)", "참값 y(m)", "위치 오차(m)", "풀이에서 제외된 앵커")
+              "참값 x(m)", "참값 y(m)", "필터 적용 x(m)", "필터 적용 y(m)", "필터 적용 오차(m)",
+              "필터 미적용 x(m)", "필터 미적용 y(m)", "필터 미적용 오차(m)", "풀이에서 제외된 앵커")
     truth = {p["id"]: p for p in site["points"]}
     for i, t in enumerate(result["trials"], 1):
         p = truth[t["point"]]
         b += _row(i, t["point"], t["trial"], t["attempt"], _iso(t["ts"]),
                   *[_f(t["ranges"].get(a), 2) for a in anchors],
-                  _f(t["x"]), _f(t["y"]), _f(p["x"]), _f(p["y"]), _f(t["err"]), " ".join(t["dropped"]))
+                  _f(p["x"]), _f(p["y"]), _f(t["x"]), _f(t["y"]), _f(t["err"]),
+                  _f(t["raw_x"]), _f(t["raw_y"]), _f(t["raw_err"]), " ".join(t["dropped"]))
     b += "\r\n"
     b += _row("시료 위치", "참값 x(m)", "참값 y(m)", "시도 횟수", "유효 횟수", "제외 횟수", "제외 사유",
-              "CEP50(m)", "평균(m)", "최솟값(m)", "최댓값(m)")
+              "필터 적용 CEP50(m)", "필터 적용 평균(m)", "필터 적용 최솟값(m)", "필터 적용 최댓값(m)",
+              "필터 미적용 횟수", "필터 미적용 CEP50(m)", "필터 미적용 평균(m)",
+              "필터 미적용 최솟값(m)", "필터 미적용 최댓값(m)")
     for p in result["points"]:
         why = "; ".join(f"{k} {v}" for k, v in sorted(p["excluded"].items()))
+        r = p["raw"]
         b += _row(p["id"], _f(p["x"]), _f(p["y"]), p["attempts"], p["valid"], p["attempts"] - p["valid"],
-                  why, _f(p["cep50"]), _f(p["mean"]), _f(p["min"]), _f(p["max"]))
+                  why, _f(p["cep50"]), _f(p["mean"]), _f(p["min"]), _f(p["max"]),
+                  r["n"], _f(r["cep50"]), _f(r["mean"]), _f(r["min"]), _f(r["max"]))
     b += "\r\n"
     o = result["overall"]
     b += _row("폐기한 수집", len(result["discards"]))
@@ -454,9 +471,13 @@ def csv_body(site, records, result):
         b += _row("폐기", f"시료 위치 {d.get('point')}", f"거리 {d.get('ranges')}건", _iso(d.get("ts", 0)))
     b += _row("수행 횟수", o["n"])
     b += _row("필요 횟수", o["required"])
-    b += _row("전체 CEP50(m)", _f(o["cep50"]))
-    b += _row("전체 평균(m)", _f(o["mean"]))
-    b += _row("전체 최댓값(m)", _f(o["max"]))
+    b += _row("필터 적용 전체 CEP50(m)", _f(o["cep50"]))
+    b += _row("필터 적용 전체 평균(m)", _f(o["mean"]))
+    b += _row("필터 적용 전체 최댓값(m)", _f(o["max"]))
+    b += _row("필터 미적용 횟수", o["raw"]["n"])
+    b += _row("필터 미적용 전체 CEP50(m)", _f(o["raw"]["cep50"]))
+    b += _row("필터 미적용 전체 평균(m)", _f(o["raw"]["mean"]))
+    b += _row("필터 미적용 전체 최댓값(m)", _f(o["raw"]["max"]))
     b += _row("판정 기준", o["criterion"])
     b += _row("판정", o["verdict"])
     return b
@@ -708,7 +729,8 @@ class PosTest:
             method, run_at, body, result = self.result
             return {"method": method, "run_at": run_at, "body_sha256": sha256_hex(body.encode()),
                     "points": result["points"], "overall": result["overall"],
-                    "trials": [{k: t[k] for k in ("point", "trial", "x", "y", "err")} for t in result["trials"]],
+                    "trials": [{k: t[k] for k in ("point", "trial", "x", "y", "err", "raw_x", "raw_y", "raw_err")}
+                               for t in result["trials"]],
                     "simulated": result["simulated"], "discards": len(result["discards"])}
 
     def result_csv(self):
@@ -870,12 +892,17 @@ svg{width:100%;height:auto;border:1px solid var(--line);border-radius:6px;backgr
 <a href="/postest/result.csv"><button type="button" id="dlCsv" disabled>결과 저장 (positioning_result.csv)</button></a></div>
 <div id="resBox" hidden>
 <div class="kpi"><div id="verdict" class="verdict none">-</div>
-<div class="box"><small>수행 횟수</small><b id="kN">-</b></div><div class="box"><small>전체 CEP50</small><b id="kCep">-</b></div>
-<div class="box"><small>평균</small><b id="kMean">-</b></div><div class="box"><small>최댓값</small><b id="kMax">-</b></div></div>
+<div class="box"><small>수행 횟수</small><b id="kN">-</b></div><div class="box"><small>필터 적용 CEP50 (판정)</small><b id="kCep">-</b></div>
+<div class="box"><small>평균</small><b id="kMean">-</b></div><div class="box"><small>최댓값</small><b id="kMax">-</b></div>
+<div class="box"><small>필터 미적용 CEP50</small><b id="kRawCep">-</b></div>
+<div class="box"><small>평균</small><b id="kRawMean">-</b></div><div class="box"><small>최댓값</small><b id="kRawMax">-</b></div></div>
 <div class="kv"><span>결과 본문 SHA-256</span><span class="hash" id="bodySha"></span><span>시험 방식 / 실행 시각</span><span id="runInfo"></span></div>
 <h3>시료 위치별</h3>
-<table id="resTable"><thead><tr><th>시료 위치</th><th class="num">시도</th><th class="num">유효</th><th class="num">제외</th><th>제외 사유</th>
-<th class="num">CEP50 (m)</th><th class="num">평균 (m)</th><th class="num">최솟값 (m)</th><th class="num">최댓값 (m)</th></tr></thead><tbody></tbody></table>
+<table id="resTable"><thead><tr><th rowspan="2">시료 위치</th><th rowspan="2" class="num">시도</th><th rowspan="2" class="num">유효</th><th rowspan="2" class="num">제외</th><th rowspan="2">제외 사유</th>
+<th colspan="4">필터 적용 (m)</th><th colspan="4">필터 미적용 (m)</th></tr>
+<tr><th class="num">CEP50</th><th class="num">평균</th><th class="num">최소</th><th class="num">최대</th>
+<th class="num">CEP50</th><th class="num">평균</th><th class="num">최소</th><th class="num">최대</th></tr></thead><tbody></tbody></table>
+<p class="note">필터 미적용: 같은 조의 거리를 가중 최소제곱으로 푼 좌표 그대로. 판정은 필터 적용 결과로 합니다. 지도: 진한 점 = 필터 적용, × = 필터 미적용.</p>
 </div></section>
 </main>
 <script>
@@ -916,7 +943,7 @@ function render(full) {
   $('exInfo').textContent = `조 완성 ${s.exclusion.set_timeout_s}초 초과 · 거리 추정 실패 · ${s.exclusion.min_range_m} m 미만 · 공간 최대 거리 + ${s.exclusion.range_slack_m} m 초과`;
   $('estInfo').textContent = (s.estimator.filter === 'independent' ? '조마다 가중 최소제곱 초기화 후 파티클 필터(그 조의 거리만 사용)' : '시료 위치마다 파티클 필터를 이어서 적용(비교용)') + ` · 파티클 ${s.estimator.particles} · 시드 ${s.estimator.seed}`;
   const need = s.trials_per_point * s.points.length;
-  $('critInfo').textContent = $('critHead').textContent = `전체 ${need}회 위치 오차의 CEP50 ≤ ${s.pass_cep50_m} m`;
+  $('critInfo').textContent = $('critHead').textContent = `전체 ${need}회 위치 오차(필터 적용)의 CEP50 ≤ ${s.pass_cep50_m} m`;
   const locked = !!c;
   for (const el of document.querySelectorAll('#ptTable input,#tag,#trials,#saveSite,#pickSite,#pickRaw,#discardAll,#run')) el.disabled = locked;
   $('rawTable').tBodies[0].innerHTML = raw.points.map(p => {
@@ -944,9 +971,10 @@ function render(full) {
     v.textContent = o.verdict; v.className = 'verdict ' + (o.verdict === '합격' ? 'pass' : o.verdict === '불합격' ? 'fail' : 'none');
     $('kN').textContent = `${o.n} / ${o.required}`; $('kCep').textContent = f(o.cep50) + ' m';
     $('kMean').textContent = f(o.mean) + ' m'; $('kMax').textContent = f(o.max) + ' m';
+    $('kRawCep').textContent = f(o.raw.cep50) + ' m'; $('kRawMean').textContent = f(o.raw.mean) + ' m'; $('kRawMax').textContent = f(o.raw.max) + ' m';
     $('bodySha').textContent = r.body_sha256;
     $('runInfo').textContent = `방식 ${r.method} · ${r.run_at}`;
-    $('resTable').tBodies[0].innerHTML = r.points.map(p => `<tr><td>${p.id}</td><td class="num">${p.attempts}</td><td class="num">${p.valid}</td><td class="num">${p.attempts - p.valid}</td><td>${esc(Object.entries(p.excluded).map(([k, n]) => `${k} ${n}`).join(', '))}</td><td class="num">${f(p.cep50)}</td><td class="num">${f(p.mean)}</td><td class="num">${f(p.min)}</td><td class="num">${f(p.max)}</td></tr>`).join('');
+    $('resTable').tBodies[0].innerHTML = r.points.map(p => `<tr><td>${p.id}</td><td class="num">${p.attempts}</td><td class="num">${p.valid}</td><td class="num">${p.attempts - p.valid}</td><td>${esc(Object.entries(p.excluded).map(([k, n]) => `${k} ${n}`).join(', '))}</td><td class="num">${f(p.cep50)}</td><td class="num">${f(p.mean)}</td><td class="num">${f(p.min)}</td><td class="num">${f(p.max)}</td><td class="num">${f(p.raw.cep50)}</td><td class="num">${f(p.raw.mean)}</td><td class="num">${f(p.raw.min)}</td><td class="num">${f(p.raw.max)}</td></tr>`).join('');
   }
   drawMap();
 }
@@ -955,6 +983,7 @@ function drawMap() {
   const X = x => pad + x * k, Y = y => 260 - pad - y * k;
   let g = `<rect x="${X(0)}" y="${Y(s.room.h)}" width="${s.room.w * k}" height="${s.room.h * k}" fill="#fff" stroke="#8a99a8"/>`;
   const col = ['#1f5fa8', '#b3261e', '#1b7f4b', '#9a6700', '#6b3fa0', '#0e7c86'];
+  if (S.result) for (const t of S.result.trials) if (t.raw_x != null) { const x = X(t.raw_x), y = Y(t.raw_y); g += `<path d="M${(x - 2).toFixed(1)} ${(y - 2).toFixed(1)}l4 4m0 -4l-4 4" stroke="${col[(t.point - 1) % col.length]}" stroke-width=".7" opacity=".3"/>`; }
   if (S.result) for (const t of S.result.trials) g += `<circle cx="${X(t.x).toFixed(1)}" cy="${Y(t.y).toFixed(1)}" r="1.6" fill="${col[(t.point - 1) % col.length]}" opacity=".35"/>`;
   for (const a of Object.keys(s.anchors)) { const [x, y] = s.anchors[a]; g += `<rect x="${X(x) - 5}" y="${Y(y) - 5}" width="10" height="10" fill="#12283d"/><text x="${X(x) + (x > s.room.w / 2 ? -8 : 8)}" y="${Y(y) + (y > s.room.h / 2 ? 16 : -8)}" font-size="10" text-anchor="${x > s.room.w / 2 ? 'end' : 'start'}" fill="#12283d">${esc(a)}</text>`; }
   s.points.forEach((p, i) => { g += `<circle cx="${X(p.x)}" cy="${Y(p.y)}" r="6" fill="none" stroke="${col[i % col.length]}" stroke-width="2"/><text x="${X(p.x) + 9}" y="${Y(p.y) + 4}" font-size="11" font-weight="700" fill="${col[i % col.length]}">${p.id}</text>`; });
@@ -1052,7 +1081,7 @@ def main(argv=None):
             fh.write(csv_file(body, a.method, _iso(time.time())))
     o = result["overall"]
     print(json.dumps({"verdict": o["verdict"], "n": o["n"], "required": o["required"], "cep50": o["cep50"],
-                      "mean": o["mean"], "max": o["max"], "body_sha256": sha256_hex(body.encode()),
+                      "mean": o["mean"], "max": o["max"], "unfiltered": o["raw"], "body_sha256": sha256_hex(body.encode()),
                       "points": [{k: p[k] for k in ("id", "attempts", "valid", "cep50")} for p in result["points"]]},
                      ensure_ascii=False))
     return 0

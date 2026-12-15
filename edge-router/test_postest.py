@@ -158,6 +158,26 @@ class EvaluateTests(unittest.TestCase):
         one = [t["err"] for t in res["trials"] if t["point"] == 2]
         self.assertAlmostEqual(res["points"][1]["cep50"], postest.median(one), places=3)
 
+    def test_unfiltered_result_is_the_solvers_and_sits_beside_the_filtered(self):
+        site = small_site()
+        recs = postest.simulate(site, seed=3)
+        res = postest.evaluate(site, recs)
+        t = res["trials"][0]
+        p = site["points"][0]
+        rs = [(a, site["anchors"][a][0], site["anchors"][a][1], postest.correct(site, a, t["ranges"][a]))
+              for a in sorted(site["anchors"])]
+        fix = edged.solve_xy_robust(rs, site["room"]["w"], site["room"]["h"],
+                                    site["anchor_z"] - site["tag_z"], None, postest.max_slant(site))
+        self.assertEqual((t["raw_x"], t["raw_y"]), (round(fix[0], 3), round(fix[1], 3)))
+        self.assertAlmostEqual(t["raw_err"], math.hypot(fix[0] - p["x"], fix[1] - p["y"]), places=3)
+        raw = [x["raw_err"] for x in res["trials"] if x["raw_err"] is not None]
+        self.assertEqual(res["overall"]["raw"]["n"], len(raw))
+        self.assertAlmostEqual(res["overall"]["raw"]["cep50"], postest.median(raw), places=3)
+        self.assertEqual(res["overall"]["verdict"], "합격")          # judged on the filtered result
+        body = postest.csv_body(site, recs, res)
+        for label in ("필터 적용 전체 CEP50(m)", "필터 미적용 전체 CEP50(m)", "필터 미적용 오차(m)"):
+            self.assertIn(label, body)
+
     def test_too_few_fixes_is_no_verdict(self):
         site = small_site()
         recs = [r for r in postest.simulate(site, seed=3) if r.get("point") != 5]
