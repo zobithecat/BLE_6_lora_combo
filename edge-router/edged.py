@@ -34,6 +34,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pf
+import postest
 
 # ── Parsing ──────────────────────────────────────────────────────────────────
 
@@ -223,6 +224,7 @@ class State:
         # (node, anchor) -> deque of (ts, metres): the fix uses their median
         self.range_hist = {}
         self.pf = {}                   # node -> pf.ParticleFilter
+        self.postest = None            # postest.PosTest: the CEP50 test's recorder (set in main)
         self.pf_off = {}               # node -> since when the solver disagrees with it
         self.parked = {}
         self.parked_since = {}         # node -> (ts, x, y): the current parked episode
@@ -636,6 +638,11 @@ class State:
         a, b = sorted((by, peer))
         m = self.cs_matrix.setdefault(a + "|" + b, {"a": a, "b": b, "n": 0})
         m.update(ifft=ifft, ps=ps, rtt=rtt, ifft_min=ifft_min, ts=now, by=by, n=m["n"] + 1)
+        if self.postest is not None:
+            # The positioning test records every range of its tag while a
+            # spot is being collected - before any gate below, so a failed
+            # estimate is on the record too.
+            self.postest.feed(by, peer, ifft, ps, rtt, ifft_min, now)
         anchors = self.space["anchors"]
         # A negative range is the estimator failing, not a place: kept in the
         # matrix above for the record, never used for a fix or calibration.
@@ -4292,7 +4299,27 @@ def make_handler(state, link, cfg):
             self.end_headers()
             self.wfile.write(body)
 
+        def _postest(self, method):
+            """/postest...: the positioning accuracy test's screen and API."""
+            if state.postest is None or not self.path.startswith("/postest"):
+                return False
+            n = int(self.headers.get("Content-Length", 0) or 0) if method == "POST" else 0
+            out = state.postest.handle(method, self.path, self.rfile.read(n) if n else b"")
+            if out is None:
+                return False
+            code, ctype, body, extra = out
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in extra.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+            return True
+
         def do_GET(self):
+            if self._postest("GET"):
+                return
             if self.path == "/radar_stream":
                 # SSE: one event per radar frame (~10 Hz). Slow clients get
                 # frames dropped at the publisher, never buffered lag.
@@ -4399,6 +4426,8 @@ def make_handler(state, link, cfg):
                 self._json(404, {"error": "not found"})
 
         def do_POST(self):
+            if self._postest("POST"):
+                return
             # Webhook from the gopher server: news menu changed -> fetch and
             # broadcast GA/GH headline frames over LoRa. Tailnet-only, so no
             # auth; ?force=1 rebroadcasts an unchanged revision.
@@ -4781,6 +4810,10 @@ def main():
     if _sp:
         _sp.pop("saved_ts", None)
         state.space.update({k: v for k, v in _sp.items() if k in SPACE_DEFAULT})
+    # Positioning accuracy test (/postest): site file and raw record live in
+    # state_dir, so a restart in the middle of a test loses nothing.
+    state.postest = postest.PosTest(var, space_getter=lambda: state.space, live=True,
+                                    solver=solve_xy_robust)
     _cars, _age = cache_load(state, "cars")
     # car_alias = CAR01=P01, CAR02=P02 — only needed until a wake-up PING
     # has been answered once; the learned mapping is kept in cars.json.
